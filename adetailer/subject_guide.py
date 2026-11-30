@@ -62,11 +62,14 @@ GUIDE_ATTRS = (
 )
 
 # As scripts/!adetailer.py reads them (_LORA_TAG_RE, _merge_lora_tags): the
-# name is the text after the first ":", case-sensitive.
-_LORA_TAG_RE = re.compile(r"<(?:lora|lyco):[^>]+>", re.IGNORECASE)
+# name is the text after the first ":", case-sensitive. The kind is read as
+# the WebUIs read it, as written: they skip a <LoRA:...> or <LYCO:...> tag.
+_LORA_TAG_RE = re.compile(r"<(?:lora|lyco):[^>]+>")
+# Such a tag in any letter case: the WebUI takes it out of the text too.
+_ANY_CASE_TAG_RE = re.compile(r"<(?:lora|lyco):[^>]+>", re.IGNORECASE)
 # A "lyco" tag: AUTOMATIC1111 reads it as a LoRA tag, Forge and Forge Neo
 # skip it (no such network there).
-_LYCO_TAG_RE = re.compile(r"<lyco:[^>]+>", re.IGNORECASE)
+_LYCO_TAG_RE = re.compile(r"<lyco:[^>]+>")
 # The tokens that split a tab's prompt or skip a region: the guide writes
 # them itself, so a typed one would move every later subject by one part.
 _SPLIT_TOKEN_RE = re.compile(r"[ \t]*\[(?:SEP|SKIP)\][ \t]*")
@@ -350,7 +353,7 @@ def subject_part(lora: Any, weight: Any, words: Any) -> str | None:
             raise InvalidLoraNameError(name)
         if name in _tag_names(text):
             tag = None
-    if not re.sub(r"[\s,]", "", _LORA_TAG_RE.sub("", text)):
+    if not re.sub(r"[\s,]", "", _ANY_CASE_TAG_RE.sub("", text)):
         text = f"[PROMPT], {text}" if text else "[PROMPT]"
     return f"{text}, {tag}" if tag else text
 
@@ -518,6 +521,7 @@ def _panel_notes(
     old_prompts: Sequence[Any],
     main_prompt: Any,
     files: dict[str, str] | None = None,
+    reads_lyco: bool = True,
 ) -> list[str]:
     notes = []
     written = list(written)
@@ -525,6 +529,10 @@ def _panel_notes(
     files = files or {}
     used = {files.get(name, name) for name in _tag_names(prompt)}
     main = main_prompt if isinstance(main_prompt, str) else ""
+    # Where the WebUI skips a lyco tag (Forge, Forge Neo, or not known), that
+    # tag of the main prompt acts on nothing: only its lora tags are told.
+    if not reads_lyco:
+        main = _LYCO_TAG_RE.sub("", main)
     shared = [name for name in _tag_names(main) if files.get(name, name) in used]
     if shared:
         one = len(shared) == 1
@@ -560,7 +568,7 @@ def _panel_notes(
         i for i in on_too
         if i < len(old_prompts)
         and isinstance(old_prompts[i], str)
-        and ("[SEP]" in old_prompts[i] or _LORA_TAG_RE.search(old_prompts[i]))
+        and ("[SEP]" in old_prompts[i] or _ANY_CASE_TAG_RE.search(old_prompts[i]))
     ]
     for i in left:
         notes.append(
@@ -779,6 +787,7 @@ def build_subject_guide(  # noqa: PLR0913
             old_prompts=old_prompts,
             main_prompt=main_prompt,
             files=_alias_files(lora_aliases),
+            reads_lyco=reads_lyco,
         )
     )
     # One line, whatever denoise the tabs had: the value the guide writes,

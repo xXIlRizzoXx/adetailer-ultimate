@@ -2014,12 +2014,26 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                                 # A result with the picture's transparency
                                 # (Settings > ADetailer) in a file format
                                 # without it is saved filled, as with the
-                                # option off, and counted.
+                                # option off, and counted: filled with the
+                                # WebUI's img2img background colour, as the
+                                # pass filled the picture, since the result
+                                # has the picture's own colours under its
+                                # see-through pixels.
                                 _out, _lost = img, False
                                 if getattr(img, "mode", None) in (
                                     "RGBA", "LA", "PA"
                                 ) and not _keeps_alpha(_ext):
                                     _out, _lost = img.convert("RGB"), True
+                                    try:
+                                        from modules import images as _images
+                                        from modules import shared as _host
+
+                                        _out = _images.flatten(
+                                            img.convert("RGBA"),
+                                            _host.opts.img2img_background_color,
+                                        )
+                                    except Exception:  # noqa: BLE001 — as before
+                                        pass
                                 try:
                                     _kw = {"icc_profile": _icc} if _icc else {}
                                     if f.suffix.lower() in {".jpg", ".jpeg"}:
@@ -2680,6 +2694,14 @@ def _wire_subject_guide(guide, ad_enable, all_widgets, num_models, webui_info):
             main = None
             if main_prompt is not None and len(rest) > len(tabs) + len(targets):
                 main = rest[len(tabs) + len(targets)]
+            strip = getattr(webui_info, "strip_comments", None)
+            if isinstance(main, str) and callable(strip):
+                # The WebUI reads the LoRAs of the main prompt without its
+                # comments: a tag in a comment acts nowhere.
+                try:
+                    main = strip(main)
+                except Exception:  # noqa: BLE001 — the text as typed
+                    pass
             try:
                 sort, more = webui_info.sort_order()
             except Exception:  # noqa: BLE001 — the status then says "not readable"

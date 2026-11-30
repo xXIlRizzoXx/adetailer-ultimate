@@ -806,6 +806,27 @@ def test_the_main_prompt_is_read_for_the_warning_only():
     assert _answer(without)[0].startswith("✅ ")
 
 
+def test_a_lora_in_a_comment_of_the_main_prompt_is_not_told():
+    # The WebUI takes the comments out of the main prompt before it reads
+    # its LoRAs: a tag in a comment acts nowhere, nothing to take out.
+    main = "two women\n# <lora:alice:1>"
+    a1111 = lambda text: re.sub("#[^\n]*(\n|$)", "\n", text)  # noqa: E731
+    panel = _panel(2, main_prompt=_Component("main prompt"), strip_comments=a1111)
+    assert "also in the main prompt" not in _answer(panel, main=main)[0]
+    # A tag outside the comment is still told, with or without a comment.
+    for text in ("two women <lora:alice:1>", "two <lora:alice:1>\n# old try"):
+        assert "⚠️ alice is also in the main prompt" in _answer(panel, main=text)[0]
+    # With prompt comments off (the WebUI's function leaves the text), no
+    # function, or one that fails, the tag as typed is told.
+    for strip in (lambda text: text, None, lambda text: 1 / 0):
+        panel = _panel(2, main_prompt=_Component("main prompt"), strip_comments=strip)
+        assert "⚠️ alice is also in the main prompt" in _answer(panel, main=main)[0]
+    # The subjects' words are not cleaned: their comment mark is told.
+    panel = _panel(2, main_prompt=_Component("main prompt"), strip_comments=a1111)
+    rows = [("alice", 0.8, "woman #2"), ("bob", 0.8, "man")]
+    assert "⚠️ Subject 1 holds a #" in _answer(panel, subjects=rows, main=main)[0]
+
+
 def test_the_comment_marks_told_are_those_the_webui_strips_at_the_click():
     # "//" is a prompt comment on Forge Neo, plain text on AUTOMATIC1111.
     rows = [("alice", 0.8, "blush, ///"), ("bob", 0.8, "man #2")]

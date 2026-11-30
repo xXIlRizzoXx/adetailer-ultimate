@@ -150,7 +150,6 @@ def test_an_empty_row_has_no_part(row):
         # no second tag (two tags would apply the LoRA twice).
         ("woman, <lora:alice:1.1>", "woman, <lora:alice:1.1>"),
         ("<lora:alice:1.1>, woman", "<lora:alice:1.1>, woman"),
-        ("woman <LORA:alice:0.3>", "woman <LORA:alice:0.3>"),
         ("woman, <lyco:alice:1>", "woman, <lyco:alice:1>"),
         ("woman, <lora:alice>", "woman, <lora:alice>"),
         # Only the tag, no words: the main prompt comes first here too.
@@ -162,6 +161,14 @@ def test_an_empty_row_has_no_part(row):
         ("woman, <lora:alice2:1>", "woman, <lora:alice2:1>, <lora:alice:0.8>"),
         # The name as plain text is not a tag.
         ("alice, woman", "alice, woman, <lora:alice:0.8>"),
+        # A kind in capitals: the WebUIs read the kind as written and skip
+        # such a tag, so the subject's own tag is added.
+        ("woman <LORA:alice:0.3>", "woman <LORA:alice:0.3>, <lora:alice:0.8>"),
+        ("woman, <LoRA:alice:1>", "woman, <LoRA:alice:1>, <lora:alice:0.8>"),
+        ("woman, <LYCO:alice:1>", "woman, <LYCO:alice:1>, <lora:alice:0.8>"),
+        # Such a tag alone is no words either: the main prompt comes first.
+        ("<LoRA:alice:1.1>", "[PROMPT], <LoRA:alice:1.1>, <lora:alice:0.8>"),
+        ("<LoRA:bob:1>", "[PROMPT], <LoRA:bob:1>, <lora:alice:0.8>"),
     ],
 )
 def test_the_tag_is_not_doubled_when_the_words_hold_it(words, part):
@@ -924,18 +931,44 @@ def test_a_lora_that_is_also_in_the_main_prompt_is_told():
         "picture and, with Use LoRAs from main prompt on, on every subject. Take "
         "it out of the main prompt."
     ) in one.split("\n\n")
-    two = guide(main_prompt="<lora:bob:1> <LYCO:alice:1> <lora:bob:1>").status
+    two = guide(
+        main_prompt="<lora:bob:1> <lyco:alice:1> <lora:bob:1>", reads_lyco=True
+    ).status
     assert "⚠️ bob and alice are also in the main prompt" in two
     assert "Take them out of the main prompt." in two
     # A tag typed in the words counts, since it is in the tab's prompt.
     typed = guide(subjects=[("None", 1, "woman <lora:carol:1>")], main_prompt="<lora:carol:1>")
     assert "⚠️ carol is also in the main prompt" in typed.status
     # Another LoRA, another letter case, the bare name, or no main prompt.
-    for main in ("<lora:other:1>", "<lora:Bob:1>", "bob, alice", "", None, 3, ["<lora:bob:1>"]):
+    # A kind in capitals too: the WebUI skips that tag.
+    for main in (
+        "<lora:other:1>", "<lora:Bob:1>", "bob, alice", "", None, 3, ["<lora:bob:1>"],
+        "<LoRA:bob:1>", "<LORA:bob:1>", "<LYCO:alice:1>",
+    ):
         assert "main prompt" not in guide(main_prompt=main).status.replace(DENOISE_LINE, "")
     # The label the status names is the checkbox's own.
     ui = (_ROOT / "aaaaaa" / "ui.py").read_text(encoding="utf-8")
     assert 'label="Use LoRAs from main prompt" + suffix(n)' in ui
+
+
+def test_a_lyco_tag_of_the_main_prompt_is_told_only_where_the_webui_reads_it():
+    # Forge and Forge Neo skip a <lyco:...> tag: there it acts on nothing, so
+    # "Take it out of the main prompt" was a false warning.
+    main = "two people, <lyco:alice:1>"
+    read = guide(main_prompt=main, reads_lyco=True).status
+    assert "⚠️ alice is also in the main prompt" in read
+    skipped = guide(main_prompt=main, reads_lyco=False).status
+    assert "main prompt" not in skipped.replace(DENOISE_LINE, "")
+    # A lora tag is told on every WebUI, also next to a skipped lyco tag.
+    for reads in (True, False):
+        both = guide(
+            main_prompt="<lora:bob:1>, <lyco:alice:1>", reads_lyco=reads
+        ).status
+        told = "⚠️ bob and alice are" if reads else "⚠️ bob is also"
+        assert told in both
+        assert "⚠️ alice is also in the main prompt" in guide(
+            main_prompt="<lora:alice:1>", reads_lyco=reads
+        ).status
 
 
 def test_the_other_tabs_that_are_switched_on_are_told():
@@ -1513,6 +1546,35 @@ def test_an_alias_in_the_main_prompt_is_the_lora_of_a_subject():
     assert "also in the main prompt" not in result.status
 
 
+def test_a_tag_whose_kind_is_in_capitals_is_not_the_rows_lora():
+    # <LoRA:alice:0.8> typed in the words: AUTOMATIC1111 and Forge Neo read
+    # the kind as written ("lora"), skip that tag, and the subject was
+    # redrawn without its LoRA while the status said the words held it.
+    for words in ("woman, red hair, <LoRA:alice:0.8>", "woman <LORA:alice:0.8>"):
+        result = guide(subjects=[("alice", 0.8, words), BOB])
+        assert result.tabs[0]["ad_prompt"] == (
+            f"{words}, <lora:alice:0.8> [SEP] man, grey beard, <lora:bob:0.8> [SEP] [SKIP]"
+        )
+        assert result.status.startswith("✅ ")
+        assert "already hold" not in result.status
+        assert "without a LoRA" not in result.status
+    # A lyco kind in capitals is read by no WebUI: no lyco line, the row's
+    # own tag is added.
+    result = guide(subjects=[("alice", 0.8, "woman <LYCO:alice:0.5>")], lora_names=["alice"])
+    assert result.tabs[0]["ad_prompt"] == "woman <LYCO:alice:0.5>, <lora:alice:0.8> [SEP] [SKIP]"
+    assert "lyco" not in result.status.lower().replace("<lyco", "")
+    assert "already hold" not in result.status
+    # The listed-name check reads the kind as written too.
+    result = guide(subjects=[("alice", 0.8, "woman <LoRA:ALICE:0.5>")], lora_names=["alice"])
+    assert result.tabs[0]["ad_prompt"] == "woman <LoRA:ALICE:0.5>, <lora:alice:0.8> [SEP] [SKIP]"
+    assert "without a LoRA" not in result.status
+    # A tab left on with such a tag from an earlier fill is still told.
+    result = guide(enabled_tabs=[True, True], old_prompts=["", "face <LoRA:bob:1>"])
+    assert "The 2nd tab is still switched on and its prompt holds [SEP] or a LoRA" in (
+        result.status
+    )
+
+
 LYCO_NAMES = ["alice", "bob", "carol"]
 _LYCO_LINE = (
     "⚠️ Subject {}: the words hold a lyco tag. Forge and Forge Neo do not read "
@@ -1526,8 +1588,8 @@ _LYCO_LINE = (
     [
         # The row's own LoRA, as a lyco tag: it counts as the row's tag.
         ("woman <lyco:alice:0.5>", "woman <lyco:alice:0.5> [SEP] [SKIP]"),
-        # Another LoRA, any letter case of "lyco".
-        ("woman <LyCo:carol:0.5>", "woman <LyCo:carol:0.5>, <lora:alice:0.8> [SEP] [SKIP]"),
+        # Another LoRA.
+        ("woman <lyco:carol:0.5>", "woman <lyco:carol:0.5>, <lora:alice:0.8> [SEP] [SKIP]"),
     ],
 )
 def test_a_lyco_tag_is_told_where_forge_does_not_read_it(words, prompt):

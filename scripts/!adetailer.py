@@ -863,6 +863,205 @@ def _repeated_lora_note(p, p2, n: int, runner=None) -> str:
         return ""
 
 
+# The pass's settings that make it run on another model than the one it
+# started with (see get_override_settings).
+_MODEL_OVERRIDES = ("sd_model_checkpoint", "sd_vae", "forge_additional_modules")
+
+
+def _pass_model():
+    """The model object the WebUI has loaded now, read without loading one
+    (AUTOMATIC1111's shared.sd_model would load it). None when unknown.
+    Never raises."""
+    try:
+        data = getattr(sys.modules.get("modules.sd_models"), "model_data", None)
+        return getattr(data, "sd_model", None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _unapplied_lora_note(p, p2, n: int, model=None) -> str:  # noqa: C901, PLR0911, PLR0912, PLR0915
+    """The console lines for tab `n` when the WebUI did not apply a LoRA of
+    the prompt of a region of its detailer pass; "" otherwise.
+
+    Asked of the host after the region's pass, on the tags it read from the
+    region's final prompt (``p2.extra_network_data``) and on what its LoRA
+    extension (the module ``networks``) kept: a name it found no LoRA or
+    alias for and did not load; a "lora" / "lyco" tag of a kind it does not
+    read (<lyco:...> on Forge and Forge Neo, <Lora:...> everywhere); a LoRA
+    it loaded but did not apply. That last one on AUTOMATIC1111 when none of
+    its keys matched a layer of the model (``modules`` empty, no bundled
+    embedding); on Forge and Forge Neo when no LoRA of the pass was applied
+    (the U-Net and the text encoder are still the model's own), and only
+    when the pass kept the model it started with (`model`), changed no
+    checkpoint, VAE or module, and without Nunchaku. A tag with both
+    weights 0 never counts, nor one in the negative prompt. Nothing when
+    the pass ran without extra networks, when the WebUI's LoRA network is
+    not its own, or when a weight cannot be read as the WebUI reads it (it
+    reports that error itself). Each line is printed once per generation,
+    tab and LoRA, but returned every time (unlike _repeated_lora_note), for
+    the status of "Run ADetailer on an image". A warning only: never raises,
+    and changes nothing.
+    """
+    try:
+        data = getattr(p2, "extra_network_data", None)
+        if not isinstance(data, dict) or not data:
+            return ""
+        if getattr(p2, "disable_extra_networks", False):
+            return ""
+        nets = sys.modules.get("networks")
+        host = sys.modules.get("modules.extra_networks")
+        builtin = getattr(nets, "extra_network_lora", None)
+        registry = getattr(host, "extra_network_registry", None)
+        aliases = getattr(host, "extra_network_aliases", None)
+        if builtin is None or not isinstance(registry, dict) or not isinstance(aliases, dict):
+            return ""
+        # AUTOMATIC1111's LoRA extension applies `modules`; Forge's has no such
+        # function and may keep an unused, empty `modules`. A model with
+        # Forge's objects is never read as AUTOMATIC1111's.
+        a1111 = callable(getattr(nets, "network_apply_weights", None))
+        current = _pass_model()
+        forge_model = getattr(current, "forge_objects_original", None) is not None
+
+        def weights(params):
+            # The text encoder and U-Net weights as the host reads them.
+            positional = list(params.positional)
+            named = dict(params.named)
+            if not positional:
+                raise ValueError("no name")
+            te = 1.0
+            if len(positional) > 1:
+                # Forge and Forge Neo read "@" as a text encoder weight of 0.
+                te = 0.0 if not a1111 and "@" in str(positional[1]) else float(positional[1])
+            te = float(named.get("te", te))
+            unet = float(positional[2]) if len(positional) > 2 else te
+            unet = float(named.get("unet", unet))
+            if a1111:
+                # And its "dyn" value, which AUTOMATIC1111 reads too.
+                if len(positional) > 3:
+                    int(positional[3])
+                if "dyn" in named:
+                    int(named["dyn"])
+            return te, unet
+
+        wanted: list[str] = []
+        skipped: dict[str, list[str]] = {}
+        for kind, params_list in data.items():
+            # The host looks a tag's kind up in its registry, then its aliases.
+            network = registry.get(kind)
+            if network is None:
+                network = aliases.get(kind)
+            if network is None:
+                if str(kind).lower() in ("lora", "lyco"):
+                    for params in params_list:
+                        if any(weights(params)):
+                            skipped.setdefault(kind, []).append(str(params.positional[0]))
+                continue
+            if not isinstance(network, type(builtin)):
+                continue
+            for params in params_list:
+                if any(weights(params)):
+                    wanted.append(str(params.positional[0]))
+        if not wanted and not skipped:
+            return ""
+
+        loaded = {}
+        for net in list(getattr(nets, "loaded_networks", None) or []):
+            loaded.setdefault(getattr(net, "mentioned_name", None), net)
+        forbidden = getattr(nets, "forbidden_network_aliases", None) or ()
+        files = getattr(nets, "available_networks", None) or {}
+        names = getattr(nets, "available_network_aliases", None) or {}
+
+        def on_disk(name):
+            # As the host looks a name up (load_networks).
+            if name.lower() in forbidden:
+                return files.get(name)
+            return names.get(name)
+
+        missing = [
+            name for name in dict.fromkeys(wanted)
+            if name not in loaded and on_disk(name) is None
+        ]
+        useless: list[str] = []
+        if a1111 and not forge_model:
+            for name in dict.fromkeys(wanted):
+                net = loaded.get(name)
+                modules = getattr(net, "modules", None)
+                if (
+                    net is not None
+                    and isinstance(modules, dict)
+                    and not modules
+                    and not getattr(net, "bundle_embeddings", None)
+                ):
+                    useless.append(name)
+        elif not a1111:
+            override = getattr(p2, "override_settings", None) or {}
+            dynamic = getattr(sys.modules.get("backend.args"), "dynamic_args", None)
+            after = getattr(current, "forge_objects_after_applying_lora", None)
+            original = getattr(current, "forge_objects_original", None)
+            if (
+                model is not None
+                and current is model
+                and not any(key in override for key in _MODEL_OVERRIDES)
+                and not getattr(dynamic, "nunchaku", False)
+                and after is not None
+                and original is not None
+                and getattr(after, "unet", None) is getattr(original, "unet", None)
+                and getattr(after, "clip", None) is getattr(original, "clip", None)
+            ):
+                useless = [name for name in dict.fromkeys(wanted) if name in loaded]
+
+        noted = getattr(p, "_ad_repeated_lora_noted", None)
+        if not isinstance(noted, set):
+            noted = set()
+        lines = []
+
+        def say(key, found, text):
+            # `text` makes the line from the names, written as ASCII.
+            if not found:
+                return
+            lines.append(text(", ".join(f"{name!a}" for name in found)))
+            new = [name for name in found if (key, n, name) not in noted]
+            if new:
+                noted.update((key, n, name) for name in new)
+                # sys.stdout, not the rich print: it would read "[...]" as markup.
+                sys.stdout.write(lines[-1] + "\n")
+
+        folder = any("/" in name or "\\" in name for name in missing)
+        say(
+            "missing", missing,
+            lambda listed: (
+                f"[-] ADetailer: tab {n + 1}: the WebUI found no LoRA named {listed} "
+                "for the prompt of its detailer pass, so the pass ran without it. Use "
+                "the name or the alias the Lora tab of the WebUI shows"
+                + (", without its folder." if folder else ".")
+            ),
+        )
+        for kind, found in skipped.items():
+            say(
+                f"kind {kind}", list(dict.fromkeys(found)),
+                lambda listed, kind=kind: (
+                    f"[-] ADetailer: tab {n + 1}: this WebUI does not read "
+                    f"<{kind}:...> tags, so {listed} in the prompt of its detailer "
+                    "pass was not applied. Write <lora:name:weight> instead."
+                ),
+            )
+        say(
+            "useless", useless,
+            lambda listed: (
+                f"[-] ADetailer: tab {n + 1}: the WebUI loaded {listed} from the "
+                "prompt of its detailer pass but did not apply it: it does not fit "
+                "the checkpoint of the pass, likely a LoRA made for another model "
+                "family (for example a Flux LoRA on an SDXL checkpoint). Use a LoRA "
+                "made for that checkpoint."
+            ),
+        )
+        if lines:
+            p._ad_repeated_lora_noted = noted
+        return "\n".join(lines)
+    except Exception:  # noqa: BLE001 — a warning never breaks the pass
+        return ""
+
+
 def _exif_comment_saved_in_image(image) -> str | None:
     """The EXIF comment (UserComment) of `image`, read with Pillow and
     decoded as the WebUI's reader decodes it, for when that reader fails.
@@ -1005,15 +1204,50 @@ def _transparency_of(image):
     return alpha if alpha.getextrema()[0] < 255 else None
 
 
-def _with_transparency(image, alpha):
+def _with_transparency(image, alpha, source=None, filled=None, background=None):
     """`image`, the result of the pass, with the picture's alpha channel
     (_transparency_of) put back; its parameters stay. A result of another
     size (the whole picture inpainted at a capped size) gets the alpha
-    stretched to its size, as the pass stretched the picture."""
+    stretched to its size, as the pass stretched the picture.
+
+    `background`, the img2img background colour the picture was filled
+    with (`filled`, from the RGBA picture `source`): filling mixed it into
+    every see-through pixel (a soft edge, a shadow), so those get their own
+    colour back: the picture's where the result is still the filled picture,
+    and the pass's with the background taken out where it drew. Without it,
+    or if that fails, only the alpha goes back."""
     if alpha.size != image.size:
         alpha = alpha.resize(image.size, Image.LANCZOS)
     result = image.convert("RGBA")
     result.putalpha(alpha)
+    if background is None:
+        return result
+    try:
+        import numpy as np
+        from PIL import ImageColor
+
+        out = np.array(result)
+        see_through = (out[..., 3] > 0) & (out[..., 3] < 255)
+        if not see_through.any():
+            return result
+        bg = np.asarray(ImageColor.getrgb(background)[:3], np.float32)
+        pixels = out[see_through]
+        a = pixels[:, 3:4].astype(np.float32)
+        rgb = (pixels[:, :3] - bg * (255 - a) / 255) * 255 / a
+        rgb = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
+        if (
+            source is not None
+            and filled is not None
+            and source.size == filled.size == image.size
+        ):
+            kept = (
+                pixels[:, :3] == np.asarray(filled.convert("RGB"))[see_through]
+            ).all(axis=1)
+            rgb[kept] = np.asarray(source.convert("RGBA"))[see_through][kept, :3]
+        out[see_through, :3] = rgb
+        result.paste(Image.fromarray(out))
+    except Exception:  # noqa: BLE001 — the alpha alone, as before
+        pass
     return result
 
 
@@ -1256,13 +1490,14 @@ def _main_wildcard_picks(p, args, n: int = 0) -> tuple[dict[str, str], dict[str,
         ),
     ):
         own = f"{getattr(args, field, '') or ''}\n{getattr(args, append, '') or ''}"
-        if "__" not in own:
-            out.append({})
-            continue
         try:
-            # With those an X/Y/Z Prompt S/R puts in the tab's text.
+            # With those an X/Y/Z Prompt S/R puts in the tab's text, also in
+            # a tab whose own text holds none.
             for pair in getattr(p, "_ad_xyz_prompt_sr", None) or []:
                 own += f"\n{getattr(pair, 'r', '')}"
+            if "__" not in own:
+                out.append({})
+                continue
             names = {
                 m.group(1)
                 for m in _WILDCARD_TOKEN_RE.finditer(_strip_host_comments(own))
@@ -2625,6 +2860,26 @@ class AfterDetailerScript(scripts.Script):
         from types import SimpleNamespace
 
         q = SimpleNamespace(**vars(p))
+        # Forge and Forge Neo just started: the shell got the WebUI's stand-in
+        # for a model not loaded yet, and create_infotext reads model fields
+        # it lacks. The model loaded since, else a stand-in with those fields.
+        if type(getattr(q, "sd_model", None)).__name__ == "FakeInitialModel":
+            try:
+                live = shared.sd_model
+            except Exception:  # noqa: BLE001
+                live = None
+            if live is None or type(live).__name__ == "FakeInitialModel":
+                live = SimpleNamespace(
+                    use_distilled_cfg_scale=False,
+                    use_shift=False,
+                    is_sd1=False,
+                    tiling_enabled=False,
+                    # Read when Neo's "Epsilon Scaling" is above 1.0.
+                    model_config=SimpleNamespace(
+                        model_type=SimpleNamespace(name="")
+                    ),
+                )
+            q.sd_model = live
         defaults = {
             "main_prompt": p.all_prompts[0] if p.all_prompts else "",
             "main_negative_prompt": (
@@ -2742,6 +2997,12 @@ class AfterDetailerScript(scripts.Script):
             # alwayson scripts instead of crashing on None.alwayson_scripts.
             return None, script_args
 
+        # The copy would share the host's cache of ordered scripts
+        # (callback_map) with the main runner, and the cache compares only
+        # their number: give it its own, as _reduced_runner does.
+        if isinstance(getattr(script_runner, "callback_map", None), dict):
+            script_runner.callback_map = {}
+
         ad_only_selected_scripts = opts.data.get("ad_only_selected_scripts", True)
         if not ad_only_selected_scripts:
             return script_runner, script_args
@@ -2858,10 +3119,11 @@ class AfterDetailerScript(scripts.Script):
         # unknown constructor keyword would fail there, so set the attribute.
         # A separate detailer checkpoint keeps the default: it may be another
         # model family, which reads the field as Flux guidance instead of
-        # shift or the other way round.
-        if (
-            hasattr(p, "distilled_cfg_scale")
-            and "sd_model_checkpoint" not in override_settings
+        # shift or the other way round. "Run ADetailer on an image" has the
+        # field only from the preset of the family of the model that runs.
+        if hasattr(p, "distilled_cfg_scale") and (
+            "sd_model_checkpoint" not in override_settings
+            or getattr(p, "_ad_standalone", False)
         ):
             i2i.distilled_cfg_scale = p.distilled_cfg_scale
         elif (
@@ -3197,6 +3459,9 @@ class AfterDetailerScript(scripts.Script):
             if (getattr(opts, "data", None) or {}).get(
                 "ad_apply_keep_transparency", False
             ):
+                # And the init image before and after it is filled, with the
+                # colour, for the colours of its see-through pixels.
+                p._ad_skip_fill = None
                 try:
                     p._ad_skip_alpha = _transparency_of(image)
                     if p._ad_skip_alpha is not None and image.mode != "RGBA":
@@ -3209,7 +3474,11 @@ class AfterDetailerScript(scripts.Script):
             # the alpha channel instead turned them black.
             if getattr(image, "mode", None) == "RGBA":
                 try:
-                    image = images.flatten(image, opts.img2img_background_color)
+                    color = opts.img2img_background_color
+                    flat = images.flatten(image, color)
+                    if getattr(p, "_ad_skip_alpha", None) is not None:
+                        p._ad_skip_fill = (image, flat, color)
+                    image = flat
                 except Exception:  # noqa: BLE001 — a host without them: as before
                     pass
             return image
@@ -3299,11 +3568,20 @@ class AfterDetailerScript(scripts.Script):
                 except Exception:  # noqa: BLE001 — as with the option off
                     alpha = None
 
-            def transparency_back(result):
+            # The picture before and after it is filled, and the colour it is
+            # filled with: its see-through pixels get their own colours back.
+            source = filled = background = None
+
+            def transparency_back(result, plain=False):
                 # The result with the picture's transparency, and a note for
-                # the answer when it couldn't be put back.
+                # the answer when it couldn't be put back. `plain`: saved in a
+                # file format without transparency, which shows the filled
+                # colours under the alpha, as with the option off.
                 try:
-                    return _with_transparency(result, alpha), ""
+                    return _with_transparency(
+                        result, alpha, source, filled,
+                        None if plain else background,
+                    ), ""
                 except Exception as e:  # noqa: BLE001 — keep the filled result
                     msg = (
                         f"[-] ADetailer: couldn't put the transparency back "
@@ -3321,10 +3599,15 @@ class AfterDetailerScript(scripts.Script):
             # host does before img2img (dropping the alpha turned it black).
             if getattr(image, "mode", None) == "RGBA":
                 try:
-                    image = images.flatten(image, opts.img2img_background_color)
+                    color = opts.img2img_background_color
+                    flat = images.flatten(image, color)
+                    if alpha is not None:
+                        source, background = image, color
+                    image = flat
                 except Exception:  # noqa: BLE001 — a host without them: as before
                     pass
             image = ensure_pil_image(image, "RGB")
+            filled = image
             w, h = image.size
             # The detailer inpaints at p.width/p.height whenever the user hasn't
             # set a separate inpaint size (get_width_height's fallback). Feeding
@@ -3351,10 +3634,10 @@ class AfterDetailerScript(scripts.Script):
             except Exception:  # noqa: BLE001
                 pass
             # The base values the pass takes when the tab has no "Use separate
-            # ..." of its own. A model with an img2img preset in the WebUI
-            # (Forge Neo) gets its values, and a Flux model Flux's values
-            # anyway (CFG 7 ran it with a real negative pass: burnt and twice
-            # as slow, issue #9).
+            # ..." of its own. A model with img2img values in the WebUI
+            # (Forge Neo's preset, classic Forge's UI defaults) gets them,
+            # and a Flux model Flux's values anyway (CFG 7 ran it with a real
+            # negative pass: burnt and twice as slow, issue #9).
             steps, cfg_scale, scheduler = 28, 7.0, "Automatic"
             preset = _img2img_preset_values(_standalone_family(args))
             steps = preset.get("steps", steps)
@@ -3399,12 +3682,18 @@ class AfterDetailerScript(scripts.Script):
                 )
             except Exception:  # noqa: BLE001
                 ad_params = {}
+            # A prompt saved with its comments (Forge Neo's Save Raw
+            # Comments): the pass runs without the WebUI's Comments script,
+            # so take them out here, with its syntax and option. The result
+            # gets the saved text back as it was.
+            pass_prompt = _strip_host_comments(main_prompt)
+            pass_negative = _strip_host_comments(main_negative)
             p = SimpleNamespace(
                 sd_model=shared.sd_model,
-                prompt=main_prompt,
-                negative_prompt=main_negative,
-                all_prompts=[main_prompt],
-                all_negative_prompts=[main_negative],
+                prompt=pass_prompt,
+                negative_prompt=pass_negative,
+                all_prompts=[pass_prompt],
+                all_negative_prompts=[pass_negative],
                 seed=seed,
                 subseed=subseed,
                 all_seeds=[seed],
@@ -3453,7 +3742,8 @@ class AfterDetailerScript(scripts.Script):
                     noted = set()
                     self._ad_folder_detector_noted = noted
                 p._ad_detector_noted = noted
-                # And for a LoRA a tab's detailer pass names more than once.
+                # And for a LoRA a tab's detailer pass names more than once,
+                # or does not apply.
                 loras = getattr(self, "_ad_folder_lora_noted", None)
                 if not isinstance(loras, set):
                     loras = set()
@@ -3479,6 +3769,7 @@ class AfterDetailerScript(scripts.Script):
             self._ad_error_regions = 0
             self._ad_first_region_error = ""
             self._ad_family_note = ""
+            self._ad_lora_note = ""
             self._ad_detector_note = ""
             self._ad_detected = False
             try:
@@ -3498,6 +3789,11 @@ class AfterDetailerScript(scripts.Script):
                         Path(paths.data_path, PARAMS_TXT).unlink(missing_ok=True)
                 except Exception:  # noqa: BLE001
                     pass
+                # Forge / Forge Neo: the main model's family, learnt now that
+                # the pass may have loaded it. The calls before the pass can
+                # find it not loaded yet, and a run with one region made none
+                # after it. Never raises.
+                _main_model_family()
             if not processed:
                 # The picture handed back unchanged, with its transparency.
                 back_note = ""
@@ -3573,11 +3869,18 @@ class AfterDetailerScript(scripts.Script):
                 + used_note
                 + prompt_note
                 + _family_status_note(self)
+                + _lora_status_note(self)
             )
             restored = False
             if alpha is not None:
                 # After the parameters above, which the copy keeps.
-                pp.image, back_note = transparency_back(pp.image)
+                try:
+                    plain = save and not _host_format_keeps_transparency(
+                        opts.samples_format, pp.image.size
+                    )
+                except Exception:  # noqa: BLE001
+                    plain = False
+                pp.image, back_note = transparency_back(pp.image, plain)
                 status += back_note
                 restored = not back_note
             nan = getattr(self, "_ad_nan_regions", 0)
@@ -4902,6 +5205,8 @@ class AfterDetailerScript(scripts.Script):
             # Forge / Forge Neo: the main model's family, learnt while it is
             # still the model loaded (see _warn_other_family_modules).
             _main_model_family()
+            # And the model the pass starts with, for _unapplied_lora_note.
+            pass_model = _pass_model()
             try:
                 processed = process_images(p2)
             except NansException as e:
@@ -5002,6 +5307,14 @@ class AfterDetailerScript(scripts.Script):
             if not processed.images:
                 processed = None
                 break
+
+            # A LoRA of this region's prompt that the WebUI did not apply
+            # (no such LoRA, a tag it does not read, or one that does not
+            # fit the checkpoint of the pass): said once per generation,
+            # tab and LoRA. Nothing is changed.
+            lora_note = _unapplied_lora_note(p, p2, n, pass_model)
+            if lora_note:
+                self._ad_lora_note = lora_note
 
             if getattr(p2, "_ad_paste_back", False):
                 processed.images[0] = _paste_region_back(p2, processed.images[0])
@@ -5250,10 +5563,31 @@ class AfterDetailerScript(scripts.Script):
         alpha = getattr(p, "_ad_skip_alpha", None)
         if alpha is None:
             return
+        source, filled, background = getattr(p, "_ad_skip_fill", None) or (
+            None, None, None
+        )
+        # A file format without transparency (JPEG) shows the filled colours
+        # under the alpha, as with the option off: the WebUI drops the alpha
+        # in the file it saves, and also in the API's answer and in the
+        # gallery's Save button, which use that format even when the job
+        # saves nothing.
+        fmt = str(getattr(opts, "samples_format", "png"))
+        try:
+            lossy = not _host_format_keeps_transparency(fmt, pp.image.size)
+            try:
+                saved = p.save_samples()
+            except Exception:  # noqa: BLE001 — a WebUI without that method
+                saved = not getattr(p, "do_not_save_samples", False)
+            plain = bool(saved) and lossy
+        except Exception:  # noqa: BLE001
+            lossy = plain = False
         try:
             # Once: the img2img Batch tab reuses p for the next file.
             p._ad_skip_alpha = None
-            pp.image = _with_transparency(pp.image, alpha)
+            p._ad_skip_fill = None
+            pp.image = _with_transparency(
+                pp.image, alpha, source, filled, None if lossy else background
+            )
         except Exception as e:  # noqa: BLE001 — keep the filled result
             msg = (
                 f"[-] ADetailer: couldn't put the transparency back on the "
@@ -5265,14 +5599,7 @@ class AfterDetailerScript(scripts.Script):
         # without transparency (JPEG) the job says so once, in the console and
         # in the WebUI's own notes under the results.
         try:
-            if getattr(p, "_ad_skip_alpha_noted", False):
-                return
-            try:
-                saved = p.save_samples()
-            except Exception:  # noqa: BLE001 — a WebUI without that method
-                saved = not getattr(p, "do_not_save_samples", False)
-            fmt = str(getattr(opts, "samples_format", "png"))
-            if not saved or _host_format_keeps_transparency(fmt, pp.image.size):
+            if getattr(p, "_ad_skip_alpha_noted", False) or not plain:
                 return
             p._ad_skip_alpha_noted = True
             note = (
@@ -5440,8 +5767,10 @@ def _standalone_family(args: ADetailerArgs) -> "str | None":
     the main one. None on the other WebUIs or when unknown."""
     try:
         own = _own_checkpoint(args)
-        if own is not None:
-            info = modules.sd_models.checkpoint_aliases.get(own)
+        info = modules.sd_models.checkpoint_aliases.get(own) if own is not None else None
+        # The host drops a checkpoint it cannot find, and the pass leaves a
+        # frozen one out (get_override_settings): then the main one runs.
+        if info is not None and not _setting_frozen("sd_model_checkpoint"):
             facts = _model_file_facts(getattr(info, "filename", None))
             return facts[0] if facts else None
         family = _main_model_family()
@@ -5457,9 +5786,11 @@ def _standalone_family(args: ADetailerArgs) -> "str | None":
         return None
 
 
-# What "Run ADetailer on an image" gives a Flux model when the WebUI has no
-# Flux img2img preset to read (Forge): Forge's own values for Flux. CFG 1
-# runs it without the negative pass, as Flux dev expects.
+# What "Run ADetailer on an image" gives a Flux model when the WebUI's
+# settings have no value for it (the steps on classic Forge): Forge's own
+# values for Flux. The sampler, scheduler and CFG of classic Forge's UI
+# defaults and Forge Neo's preset come first. CFG 1 runs it without the
+# negative pass, as Flux dev expects.
 _FLUX_STANDALONE = {"steps": 20, "cfg_scale": 1.0, "sampler": "Euler", "scheduler": "Simple"}
 # Forge Neo's preset (Settings > presets: one per model family, the values its
 # txt2img and img2img tabs take) of each model family, by the family's name.
@@ -5484,9 +5815,10 @@ _PRESET_I2I_OPTIONS = (
 def _img2img_preset_values(family) -> dict:
     """The base values of a "Run ADetailer on an image" pass with a model of
     ``family``: the img2img values of the WebUI's preset for that family
-    (Forge Neo, as its img2img tab gets them; a value of 0 or less there
-    means "keep"), and for a Flux model without one, Forge's values for
-    Flux. Only the values found: empty for any other model or WebUI."""
+    (Forge Neo's preset, classic Forge's UI defaults, as their img2img tab
+    gets them; a value of 0 or less there means "keep"), and for a Flux
+    model without one, Forge's values for Flux. Only the values found: empty
+    for any other model, or a WebUI without these settings."""
     values = dict(_FLUX_STANDALONE) if family == "flux" else {}
     preset = _NEO_PRESETS.get(family) if isinstance(family, str) else None
     if not preset:
@@ -5930,6 +6262,14 @@ def _warn_other_family_modules(p, args: ADetailerArgs, n: int, override) -> str:
         return ""
 
 
+def _lora_status_note(script) -> str:
+    """The answer of "Run ADetailer on an image" repeats, in short, the
+    warning of _unapplied_lora_note if the run gave it."""
+    if not getattr(script, "_ad_lora_note", ""):
+        return ""
+    return " ⚠️ A LoRA in the tab's prompt was not applied by the WebUI (see console)."
+
+
 def _family_status_note(script) -> str:
     """The answer of "Run ADetailer on an image" repeats the warning of
     _warn_other_family_modules, or the skipped tab of
@@ -6054,7 +6394,9 @@ def _model_file_facts(path) -> "tuple | None":
             prefix + "double_blocks.0.img_attn.norm.key_norm.scale",
             prefix + "double_blocks.0.img_attn.norm.key_norm.weight",
         )
-        # Flux.2, Chroma, Lumina 2 / Z-Image, Wan, SVDQ: other engines.
+        # Flux.2, Chroma, Lumina 2 / Z-Image, Wan: other engines. A Flux
+        # model in Nunchaku (SVDQ) format, which Forge Neo loads with its
+        # Flux engine, has other names inside: not read as Flux here.
         not_flux = (
             "double_stream_modulation_img.lin.weight",
             "distilled_guidance_layer.0.norms.0.scale",

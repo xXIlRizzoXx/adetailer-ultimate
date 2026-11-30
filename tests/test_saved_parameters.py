@@ -1223,6 +1223,91 @@ def test_a_checkpoint_hash_the_webui_works_out_while_detailing_is_saved(monkeypa
     assert job.start()[_CHECKPOINT_HASH + " 2nd"] == "feedc0ffee"
 
 
+@pytest.mark.parametrize("option", [False, True, "missing"])
+def test_no_hash_is_saved_with_the_webuis_add_model_hash_to_infotext_off(
+    tmp_path, monkeypatch, fresh_hashes, option
+):
+    # Settings > "Add model hash to infotext" off: the WebUI leaves out its
+    # "Model hash", and the user asked for no model hash in the picture.
+    face, face_hash = _detector_file(tmp_path, "face_yolov8n.pt", b"face weights")
+    records, asked = _webui_checkpoints(
+        monkeypatch,
+        {"known.safetensors [1234567890]": "1234567890", "fresh.safetensors": None},
+    )
+    if option != "missing":
+        sys.modules["modules"].shared.opts = SimpleNamespace(
+            add_model_hash_to_info=option
+        )
+
+    def host_loads_the_checkpoint():
+        records["fresh.safetensors"].shorthash = "feedc0ffee"
+
+    own = {"ad_use_checkpoint": True}
+    tabs = [
+        _tab(ad_checkpoint="known.safetensors [1234567890]", **own),
+        _tab(ad_checkpoint="fresh.safetensors", **own),
+    ]
+    job = _Host(
+        tabs, detectors={"face_yolov8n.pt": face},
+        on_pass=host_loads_the_checkpoint, classes=("face",),
+    )
+    started = job.start()
+    saved = job.image_parameters()
+
+    if option is False:
+        assert started == _old_parameters(tabs)
+        assert saved == started
+        # Nor is the detector's file read.
+        assert p_method._DETECTOR_HASHES == {}
+    else:
+        # On, or a WebUI without the option: as before.
+        assert started == {
+            **_old_parameters(tabs),
+            _MODEL_HASH: face_hash, _CHECKPOINT_HASH: "1234567890",
+            _MODEL_HASH + " 2nd": face_hash,
+        }
+        assert saved == {**started, _CHECKPOINT_HASH + " 2nd": "feedc0ffee"}
+    assert asked == []
+
+
+def test_the_docs_say_when_a_run_on_an_image_saves_the_checkpoint_hash():
+    # "Run ADetailer on an image" writes its parameters before the pass
+    # loads the tab's checkpoint, and never adds the hash after it: the
+    # beta 2 notes said that the hash the WebUI works out during the pass is
+    # saved there too.
+    tree = ast.parse((_ROOT / "scripts" / "!adetailer.py").read_text(encoding="utf-8"))
+    run = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "run_detailer_on_image"
+    )
+    calls = [
+        (node.lineno, getattr(node.func, "attr", getattr(node.func, "id", "")))
+        for node in ast.walk(run)
+        if isinstance(node, ast.Call)
+    ]
+    names = [name for _line, name in sorted(calls)]
+    assert "add_model_hashes" not in names
+    assert names.index("extra_params") < names.index("_postprocess_image_inner")
+
+    said = "only when the WebUI knew that hash before the pass loaded the checkpoint"
+    changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    beta2 = changelog.split("\n## v26.2.0+plus.10.beta.2 ")[1].split("\n## ")[0]
+    entry = next(
+        line for line in beta2.splitlines()
+        if line.startswith("- **The hashes of a tab's detector and checkpoint")
+    )
+    assert '"Run ADetailer on an image" and its folder batch write it ' + said in entry
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    line = next(
+        line for line in readme.splitlines()
+        if line.startswith("- 🟢 **The hashes of a tab's detector and checkpoint")
+    )
+    assert (
+        '"Run ADetailer on an image" and its folder batch, only when the WebUI '
+        "knew it before the pass loaded the checkpoint"
+    ) in line
+
+
 def test_without_wildcards_and_known_hashes_the_parameters_are_the_same_as_before(
     tmp_path, monkeypatch, fresh_hashes
 ):

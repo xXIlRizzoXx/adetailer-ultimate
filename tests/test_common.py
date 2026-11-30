@@ -916,11 +916,21 @@ def test_model_sent_by_the_mirror_is_saved_in_the_model_folder_too(
     from adetailer import common
 
     _hub_online(monkeypatch)
-    path = _downloaded_file(tmp_path)
+    path = str(tmp_path / "face_yolov8n.pt")
     calls, printed = _fake_hub(
         monkeypatch, _HubError("not in the cache"), _HubError("unreachable"), None,
         result=path,
     )
+    # The file is in the folder only once the mirror sends it: a file already
+    # there under that name is the user's, and keeps the cache (see below).
+    hub = common.hf_hub_download
+
+    def sending(repo_id, file, **kwargs):
+        result = hub(repo_id, file, **kwargs)
+        _downloaded_file(tmp_path)
+        return result
+
+    monkeypatch.setattr(common, "hf_hub_download", sending)
 
     assert common.hf_download("face_yolov8n.pt", local_dir=tmp_path) == path
 
@@ -1057,6 +1067,67 @@ def test_model_folder_that_cannot_be_written_keeps_the_cache(
     out = capsys.readouterr().out
     assert "saved in" not in out
     assert str(tmp_path) not in out
+
+
+def test_a_file_of_the_users_with_that_name_keeps_the_cache(
+    tmp_path, monkeypatch, capsys
+):
+    # A file the disk finds under the built-in model's name: on Windows and
+    # macOS also `Face_yolov8n.pt` or `face_yolov8n.PT`, which the model list
+    # does not take for the built-in one. Hugging Face, asked to save in that
+    # folder, deleted the user's file (its hash differs) and wrote its own
+    # there. The model goes to the cache instead, and the file stays.
+    from adetailer import common
+
+    _hub_online(monkeypatch)
+    calls = _saving_hub(monkeypatch)
+    (tmp_path / "face_yolov8n.pt").write_bytes(b"my own detector")
+
+    assert common.hf_download("face_yolov8n.pt", local_dir=tmp_path) == (
+        "cache/face_yolov8n.pt"
+    )
+    assert [kwargs for _file, kwargs in calls] == [
+        {"local_files_only": True},
+        {"etag_timeout": 1},
+    ]
+    assert (tmp_path / "face_yolov8n.pt").read_bytes() == b"my own detector"
+    assert "saved in" not in capsys.readouterr().out
+
+    # Another built-in model, with no such file, is still saved in the folder.
+    assert common.hf_download("hand_yolov8n.pt", local_dir=tmp_path) == str(
+        tmp_path / "hand_yolov8n.pt"
+    )
+    assert calls[-1] == ("hand_yolov8n.pt", {"etag_timeout": 1, "local_dir": str(tmp_path)})
+
+
+def test_a_detector_named_like_a_built_in_one_in_other_capitals_is_kept(
+    tmp_path, monkeypatch
+):
+    # The whole start on a disk that does not tell capitals apart (Windows,
+    # macOS): the user's Face_yolov8n.pt is listed under its own name, the
+    # built-in face_yolov8n.pt comes from the cache, the user's file is kept.
+    from adetailer import common
+
+    (tmp_path / "Face_yolov8n.pt").write_bytes(b"my own detector")
+    if not (tmp_path / "face_yolov8n.pt").exists():
+        pytest.skip("this disk tells capitals apart: two different files")
+    _hub_online(monkeypatch)
+    calls = _saving_hub(monkeypatch)
+
+    models = common.get_models(tmp_path)
+
+    assert [kwargs for file, kwargs in calls if file == "face_yolov8n.pt"] == [
+        {"local_files_only": True},
+        {"etag_timeout": 1},
+    ]
+    assert models["face_yolov8n.pt"] == "cache/face_yolov8n.pt"
+    assert models["Face_yolov8n.pt"] == str(tmp_path / "Face_yolov8n.pt")
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.lower() == "face_yolov8n.pt") == [
+        "Face_yolov8n.pt"
+    ]
+    assert (tmp_path / "Face_yolov8n.pt").read_bytes() == b"my own detector"
+    for name in _BUILTIN_MODELS[1:]:
+        assert models[name] == str(tmp_path / name)
 
 
 def test_download_that_fails_on_the_model_folder_goes_to_the_cache(

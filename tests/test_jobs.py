@@ -17,6 +17,11 @@ from PIL import Image
 
 from aaaaaa.jobs import wrap_adetailer_detection, wrap_adetailer_job
 
+# The end of every job imports adetailer.ultralytics (release_kept_detectors).
+# Its first import loads torch and takes seconds: done here, it stays out of
+# the short waits of the lock tests, also when this file runs on its own.
+import adetailer.ultralytics  # noqa: F401, E402
+
 _UI_PATH = Path(__file__).resolve().parents[1] / "aaaaaa" / "ui.py"
 
 
@@ -107,6 +112,28 @@ def test_action_waits_for_host_lock_before_touching_state_and_cleans_up(host, fa
     assert not host.state.skipped
     assert not host.state.stopping_generation
     assert (host.state.job, host.state.job_count) == ("", 0)
+
+
+def test_the_lock_tests_load_the_detector_module_before_their_short_waits():
+    # Run alone, this file once failed the lock test above with a TimeoutError:
+    # the job's end imported adetailer.ultralytics for the first time (torch,
+    # seconds) inside its 2-second wait. The file imports it first.
+    jobs = Path(__file__).resolve().parents[1] / "aaaaaa" / "jobs.py"
+    wrapper = next(
+        node for node in ast.walk(ast.parse(jobs.read_text(encoding="utf-8")))
+        if isinstance(node, ast.FunctionDef) and node.name == "wrap_adetailer_job"
+    )
+    assert any(
+        isinstance(node, ast.ImportFrom) and node.module == "adetailer.ultralytics"
+        for node in ast.walk(wrapper)
+    )
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    assert any(
+        isinstance(node, ast.Import)
+        and any(alias.name == "adetailer.ultralytics" for alias in node.names)
+        for node in tree.body
+    )
+    assert "release_kept_detectors" in vars(sys.modules["adetailer.ultralytics"])
 
 
 def test_action_runs_on_a_host_whose_begin_takes_no_job_label(host, monkeypatch):
@@ -2384,6 +2411,52 @@ def test_wired_same_folder_copy_keeps_the_transparency_its_format_can_hold(
     err = capsys.readouterr().err
     assert err.count("without their transparency") == 1
     assert "1 image(s) of the folder" in err
+
+
+def test_wired_same_folder_copy_without_transparency_is_filled_like_the_webui(
+    host, monkeypatch, tmp_path
+):
+    # The result of a picture with see-through pixels carries their own
+    # colours under the alpha. A copy in a file format without transparency
+    # is filled with the WebUI's img2img background colour, as img2img fills
+    # a picture, instead of dropping the alpha: a soft shadow stays a soft
+    # grey, not a black patch. Without the WebUI's filling: as before.
+    def flatten(img, bgcolor):
+        # The WebUI's images.flatten (AUTOMATIC1111 and Forge Neo).
+        if img.mode == "RGBA":
+            background = Image.new("RGBA", img.size, bgcolor)
+            background.paste(img, mask=img)
+            img = background
+        return img.convert("RGB")
+
+    result = Image.new("RGBA", (8, 8), (255, 255, 255, 0))
+    result.paste((0, 0, 0, 128), (2, 2, 6, 6))
+    result.save(tmp_path / "a.jpg", format="PNG")
+
+    def detail(_image, _args, save, tab=0):
+        return result.copy(), "✅ ADetailer pass complete."
+
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail))
+    colours = []
+    for filled in (True, False):
+        if filled:
+            monkeypatch.setattr(sys.modules["modules"], "images", SimpleNamespace(flatten=flatten), raising=False)
+            sys.modules["modules"].shared.opts = SimpleNamespace(img2img_background_color="#808080")
+        else:
+            monkeypatch.delattr(sys.modules["modules"], "images")
+        for old in tmp_path.glob("a-ad*"):
+            old.unlink()
+        _gallery, status = callback(
+            None, str(tmp_path), True, False,
+            "face.pt", "", "", False, 0.3, "face.pt",
+        )
+        assert "1 saved without their transparency" in status
+        with Image.open(tmp_path / "a-ad.jpg") as copy:
+            colours.append(copy.convert("RGB").getpixel((3, 3)))
+
+    shown, before = colours
+    assert all(abs(c - 64) <= 3 for c in shown)
+    assert all(c <= 3 for c in before)
 
 
 def test_wired_folder_counts_results_saved_without_transparency_once(

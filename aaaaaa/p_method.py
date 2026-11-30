@@ -329,6 +329,18 @@ def _hashing_off() -> bool:
         return False
 
 
+def _model_hash_info_off() -> bool:
+    # Settings > "Add model hash to infotext" off: the WebUI leaves out its
+    # "Model hash", so no model hash goes in the picture. A WebUI without
+    # the option: as on.
+    try:
+        from modules import shared
+
+        return getattr(shared.opts, "add_model_hash_to_info", True) in (False, 0)
+    except Exception:  # noqa: BLE001 -- a WebUI without the option
+        return False
+
+
 def detector_hash(path) -> str | None:
     """The short sha256 of a detector's file, or None when there is no such
     file (a MediaPipe detector has none), it cannot be read, or the WebUI
@@ -387,7 +399,7 @@ def add_model_hashes(params, n: int, detector=None) -> None:
     the detector's, for the file `detector` when the tab's "ADetailer model"
     is written, and the one of the tab's "ADetailer checkpoint" when the
     WebUI knows it. A key without a hash is not written."""
-    if not isinstance(params, dict):
+    if not isinstance(params, dict) or _model_hash_info_off():
         return
     sfx = _tab_suffix(n)
     key = MODEL_HASH_KEYS[0] + sfx

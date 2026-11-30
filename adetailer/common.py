@@ -222,7 +222,15 @@ def hf_download(
         # A model that is in no model folder and not in the cache is saved
         # in `local_dir` (models/adetailer), next to the user's own models.
         # Models already in the cache stay there and are used from there.
-        save_in = _model_folder(local_dir) if announce else {}
+        # Not when that folder already has a file of that name for the disk
+        # (on Windows and macOS also `Face_yolov8n.pt` or `.PT`, which the
+        # model list does not take for the built-in one): Hugging Face would
+        # replace that file of the user's. The model goes to the cache then.
+        save_in = (
+            _model_folder(local_dir)
+            if announce and not (local_dir and Path(local_dir, file).exists())
+            else {}
+        )
         try:
             path = _hub_fetch(repo_id, file, save_in, etag_timeout=1, **no_token)
             if announce:

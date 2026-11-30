@@ -82,7 +82,7 @@ def _load_runtime(**host_globals):
         if isinstance(node, ast.FunctionDef) and node.name in {
             "_forge_wanted_modules", "_parse_class_prompts", "_class_prompt_for",
             "_empty_prompt_note", "_strip_host_comments", "_without_dynamic_prompts",
-            "_repeated_lora_note",
+            "_repeated_lora_note", "_unapplied_lora_note", "_pass_model",
             *(_MAIN_WILDCARD_FUNCTIONS - set(host_globals)),
             *(_FAMILY_WARNING_FUNCTIONS - set(host_globals)),
         }:
@@ -90,7 +90,7 @@ def _load_runtime(**host_globals):
         elif isinstance(node, ast.Assign) and any(
             getattr(target, "id", "")
             in ("_PROMPT_TOKEN_RE", "_WILDCARD_TOKEN_RE", "_DYNAMIC_PROMPTS_MARKS",
-                "_LORA_NAME_RE", *_FAMILY_WARNING_ASSIGNS)
+                "_LORA_NAME_RE", "_MODEL_OVERRIDES", *_FAMILY_WARNING_ASSIGNS)
             for target in node.targets
         ):
             selected.append(node)
@@ -624,9 +624,10 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         # And warns about a tab's checkpoint of another model family.
         functions = {*functions, *(_FAMILY_WARNING_FUNCTIONS - set(host_globals))}
         assigns = {*assigns, *_FAMILY_WARNING_ASSIGNS}
-        # And says when a region's final prompt names a LoRA more than once.
-        functions = {*functions, "_repeated_lora_note"}
-        assigns = {*assigns, "_LORA_NAME_RE"}
+        # And says when a region's final prompt names a LoRA more than once,
+        # or names one that the WebUI did not apply.
+        functions = {*functions, "_repeated_lora_note", "_unapplied_lora_note", "_pass_model"}
+        assigns = {*assigns, "_LORA_NAME_RE", "_MODEL_OVERRIDES"}
     # And the hook that learns the main model's family when the generation starts.
     if "process" in methods:
         functions = {*functions, *(_FAMILY_WARNING_FUNCTIONS - set(host_globals))}
@@ -644,7 +645,7 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     if "run_detailer_on_image" in methods:
         functions = {
             *functions, "_prompts_saved_in_image", "_with_prompts_saved_in_image",
-            "_family_status_note",
+            "_family_status_note", "_strip_host_comments", "_lora_status_note",
         }
         # And can give the result the picture's transparency back.
         functions = {
@@ -657,9 +658,15 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         functions = {
             *functions, "_img2img_preset_values", "_used_values_note",
             *({"_standalone_family"} - set(host_globals)),
+            # Which leaves out a tab checkpoint the pass does not use.
+            *({"_setting_frozen"} - set(host_globals)),
         }
         assigns = {*assigns, "_FLUX_STANDALONE", "_NEO_PRESETS", "_PRESET_I2I_OPTIONS"}
         host_globals.setdefault("schedulers", [])
+        # And learns the main model's family after the pass, which may have
+        # loaded it.
+        functions = {*functions, *({"_main_model_family", "_model_family"} - set(host_globals))}
+        assigns = {*assigns, "_MAIN_FAMILY_SEEN"}
     # And the Skip img2img hooks, which can give the result the init image's
     # transparency back too.
     if {"get_i2i_init_image", "postprocess_image_after_composite"} & set(methods):
@@ -1336,10 +1343,87 @@ def _standalone_base_values(tmp_path, family, opts=None, samplers=None, scheds=N
 @pytest.mark.parametrize("family", [None, "sdxl", "sd1", "chroma", "zimage", "sd2"])
 def test_standalone_run_keeps_its_base_values_for_other_models(tmp_path, family):
     # Not a Flux model (or not known), and no preset to read (AUTOMATIC1111,
-    # Forge): CFG 7, 28 steps and the WebUI's first sampler, as before.
+    # reForge): CFG 7, 28 steps and the WebUI's first sampler, as before.
     assert _standalone_base_values(tmp_path, family) == (
         28, 7.0, "DPM++ 2M", "Automatic", None,
     )
+
+
+# Classic Forge's own Settings > "UI defaults 'sd'", "'xl'" and "'flux'"
+# (modules/processing_scripts/sampler.py and modules_forge/main_entry.py),
+# with their values out of the box: img2img sampler, scheduler and CFG, no
+# steps, and the Distilled CFG under another name (flux_i2i_d_cfg).
+_CLASSIC_FORGE_UI_DEFAULTS = {
+    "sd_i2i_sampler": "Euler a", "sd_i2i_scheduler": "Automatic", "sd_i2i_cfg": 7,
+    "xl_i2i_sampler": "DPM++ 2M SDE", "xl_i2i_scheduler": "Karras", "xl_i2i_cfg": 5,
+    "flux_i2i_sampler": "Euler", "flux_i2i_scheduler": "Simple", "flux_i2i_cfg": 1,
+    "flux_i2i_d_cfg": 3.5,
+}
+
+
+@pytest.mark.parametrize(
+    ("family", "expected"),
+    [
+        ("sdxl", (28, 5.0, "DPM++ 2M SDE", "Karras", None)),
+        ("sd1", (28, 7.0, "Euler a", "Automatic", None)),
+        ("flux", (20, 1.0, "Euler", "Simple", None)),
+        ("chroma", (28, 7.0, "DPM++ 2M", "Automatic", None)),
+    ],
+)
+def test_standalone_run_on_classic_forge_takes_its_ui_defaults(tmp_path, family, expected):
+    # Classic Forge keeps img2img values for SD 1.5, SDXL and Flux under the
+    # same option names as Forge Neo's presets: the run takes its sampler,
+    # scheduler and CFG, as classic Forge's img2img tab does, with 28 steps
+    # (20 for Flux). The README and the CHANGELOG say so.
+    opts = SimpleNamespace(samples_format="png", **_CLASSIC_FORGE_UI_DEFAULTS)
+    samplers = ["DPM++ 2M", "Euler a", "Euler", "DPM++ 2M SDE"]
+    scheds = ["Automatic", "Simple", "Karras"]
+    assert _standalone_base_values(tmp_path, family, opts, samplers, scheds) == expected
+
+    said = (
+        'On classic Forge (not tested live), which keeps img2img values for SD 1.5, '
+        'SDXL and Flux in Settings under "UI defaults", the run takes their '
+        "img2img sampler, scheduler and CFG scale"
+    )
+    docs = _public_docs()
+    beta3 = next(
+        s for s in docs["CHANGELOG.md"].split("\n## ")[1:]
+        if s.startswith("v26.2.0+plus.10.beta.3 ")
+    )
+    for text in (docs["README.md"], beta3):
+        assert said in text
+        assert "on classic Forge a Flux model keeps the values of the entry above" not in text
+        assert "on classic Forge 20 steps, CFG scale 1, Euler and the Simple scheduler" not in text
+        assert "such as classic Forge (not tested live), it uses 20 steps" not in text
+        assert "such as classic Forge (not tested live), uses 20 steps" not in text
+
+
+def test_the_code_comments_say_classic_forge_has_img2img_values_to_read():
+    # The comments of the run's base values said that classic Forge has no
+    # Flux img2img values to read and named only Forge Neo's presets, while
+    # the run reads classic Forge's "UI defaults" too (the test above).
+    source = _SCRIPT_PATH.read_text(encoding="utf-8")
+    lines = source.splitlines()
+
+    def comment_above(code):
+        end = next(i for i, line in enumerate(lines) if line.strip().startswith(code))
+        start = end
+        while lines[start - 1].strip().startswith("#"):
+            start -= 1
+        return " ".join(line.strip().lstrip("#").strip() for line in lines[start:end])
+
+    tree = ast.parse(source)
+    doc = ast.get_docstring(next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_img2img_preset_values"
+    ))
+    flux = comment_above("_FLUX_STANDALONE = ")
+    base = comment_above('steps, cfg_scale, scheduler = 28, 7.0, "Automatic"')
+    assert "preset to read (Forge)" not in flux
+    for text in (flux, " ".join(doc.split()), base):
+        assert "classic Forge's UI defaults" in text
+        assert "Forge Neo's preset" in text
+    assert "empty for any other model or WebUI" not in " ".join(doc.split())
 
 
 @pytest.mark.parametrize(
@@ -1509,6 +1593,7 @@ def test_standalone_family_is_the_family_of_the_model_that_runs(own, files, main
         _own_checkpoint=lambda _args: own,
         _model_file_facts=lambda path: files.get(path),
         _main_model_family=lambda: main,
+        _setting_frozen=lambda _key: False,
         modules=SimpleNamespace(
             sd_models=SimpleNamespace(
                 checkpoint_aliases={own: SimpleNamespace(filename="tab-file")},
@@ -1523,6 +1608,54 @@ def test_standalone_family_is_the_family_of_the_model_that_runs(own, files, main
     assert runtime._standalone_family(SimpleNamespace()) == expected
 
 
+@pytest.mark.parametrize(
+    ("listed", "frozen", "main", "files", "expected"),
+    [
+        # A tab checkpoint the WebUI does not list (an old preset, pasted
+        # parameters, a renamed file): the WebUI drops it and the main model
+        # runs, so the main model's family, not "unknown" (CFG 7 on Flux).
+        (False, False, "flux", {}, "flux"),
+        (False, False, None, {"main-file": ("flux", None)}, "flux"),
+        # Settings frozen: the pass leaves the checkpoint out, the main runs.
+        (True, True, "flux", {"tab-file": ("sdxl", None)}, "flux"),
+        # Listed and not frozen: the tab's own checkpoint runs.
+        (True, False, "flux", {"tab-file": ("sdxl", None)}, "sdxl"),
+    ],
+)
+def test_standalone_family_of_a_tab_checkpoint_the_pass_does_not_use_is_the_main_one(
+    listed, frozen, main, files, expected
+):
+    asked = []
+
+    def setting_frozen(key):
+        asked.append(key)
+        return frozen
+
+    runtime = _load_script(
+        functions={"_standalone_family"},
+        _own_checkpoint=lambda _args: "sdxl.safetensors",
+        _model_file_facts=lambda path: files.get(path),
+        _main_model_family=lambda: main,
+        _setting_frozen=setting_frozen,
+        modules=SimpleNamespace(
+            sd_models=SimpleNamespace(
+                checkpoint_aliases=(
+                    {"sdxl.safetensors": SimpleNamespace(filename="tab-file")}
+                    if listed
+                    else {}
+                ),
+                model_data=SimpleNamespace(
+                    forge_loading_parameters={
+                        "checkpoint_info": SimpleNamespace(filename="main-file")
+                    }
+                ),
+            )
+        ),
+    )
+    assert runtime._standalone_family(SimpleNamespace()) == expected
+    assert set(asked) <= {"sd_model_checkpoint"}
+
+
 def test_standalone_family_is_unknown_when_the_webui_lacks_it():
     runtime = _load_script(
         functions={"_standalone_family"},
@@ -1530,6 +1663,367 @@ def test_standalone_family_is_unknown_when_the_webui_lacks_it():
         modules=SimpleNamespace(),
     )
     assert runtime._standalone_family(SimpleNamespace()) is None
+
+
+def test_standalone_family_of_a_main_model_not_loaded_yet_comes_from_the_header_alone(tmp_path):
+    # Forge Neo loads the main model only in a generation. Until then its
+    # family is read from its file's header, which tells only SD 1.5, SDXL
+    # and Flux apart: a Z-Image main model stays unknown (base values) until
+    # a generation loaded it. A limit the README and the CHANGELOG state.
+    facts, _data = _family_runtime()
+    facts._FILE_FACTS_SEEN.clear()
+    zimage = _header_file(
+        tmp_path / "zimage.safetensors",
+        {"cap_embedder.1.weight": (3840, 2560), "x_embedder.weight": (3840, 64)},
+    )
+
+    def family(main):
+        runtime = _load_script(
+            functions={"_standalone_family"},
+            _own_checkpoint=lambda _args: None,
+            _model_file_facts=facts._model_file_facts,
+            _main_model_family=lambda: main,
+            modules=SimpleNamespace(
+                sd_models=SimpleNamespace(
+                    model_data=SimpleNamespace(
+                        forge_loading_parameters={
+                            "checkpoint_info": SimpleNamespace(filename=zimage)
+                        }
+                    ),
+                )
+            ),
+        )
+        return runtime._standalone_family(SimpleNamespace())
+
+    assert family(None) is None
+    assert family("zimage") == "zimage"
+
+
+def test_the_docs_say_which_main_models_not_loaded_yet_the_header_tells():
+    # README and CHANGELOG said a main model not loaded yet is read from its
+    # file's header, but the header knows only some families: the others
+    # (Z-Image, ...) keep the base values until a generation loaded them.
+    tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"))
+
+    def assigned(name):
+        return ast.literal_eval(next(
+            node.value for node in tree.body
+            if isinstance(node, ast.Assign)
+            and getattr(node.targets[0], "id", "") == name
+        ))
+
+    names, presets = assigned("_FAMILY_NAMES"), assigned("_NEO_PRESETS")
+    facts = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_model_file_facts"
+    )
+    told = {
+        node.value for node in ast.walk(facts)
+        if isinstance(node, ast.Constant) and node.value in names
+    }
+    shown = [names[key] for key in names if key in told]
+    assert len(shown) >= 2
+    phrase = f"The header tells only {', '.join(shown[:-1])} and {shown[-1]} apart"
+    others = [names[key] for key in presets if key in names and key not in told]
+    assert others
+    docs = _public_docs()
+    beta3 = next(
+        s for s in docs["CHANGELOG.md"].split("\n## ")[1:]
+        if s.startswith("v26.2.0+plus.10.beta.3 ")
+    )
+    bullet = next(
+        line for line in beta3.splitlines()
+        if line.startswith('- **"Run ADetailer on an image" takes Forge Neo')
+    )
+    section = _readme_section("### Run ADetailer on an image", "### Manual mode")
+    # The family of such a model is known when it is the model loaded at the
+    # click, or when ADetailer has seen it loaded before in the session (a
+    # generation with ADetailer on, an earlier run): not after any generation
+    # (ADetailer off, then another model), and also right after picking it.
+    rule = (
+        "the model loaded at the click", "has already seen it loaded", "ADetailer on",
+        # Any earlier run that found it loaded, at its click or after its
+        # pass, also with one region (after beta 3).
+        "at the click or after the pass of an earlier run",
+    )
+    wrong = (
+        "once the WebUI has loaded it", "picking that model", "or in an earlier run",
+        # A run started while that model is loaded learns it at the click,
+        # and keeps it after another model.
+        "counts only as long as that model is still the one loaded",
+    )
+    for text in (section, bullet):
+        assert phrase in text
+        sentence = text[text.index(phrase):].split(". ")[0]
+        for name in others:
+            assert name in sentence
+        assert all(words in sentence for words in rule)
+        assert not any(words in sentence for words in wrong)
+    assert "until the WebUI has loaded it" not in section
+    assert "the WebUI has not loaded yet and whose family" not in section
+    # A pass with the tab's own VAE or text encoder loads the main model with
+    # other files: the WebUI's own check fails, so nothing is learnt.
+    for text in (section, bullet):
+        assert "the tab's own VAE or text encoder" in text
+    # The notes made after beta 3 tell the same rule, not the old ones.
+    development = _after_beta3_changelog_section(docs["CHANGELOG.md"])
+    for words in ("until the WebUI has loaded it", "in an earlier run"):
+        assert words not in development
+    changed = _readme_section("#### Changed in plus.10 beta 3", "\n\n### ")
+    assert all(words in changed for words in rule)
+    assert not any(words in changed for words in wrong)
+
+    # The rule the sentences tell, as the code has it.
+    runtime, data = _family_runtime(main=_ZIMAGE)
+    assert runtime._main_model_family() == "zimage"  # loaded at the click
+    data.load(_engine(**_SDXL), as_settings_ask=False)  # another model, then back
+    assert runtime._main_model_family() == "zimage"  # seen before: its preset
+    runtime, data = _family_runtime(main=_ZIMAGE)
+    data.load(_engine(**_SDXL), as_settings_ask=False)  # loaded with ADetailer off
+    assert runtime._main_model_family() is None  # never seen: the base values
+    runtime, data = _family_runtime(main=_ZIMAGE)
+    data.load(_engine(**_ZIMAGE), as_settings_ask=False)  # with the tab's own VAE
+    assert runtime._main_model_family() is None  # other files: not counted
+
+
+def test_the_docs_say_that_reload_ui_forgets_the_models_seen_loaded():
+    # On Forge and Forge Neo (both on AUTOMATIC1111's base) "Reload UI" runs
+    # initialize_rest -> load_scripts, which executes the script file again:
+    # _MAIN_FAMILY_SEEN, a module-level dict, starts empty, while the model
+    # the WebUI loaded stays loaded. The docs said "in this session" without
+    # telling that a Reload UI starts one, and then named only Forge Neo.
+    tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"))
+    seen = next(
+        node for node in tree.body
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "_MAIN_FAMILY_SEEN"
+    )
+    assert isinstance(seen.value, ast.Dict) and not seen.value.keys
+    data = _ForgeModels(_engine(**_ZIMAGE))
+    host = {
+        "modules": SimpleNamespace(sd_models=SimpleNamespace(model_data=data)),
+        "shared": SimpleNamespace(opts=SimpleNamespace(forge_additional_modules=list(_MAIN_FILES))),
+    }
+    runtime = _load_script(functions=_FAMILY_WARNING_FUNCTIONS, assigns=_FAMILY_WARNING_ASSIGNS, **host)
+    runtime._MAIN_FAMILY_SEEN.clear()
+    assert runtime._main_model_family() == "zimage"  # loaded at the click
+    data.load(_engine(**_SDXL), as_settings_ask=False)  # another model, then back
+    assert runtime._main_model_family() == "zimage"  # seen before: its preset
+    # Reload UI: the script file runs again, on the same WebUI data.
+    reloaded = _load_script(functions=_FAMILY_WARNING_FUNCTIONS, assigns=_FAMILY_WARNING_ASSIGNS, **host)
+    assert reloaded._main_model_family() is None  # forgotten, as after a start
+    data.load(_engine(**_ZIMAGE))  # the model loaded at the click
+    assert reloaded._main_model_family() == "zimage"  # still counts
+
+    # Classic Forge: its "UI defaults" give img2img values for SD 1.5, SDXL
+    # and Flux, so an SDXL main model whose file has no header to read (a
+    # .ckpt, or a file not found) gets them only once ADetailer has seen it
+    # loaded, and a Reload UI forgets it there too.
+    from adetailer.args import ADetailerArgs
+
+    classic_data = _ForgeModels(_engine(**_SDXL))
+    classic = {
+        **host,
+        "modules": SimpleNamespace(sd_models=SimpleNamespace(model_data=classic_data)),
+        "opts": SimpleNamespace(**_CLASSIC_FORGE_UI_DEFAULTS),
+    }
+    names = {*_FAMILY_WARNING_FUNCTIONS, "_standalone_family", "_img2img_preset_values"}
+    assigns = {*_FAMILY_WARNING_ASSIGNS, "_NEO_PRESETS", "_PRESET_I2I_OPTIONS", "_FLUX_STANDALONE"}
+    tab = ADetailerArgs()
+    forge = _load_script(functions=names, assigns=assigns, **classic)
+    forge._MAIN_FAMILY_SEEN.clear()
+    assert forge._img2img_preset_values(forge._standalone_family(tab))["cfg_scale"] == 5
+    classic_data.load(_engine(**_FLUX), as_settings_ask=False)  # another model loaded
+    assert forge._img2img_preset_values(forge._standalone_family(tab)) == {
+        "sampler": "DPM++ 2M SDE", "scheduler": "Karras", "cfg_scale": 5.0,
+    }
+    forge = _load_script(functions=names, assigns=assigns, **classic)  # Reload UI
+    assert forge._standalone_family(tab) is None  # 28 steps and CFG scale 7 again
+    assert forge._img2img_preset_values(forge._standalone_family(tab)) == {}
+
+    words = (
+        '"Reload UI" in Settings starts a new session: ADetailer then forgets '
+        "the models it had seen loaded, as after starting the WebUI, while the "
+        "model loaded at the click still counts."
+    )
+    changelog = _public_docs()["CHANGELOG.md"]
+    beta3 = next(s for s in changelog.split("\n## ")[1:] if s.startswith("v26.2.0+plus.10.beta.3 "))
+    development = _after_beta3_changelog_section(changelog)
+    texts = (
+        _readme_section("### Run ADetailer on an image", "### Manual mode"),
+        _readme_section("#### Changed in plus.10 beta 3", "\n\n### "),
+        next(line for line in beta3.splitlines()
+             if line.startswith('- **"Run ADetailer on an image" takes Forge Neo')),
+        next(line for line in development.splitlines()
+             if line.startswith('- **"Run ADetailer on an image" now remembers the family')),
+    )
+    for text in texts:
+        assert words in text
+        assert "On Forge and Forge Neo, " + words in text
+        assert 'On Forge Neo, "Reload UI"' not in text
+        assert "as after starting Forge Neo, while the model loaded at the click" not in text
+        # "So does ..." after it would tie a GGUF or Nunchaku main model to
+        # "still counts", the opposite of keeping the base values.
+        assert words + " So does" not in text
+    # In the beta 3 entry "So does" stays tied to the base values.
+    assert "the run keeps 28 steps and CFG scale 7. So does a main model" in texts[2]
+
+
+@pytest.mark.parametrize("pass_loads", ["main", "tab", "tab_files", "nothing"])
+def test_a_run_learns_the_family_of_the_main_model_its_pass_loaded(tmp_path, pass_loads):
+    # Forge Neo right after starting, or after picking a Z-Image main model
+    # ADetailer had not seen loaded: its header does not tell the family, so
+    # the run keeps the base values and its pass loads the model. A run with
+    # one region asked for the family only before its pass loaded the model:
+    # after another model and back, the next run kept the base values again,
+    # while the README says that ADetailer has already seen it loaded in an
+    # earlier run. The run now asks once more after its pass. A pass with the
+    # tab's own checkpoint, or with the main one and the tab's own VAE or text
+    # encoder (other files: the WebUI's own check fails), or no pass at all,
+    # teaches nothing.
+    family, data = _family_runtime(main=_ZIMAGE)
+    data.load(None, as_settings_ask=False)  # not loaded yet
+    script = _standalone_runtime(
+        tmp_path,
+        _main_model_family=family._main_model_family,
+        _standalone_family=lambda _args: family._main_model_family(),
+    ).AfterDetailerScript()
+
+    def inner(_p, _pp, _args, n=0):
+        family._main_model_family()  # the one region, before its pass
+        if pass_loads == "main":
+            data.load(_engine(**_ZIMAGE))  # the pass loads the main model
+        elif pass_loads == "tab":
+            data.load(_engine(**_SDXL), as_settings_ask=False)  # the tab's own
+        elif pass_loads == "tab_files":
+            data.load(_engine(**_ZIMAGE), as_settings_ask=False)  # other files
+        return pass_loads != "nothing"
+
+    script._postprocess_image_inner = inner
+    script.run_detailer_on_image(
+        Image.new("RGB", (64, 64)), SimpleNamespace(), save=False
+    )
+    data.load(_engine(**_SDXL), as_settings_ask=False)  # another model, then back
+    expected = "zimage" if pass_loads == "main" else None
+    assert family._main_model_family() == expected
+
+
+def test_a_gguf_main_model_not_loaded_yet_keeps_the_base_values_as_the_docs_say(tmp_path):
+    # A Flux main model in GGUF, common on Forge Neo, has no .safetensors
+    # header: until the WebUI loaded it (right after starting Forge Neo or
+    # picking it), its family is unknown and the run keeps 28 steps, CFG 7
+    # and the first sampler; in a folder batch only the first picture, since
+    # the pass loads the model. A limit the README and the CHANGELOG state.
+    facts, _data = _family_runtime()
+    facts._FILE_FACTS_SEEN.clear()
+    gguf = tmp_path / "flux1-dev-Q8_0.gguf"
+    gguf.write_bytes(b"GGUF" + bytes(60))
+    assert facts._model_file_facts(gguf) is None
+
+    def family(main):
+        runtime = _load_script(
+            functions={"_standalone_family"},
+            _own_checkpoint=lambda _args: None,
+            _model_file_facts=facts._model_file_facts,
+            _main_model_family=lambda: main,
+            modules=SimpleNamespace(
+                sd_models=SimpleNamespace(
+                    model_data=SimpleNamespace(
+                        forge_loading_parameters={
+                            "checkpoint_info": SimpleNamespace(filename=str(gguf))
+                        }
+                    ),
+                )
+            ),
+        )
+        return runtime._standalone_family(SimpleNamespace())
+
+    assert family(None) is None
+    assert family("flux") == "flux"
+
+    phrase = "a main model in another format than `.safetensors`, such as a flux model in gguf"
+    section = _readme_section("### Run ADetailer on an image", "### Manual mode").lower()
+    assert phrase in section
+    assert "the first picture of a folder batch keeps the values above" in section
+    assert "a folder batch uses the same settings." not in section
+    changed = _readme_section("#### Changed in plus.10 beta 3", "\n\n### ").lower()
+    assert phrase in changed
+    assert "the first picture of a folder batch" in changed
+    beta3 = next(
+        s for s in _public_docs()["CHANGELOG.md"].split("\n## ")[1:]
+        if s.startswith("v26.2.0+plus.10.beta.3 ")
+    )
+    bullet = next(
+        line for line in beta3.splitlines()
+        if line.startswith('- **"Run ADetailer on an image" takes Forge Neo')
+    ).lower()
+    assert phrase in bullet
+    assert "the first picture of a folder batch keeps those values" in bullet
+
+
+def test_a_nunchaku_flux_main_model_not_loaded_yet_keeps_the_base_values_as_the_docs_say(
+    tmp_path,
+):
+    # A Flux model in Nunchaku (SVDQ) format is a .safetensors file, but with
+    # the diffusers names of its quantized blocks, not the keys the header
+    # check tells Flux by: until ADetailer has seen it loaded (Forge Neo
+    # loads it with its Flux engine), the run keeps 28 steps, CFG 7 and the
+    # first sampler, as with a GGUF file. The docs said that the header tells
+    # Flux apart without this exception.
+    facts, _data = _family_runtime()
+    facts._FILE_FACTS_SEEN.clear()
+    svdq = _header_file(
+        tmp_path / "svdq-int4_r32-flux.1-dev.safetensors",
+        {
+            "x_embedder.weight": (3072, 64),
+            "transformer_blocks.0.attn.to_qkv.qweight": (9216, 1536),
+            "single_transformer_blocks.0.mlp_fc1.qweight": (12288, 1536),
+            "time_text_embed.guidance_embedder.linear_1.weight": (3072, 256),
+        },
+    )
+    assert facts._model_file_facts(svdq) == (None, None)
+
+    def family(main):
+        runtime = _load_script(
+            functions={"_standalone_family"},
+            _own_checkpoint=lambda _args: None,
+            _model_file_facts=facts._model_file_facts,
+            _main_model_family=lambda: main,
+            modules=SimpleNamespace(
+                sd_models=SimpleNamespace(
+                    model_data=SimpleNamespace(
+                        forge_loading_parameters={
+                            "checkpoint_info": SimpleNamespace(filename=svdq)
+                        }
+                    ),
+                )
+            ),
+        )
+        return runtime._standalone_family(SimpleNamespace())
+
+    assert family(None) is None
+    assert family("flux") == "flux"
+
+    phrase = "a flux model in nunchaku (svdq) format"
+    section = _readme_section("### Run ADetailer on an image", "### Manual mode").lower()
+    changed = _readme_section("#### Changed in plus.10 beta 3", "\n\n### ").lower()
+    beta3 = next(
+        s for s in _public_docs()["CHANGELOG.md"].split("\n## ")[1:]
+        if s.startswith("v26.2.0+plus.10.beta.3 ")
+    )
+    bullet = next(
+        line for line in beta3.splitlines()
+        if line.startswith('- **"Run ADetailer on an image" takes Forge Neo')
+    ).lower()
+    alt = next(
+        line for line in _public_docs()["README.md"].splitlines()
+        if 'src="docs/img/cover-plus10.jpg"' in line
+    ).lower()
+    for text in (section, changed, bullet):
+        assert phrase in text
+    # The stable cover promises the preset only when ADetailer recognises
+    # the family, which a Nunchaku main model not loaded yet is not.
+    assert "when adetailer recognises the family" in alt
+    assert "SVDQ: other engines" not in _SCRIPT_PATH.read_text(encoding="utf-8")
 
 
 # A picture's parameters as the WebUI writes them, with a tab's own prompt in
@@ -1776,6 +2270,61 @@ def test_image_prompt_option_gives_the_result_the_pictures_own_prompts(tmp_path,
     script.run_detailer_on_image(result, SimpleNamespace(), save=False)
     main = "a woman in a garden, smile\ndetailed eyes"
     assert (shells[1].prompt, shells[1].negative_prompt) == (main, "blurry, lowres")
+
+
+_SAVED_WITH_COMMENTS = (
+    "a woman # old try <lora:style:1>\nsmile /* note */\n"
+    "Negative prompt: blurry // lowres\n" + _SAVED_PARAMETERS.split("\n")[-1]
+)
+
+
+@pytest.mark.parametrize("save", [False, True])
+@pytest.mark.parametrize(
+    ("strip", "data", "prompt", "negative"),
+    [
+        # Forge Neo with Save Raw Comments: the pass runs without its
+        # Comments script, so the comments (and a LoRA in one) are taken out.
+        ("_neo_strip_comments", {}, "a woman\nsmile ", "blurry"),
+        # AUTOMATIC1111's syntax: "#" alone.
+        ("_a1111_strip_comments", {}, "a woman \nsmile /* note */", "blurry // lowres"),
+        # Prompt comments off, or a WebUI without the script: as saved.
+        (
+            "_neo_strip_comments", {"enable_prompt_comments": False},
+            "a woman # old try <lora:style:1>\nsmile /* note */", "blurry // lowres",
+        ),
+        (None, {}, "a woman # old try <lora:style:1>\nsmile /* note */", "blurry // lowres"),
+    ],
+)
+def test_image_prompt_option_takes_the_comments_out_of_the_pass_only(
+    tmp_path, save, strip, data, prompt, negative
+):
+    saved = []
+    strip = globals()[strip] if strip else None  # defined further down
+    comments = SimpleNamespace(
+        script_class=type("ScriptStripComments", (), {"__module__": "comments.py"}),
+        module=SimpleNamespace(strip_comments=strip),
+    )
+    script, shells = _region_pass_runtime(tmp_path, on=True, saved=saved)
+    _globals = script.run_detailer_on_image.__globals__
+    _globals["scripts"] = SimpleNamespace(scripts_data=[comments] if strip else [])
+    _globals["opts"].data.update(data)
+
+    result, status = script.run_detailer_on_image(
+        _picture_with_parameters("png", _SAVED_WITH_COMMENTS), SimpleNamespace(),
+        save=save,
+    )
+
+    assert status.startswith("✅ ADetailer pass complete.")
+    (p,) = shells
+    assert (p.prompt, p.negative_prompt) == (prompt, negative)
+    assert (p.all_prompts, p.all_negative_prompts) == ([prompt], [negative])
+    # The result keeps the prompts saved in the picture, comments included.
+    expected = (
+        "a woman # old try <lora:style:1>\nsmile /* note */\n"
+        "Negative prompt: blurry // lowres\n" + _REGION_PARAMETERS_LINE
+    )
+    assert result.info["parameters"] == expected
+    assert [kwargs["info"] for kwargs in saved] == ([expected] if save else [])
 
 
 @pytest.mark.parametrize(("on", "kind"), [(None, "png"), (False, "png")])
@@ -4769,6 +5318,42 @@ def test_a_separate_detailer_checkpoint_keeps_the_host_distilled_cfg_scale(
     assert i2i.distilled_cfg_scale == expected
 
 
+@pytest.mark.parametrize(
+    ("use_checkpoint", "checkpoint"),
+    [
+        (True, "flux1-dev.safetensors"),
+        (True, "Use same checkpoint"),
+        (False, "flux1-dev.safetensors"),
+    ],
+)
+def test_run_on_an_image_passes_the_preset_distilled_cfg_scale_with_a_tab_checkpoint(
+    use_checkpoint, checkpoint
+):
+    # "Run ADetailer on an image" reads the preset of the family of the
+    # model that runs, the tab's own checkpoint included: its Distilled CFG
+    # (Shift) is made for that model and reaches the pass. A generation's
+    # value stays dropped (the test above).
+    from adetailer.args import ADetailerArgs
+
+    script = _i2i_script(
+        _ForgeI2I,
+        methods={"get_override_settings"},
+        _is_forge_modules=lambda: True,
+        _forge_wanted_modules=lambda _args: None,
+    )
+    args = ADetailerArgs(
+        ad_model="face_yolov8n.pt", ad_use_checkpoint=use_checkpoint,
+        ad_checkpoint=checkpoint,
+    )
+    shell = _txt2img_p(distilled_cfg_scale=2.0, _ad_standalone=True)
+
+    assert script.get_i2i_p(shell, args, None).distilled_cfg_scale == 2.0
+    # No preset value (a family without one, or an unknown one): the
+    # WebUI's own default stays.
+    shell = _txt2img_p(_ad_standalone=True)
+    assert script.get_i2i_p(shell, args, None).distilled_cfg_scale == 3.5
+
+
 def test_saved_step_images_carry_their_own_seed_and_prompt():
     # The -ad-before / -ad-preview / -ad-step files of images 2 and later
     # carried image 1's seed and prompts, so PNG Info recreated image 1.
@@ -5424,7 +6009,7 @@ def test_the_stable_release_date_comes_after_the_beta_it_fixes():
     date = re.search(r"(\d{4}-\d{2}-\d{2})$", heading).group(1)
     section = changelog[changelog.index(heading):]
     section = section[: section.index("\n## ")]
-    fixed = re.search(r"\*\*Fixed since beta (\d+)\*\*", section)
+    fixed = re.search(r"\*\*(?:Added|Changed|Fixed) since beta (\d+)(?::[^*]+)?\*\*", section)
     if fixed:
         beta = next(
             line for line in changelog.splitlines()
@@ -5526,6 +6111,262 @@ def test_the_readme_credits_name_every_fork_plus9_took_an_idea_from():
     )
     for fork in sorted(forks):
         assert f"[{fork}](https://github.com/{fork})" in credits, fork
+
+
+def test_the_readme_credits_name_every_idea_plus10_beta1_took_from_a_fork():
+    # The beta 1 notes name the fork and the commit of each borrowed idea,
+    # but the Credits of the README named only one commit of one fork.
+    changelog = _public_docs()["CHANGELOG.md"]
+    beta1 = changelog[
+        changelog.index("## v26.2.0+plus.10.beta.1 "): changelog.index("## v26.2.0+plus.9 ")
+    ]
+    forks = set(re.findall(r"[Ii]dea from the \[([\w.-]+/[\w.-]+)\]", beta1))
+    forks |= set(re.findall(r"\) and from \[([\w.-]+/[\w.-]+)\]\(https://github\.com/", beta1))
+    commits = set(re.findall(r"fork \(commit ([0-9a-f]{7})\)", beta1))
+    assert {"IOSakaki/adetailer", "Haoming02/ADetailer-Neo"} <= forks, forks
+    assert len(commits) >= 3, commits
+    credits = next(
+        line for line in _readme_section("## Credits", "## See also").splitlines()
+        if line.startswith("- 🟢 plus.10 takes up ideas")
+    )
+    for fork in sorted(forks):
+        assert f"[{fork}](https://github.com/{fork})" in credits, fork
+    for commit in sorted(commits):
+        assert commit in credits, commit
+
+
+def test_the_readme_says_where_the_steps_of_a_run_with_the_saved_prompt_come_from():
+    # With the prompt saved in the picture the tab's steps and sampler are
+    # used only with "Use separate steps" and "Use separate sampler": without
+    # them the run takes its base values, not the tab's sliders.
+    script = _SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "if args.ad_use_steps:\n            return args.ad_steps" in script.replace("\r\n", "\n")
+    assert "if args.ad_use_sampler:" in script
+    section = _readme_section("### Many pictures, each with its own prompt", "\n### ")
+    line = next(
+        line for line in section.splitlines()
+        if line.startswith("- Only the two prompts are taken")
+    )
+    assert "the steps and sampler come from the tab (" not in line
+    assert '"Use separate steps"' in line
+    assert '"Use separate sampler"' in line
+    assert "(#run-adetailer-on-an-image)" in line
+    assert "preset" in line
+
+
+def test_the_beta3_notes_do_not_say_other_models_keep_the_old_values_on_forge_neo():
+    # The Fixed entry of beta 3 (issue #9) said that the models other than
+    # Flux keep 28 steps and CFG scale 7, while the Changed entry right below
+    # it, and the code, give every family with a Forge Neo preset its values.
+    changelog = _public_docs()["CHANGELOG.md"]
+    beta3 = changelog[
+        changelog.index("## v26.2.0+plus.10.beta.3 "): changelog.index("## v26.2.0+plus.10.beta.2 ")
+    ]
+    fixed = next(
+        line for line in beta3.splitlines()
+        if line.startswith('- **With a Flux model, "Run ADetailer on an image" used CFG scale 7')
+    )
+    assert "Other models (apart from" not in fixed
+    assert "On Forge Neo the other model families with a preset get its values" in fixed
+    assert "a tab checkpoint whose family cannot be read" in fixed
+    assert "for every model family that has a preset, not only Flux" in beta3
+
+
+def test_the_cover_text_does_not_promise_the_values_after_any_model_change():
+    # Right after another main model is picked, only an SD 1.5, SDXL or Flux
+    # model in .safetensors is read from the header of its file: the others
+    # keep the base values until ADetailer has seen them loaded. The stable
+    # cover sits at the top of the README; the plus.9 cover is gone.
+    readme = _public_docs()["README.md"]
+    covers = [line for line in readme.splitlines() if '<img src="docs/img/cover-' in line]
+    assert 'src="docs/img/cover-plus10.jpg"' in covers[0]
+    assert not any("cover-plus9.jpg" in line or "cover-beta.jpg" in line for line in covers)
+    alt = covers[0]
+    assert "right after a model change" not in alt
+    assert "right after picking" not in alt
+    assert "on Forge Neo when ADetailer recognises the family" in alt
+
+
+def test_the_beta3_banner_and_title_say_only_the_families_with_a_preset():
+    # Forge Neo has no preset for SD 2 and Chroma: those keep 28 steps and
+    # CFG scale 7. The README banner and the title of the beta 3 Changed entry
+    # said that the run takes the preset for every model family.
+    script = _SCRIPT_PATH.read_text(encoding="utf-8")
+    presets = script[script.index("\n_NEO_PRESETS = "):]
+    presets = presets[: presets.index("\n}\n")]
+    assert '"sdxl"' in presets
+    assert '"chroma"' not in presets and '"sd2"' not in presets
+    readme = _public_docs()["README.md"]
+    banner = next(
+        line for line in readme.splitlines()
+        if line.startswith("🟢 **plus.10 is out** as the stable release v26.2.0+plus.10.")
+    )
+    assert "for every model family, and" not in banner
+    assert "for every model family that has one, and its status says" in banner
+    changelog = _public_docs()["CHANGELOG.md"]
+    beta3 = changelog[
+        changelog.index("## v26.2.0+plus.10.beta.3 "): changelog.index("## v26.2.0+plus.10.beta.2 ")
+    ]
+    assert "for every model family, not only Flux" not in beta3
+
+
+def test_the_faq_names_yoloe_among_the_detectors_read_each_time():
+    # A YOLOE detector with text prompts is never kept loaded, as YOLO-World,
+    # also with its classes field empty; the FAQ on speed named only
+    # YOLO-World among the detectors still read from their file each time.
+    from adetailer.classes import is_open_vocab_model
+
+    assert is_open_vocab_model("yoloe-26n-seg.pt")
+    assert not is_open_vocab_model("yoloe-11s-seg-pf.pt")
+    source = (_SCRIPT_PATH.parents[1] / "adetailer" / "ultralytics.py").read_text(encoding="utf-8")
+    assert "if not keep or is_open_vocab_model(model_path):" in source
+    faq = _readme_section("### Does ADetailer Ultimate slow generation down?", "\n### ")
+    line = next(line for line in faq.splitlines() if "are read as before" in line)
+    assert (
+        "YOLO-World detectors, YOLOE detectors with text prompts (not the "
+        "prompt-free `-pf` ones) and detectors that store no detection size "
+        "of their own are read as before"
+    ) in line
+
+
+def test_the_docs_say_which_main_models_the_skip_reads_before_their_first_load(tmp_path, capsys):
+    # Right after the WebUI started the main model's family is read from the
+    # header of its file, which tells only SD 1.5, SDXL and Flux: with a
+    # Chroma (or Z-Image, Lumina, SD 2, GGUF) main model nothing is skipped
+    # until that model was loaded once. The README and the beta 2 notes said
+    # that the skip works right after the start, for every main model.
+    control, control_data, _files = _skip_runtime(tmp_path)
+    _not_loaded_yet(
+        control, control_data,
+        _header_file(tmp_path / "Stable-diffusion" / "flux-main.safetensors", _FLUX_KEYS),
+    )
+    assert control._unloadable_tab_checkpoint(SimpleNamespace(), _own_tab(), 0, _OWN)
+    capsys.readouterr()
+    runtime, data, _files = _skip_runtime(tmp_path)
+    chroma = {**_FLUX_KEYS, "distilled_guidance_layer.norms.0.scale": (5120,)}
+    _not_loaded_yet(
+        runtime, data,
+        _header_file(tmp_path / "Stable-diffusion" / "chroma-main.safetensors", chroma),
+    )
+    assert runtime._unloadable_tab_checkpoint(SimpleNamespace(), _own_tab(), 0, _OWN) == ""
+
+    readme_line = next(
+        line for line in _public_docs()["README.md"].splitlines()
+        if line.startswith("- From plus.10, on Forge and Forge Neo, a tab whose checkpoint")
+    )
+    beta2_entry = next(
+        line for line in _beta2_changelog_section().splitlines()
+        if line.startswith("- **A tab whose checkpoint cannot be loaded with the VAE file of its pass is skipped")
+    )
+    for text in (readme_line, beta2_entry):
+        assert "works also right after the WebUI started, before" not in text
+        assert "also works right after the WebUI started, before" not in text
+        assert (
+            "Right after the WebUI started, before the main model was ever loaded, "
+            "the first case is recognised only when the header of the main "
+            "checkpoint's `.safetensors` file tells its family, SD 1.5, SDXL or Flux"
+        ) in text
+        assert "Chroma, Z-Image, Lumina, SD 2" in text
+        assert "GGUF" in text
+        # Before that first load the main model's files that the pass keeps
+        # must be readable too, in both cases (the code below).
+        assert (
+            "Before that first load the files of the main model that the pass "
+            "keeps (its VAE and text encoders) must also be readable "
+            "`.safetensors` files, in both cases"
+        ) in text
+        assert "with a text encoder in GGUF, for example" in text
+        assert (
+            "and then only when the tab's checkpoint has another number of "
+            "latent channels than the main model"
+        ) in text
+        # The text encoders are not checked as a cause of a failed load, but
+        # one that is not readable stops the skip (the sentences above).
+        assert (
+            "Only the VAE file is checked as a cause of a failed load, not the "
+            "text encoders (one that is not readable can only stop the skip, "
+            "as said above)"
+        ) in text
+        assert "Only the VAE file is checked, not the text encoders" not in text
+    # After "Reload UI" ADetailer has forgotten the main models it had seen
+    # loaded (_MAIN_FAMILY_SEEN, the test of Reload UI above), as at a start.
+    development = _after_beta3_changelog_section(_public_docs()["CHANGELOG.md"])
+    dev_entry = next(
+        line for line in development.splitlines()
+        if line.startswith("- **The README and the beta 2 notes now say which main models the skip")
+    )
+    # The README, the beta 2 notes and the entry that fixed them say it alike.
+    for text in (readme_line, beta2_entry, dev_entry):
+        assert (
+            'After "Reload UI" in Settings it is the same as right after the start, '
+            "unless the main model with its files is still the one loaded: Reload "
+            "UI makes ADetailer forget the main models it had seen loaded."
+        ) in text
+    assert "The same holds in both cases of the skip" in dev_entry
+    assert "such as a text encoder in GGUF" in dev_entry
+    # As the README says: after that first load, with such a file, only a
+    # checkpoint with other latent channels than the main model is skipped.
+    assert (
+        "such as a text encoder in GGUF, common on Forge Neo; after that first "
+        "load the tab is skipped only when its checkpoint has another number "
+        "of latent channels than the main model."
+    ) in dev_entry
+
+    # A Flux .safetensors main model with a T5 text encoder in GGUF, common
+    # on Forge Neo: its header tells Flux, but the GGUF file cannot be read.
+    # Both cases: the tab's SDXL checkpoint keeping the main Flux VAE file,
+    # and the same tab with a Flux VAE file chosen in its 'Use separate VAE'.
+    files = _skip_files(tmp_path)
+    gguf = tmp_path / "text_encoder" / "t5xxl-Q8_0.gguf"
+    gguf.write_bytes(b"GGUF" + b"\0" * 32)
+    own_vae = _header_file(tmp_path / "VAE" / "own-ae.safetensors", _FLUX_VAE_KEYS)
+    flux_main = _header_file(tmp_path / "Stable-diffusion" / "flux-main.safetensors", _FLUX_KEYS)
+    for override in (_OWN, {**_OWN, "forge_additional_modules": [str(gguf), own_vae]}):
+        runtime, data, files = _skip_runtime(tmp_path, main_files=[files.flux_vae, str(gguf)])
+        # Once the main model was loaded: skipped.
+        assert runtime._unloadable_tab_checkpoint(SimpleNamespace(), _own_tab(), 0, override)
+        # Before its first load: not skipped, as the documents say.
+        _not_loaded_yet(runtime, data, flux_main)
+        assert runtime._unloadable_tab_checkpoint(SimpleNamespace(), _own_tab(), 0, override) == ""
+    # The control before the first load: the tab's own Flux VAE file with a
+    # .safetensors T5 instead of the main model's GGUF one is skipped.
+    readable = {**_OWN, "forge_additional_modules": [files.t5, own_vae]}
+    assert runtime._unloadable_tab_checkpoint(SimpleNamespace(), _own_tab(), 0, readable)
+    # After the load, a tab whose checkpoint has the main model's channels
+    # (the main Flux one, loaded again with an SDXL VAE file chosen in the
+    # tab) is still not skipped with the GGUF file kept; with a .safetensors
+    # T5 kept it is.
+    from adetailer.args import ADetailerArgs
+
+    no_own = ADetailerArgs(ad_model="face_yolov8n.pt", ad_use_vae=True, ad_vae="sdxl_vae.safetensors")
+    for kept, expected in ((str(gguf), False), (files.t5, True)):
+        runtime, data, files = _skip_runtime(tmp_path, main_files=[files.flux_vae, kept])
+        data.forge_loading_parameters["checkpoint_info"] = SimpleNamespace(filename=flux_main)
+        data.load(_engine(**_FLUX))
+        assert runtime._main_model_family() == "flux"
+        override = {"forge_additional_modules": [kept, files.sdxl_vae]}
+        line = runtime._unloadable_tab_checkpoint(SimpleNamespace(), no_own, 0, override)
+        assert bool(line) is expected
+
+
+def test_the_users_requests_table_has_the_issue_fixed_in_beta_3():
+    # Beta 3 fixes issue #9 and the legend above the table named beta 3, but
+    # the table stopped at #8. From the stable plus.10 the row points at the
+    # stable release, whose tag holds a "+" written as %2B in the link.
+    readme = _public_docs()["README.md"]
+    table = _readme_section("## 🙋 Requested by users", "### Also solved")
+    assert "🟡 in testing in a beta (none right now)" in table
+    assert "plus.10 beta 3" not in table
+    row = next(
+        line for line in readme.splitlines()
+        if line.startswith("| [#9](https://github.com/xXIlRizzoXx/adetailer-ultimate/issues/9)")
+    )
+    assert (
+        "🟢 [v26.2.0+plus.10](https://github.com/xXIlRizzoXx/adetailer-ultimate"
+        "/releases/tag/v26.2.0%2Bplus.10)"
+    ) in row
+    assert "🟡" not in row and "beta" not in row
+    assert "(#run-adetailer-on-an-image)" in row
 
 
 def test_the_known_issues_say_pasted_parameters_can_show_an_empty_detector_menu():
@@ -5652,11 +6493,11 @@ def test_the_docs_do_not_promise_that_the_mirror_never_gets_the_token():
     for text in (summary, builtin, faq, entry):
         assert "`HF_ENDPOINT`" in text
     # The stable plus.9 still sends it with HF_ENDPOINT on the mirror; from
-    # plus.10 beta 1 hf-mirror.com does not get it, another host still does.
+    # plus.10 (its beta 1) hf-mirror.com does not get it, another host still does.
     for text in (builtin, faq):
         assert "in the stable plus.9 the Hugging Face library sends the token there" in text
         assert (
-            "🟡 from plus.10 beta 1 the token is not sent to hf-mirror.com or its"
+            "; from plus.10 the token is not sent to hf-mirror.com or its"
             " subdomains, and only another host set with `HF_ENDPOINT` still gets it"
         ) in text
     beta = changelog[
@@ -5669,7 +6510,7 @@ def test_the_docs_do_not_promise_that_the_mirror_never_gets_the_token():
     assert "your Hugging Face token is no longer sent to the mirror.**" in fixed
     assert "another mirror host set with `HF_ENDPOINT` still gets the token" in fixed
     assert "v26.2.0+plus.9 and earlier releases had the same problem." in fixed
-    note = next(s for s in lines if s.startswith("- 🟡 With the `HF_ENDPOINT` variable set to"))
+    note = next(s for s in lines if s.startswith("- 🟢 With the `HF_ENDPOINT` variable set to"))
     assert "no longer sends your Hugging Face token to the mirror" in note
     assert "another mirror host set with `HF_ENDPOINT` still gets the token" in note
 
@@ -8009,6 +8850,119 @@ def test_keep_transparency_option_gives_an_unchanged_picture_its_transparency(
     assert _alpha(image) == _alpha(cut_out)
 
 
+def _see_through_cut_out():
+    """A cut-out with see-through pixels, as most real ones have: a soft
+    edge (200, 30, 30, alpha 100) at the bottom and a soft shadow (0, 0, 0,
+    alpha 128) on the right, far from where the pass draws."""
+    picture = _cut_out("RGBA")
+    picture.paste((200, 30, 30, 100), (8, 48, 56, 56))
+    picture.paste((0, 0, 0, 128), (56, 8, 60, 56))
+    return picture
+
+
+def _visible_pixels(picture, skip=(24, 24, 40, 40)):
+    """Every pixel that shows (alpha above 0), outside the square the pass
+    drew on."""
+    picture = picture.convert("RGBA")
+    return [
+        (x, y, picture.getpixel((x, y)))
+        for y in range(picture.height)
+        for x in range(picture.width)
+        if picture.getpixel((x, y))[3] > 0
+        and not (skip[0] <= x < skip[2] and skip[1] <= y < skip[3])
+    ]
+
+
+@pytest.mark.parametrize("detected", [False, True])
+def test_keep_transparency_option_keeps_the_colour_of_see_through_pixels(
+    tmp_path, detected
+):
+    # The pass works on the picture filled with the img2img background
+    # colour, which mixes it into every see-through pixel; only the alpha
+    # channel went back on the result, so soft edges and shadows came out
+    # lighter (a light halo on a dark background), also when nothing was
+    # detected and the status said "image unchanged". The pixels the pass
+    # did not draw on now get the picture's own colours back, also in the
+    # PNG saved to the ADetailer-Inpaint folder.
+    script, files, _passes = _keep_transparency_runtime(tmp_path, on=True)
+    if not detected:
+        script._postprocess_image_inner = lambda *_args, **_kwargs: False
+    cut_out = _see_through_cut_out()
+
+    result, status = script.run_detailer_on_image(cut_out, SimpleNamespace(), save=True)
+
+    assert result.mode == "RGBA"
+    assert result.getpixel((30, 50)) == (200, 30, 30, 100)
+    assert result.getpixel((57, 30)) == (0, 0, 0, 128)
+    assert _visible_pixels(result) == _visible_pixels(cut_out)
+    if detected:
+        assert result.getpixel((30, 30)) == (0, 0, 255, 255)
+        (saved,) = files
+        with Image.open(saved) as file:
+            assert _visible_pixels(file) == _visible_pixels(cut_out)
+    else:
+        assert status == "ℹ️ Nothing detected — image unchanged."
+        # The whole picture, as it shows, is the one given.
+        assert _visible_pixels(result, skip=(0, 0, 0, 0)) == _visible_pixels(
+            cut_out, skip=(0, 0, 0, 0)
+        )
+    # Where the picture is fully transparent the filled colour stays under the
+    # alpha, as before.
+    assert result.getpixel((0, 0)) == (255, 255, 255, 0)
+
+
+def test_keep_transparency_option_saved_without_it_keeps_the_filled_picture(tmp_path):
+    # A file format without transparency (JPEG) drops the alpha channel of
+    # the result: the saved file shows the picture filled, as with the option
+    # off, and see-through pixels keep the colour mixed with the background.
+    script, files, _passes = _keep_transparency_runtime(tmp_path, on=True, fmt="jpg")
+    cut_out = _see_through_cut_out()
+
+    result, status = script.run_detailer_on_image(cut_out, SimpleNamespace(), save=True)
+
+    expected = _host_flatten(cut_out, "#ffffff")
+    expected.paste((0, 0, 255), (24, 24, 40, 40))
+    assert result.mode == "RGBA"
+    assert _alpha(result) == _alpha(cut_out)
+    assert result.convert("RGB").tobytes() == expected.tobytes()
+    assert status.endswith("'jpg' files without it.")
+
+
+def test_with_transparency_takes_the_background_out_of_drawn_see_through_pixels():
+    # A see-through pixel the pass drew on was drawn on the filled picture:
+    # the background colour mixed in is taken out, so the result shown on
+    # that background looks as the pass drew it. Without the background (a
+    # WebUI that could not fill the picture) only the alpha goes back.
+    namespace = {"Image": Image}
+    tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"))
+    (node,) = [
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_with_transparency"
+    ]
+    module = ast.Module(body=[node], type_ignores=[])
+    exec(compile(module, str(_SCRIPT_PATH), "exec"), namespace)
+    with_transparency = namespace["_with_transparency"]
+    source = Image.new("RGBA", (4, 4), (200, 30, 30, 100))
+    filled = _host_flatten(source, "#808080")
+    drawn = filled.copy()
+    drawn.putpixel((1, 1), (150, 110, 110))
+    alpha = source.getchannel("A")
+
+    result = with_transparency(drawn, alpha, source, filled, "#808080")
+
+    assert result.getpixel((0, 0)) == (200, 30, 30, 100)
+    red, green, blue, a = result.getpixel((1, 1))
+    assert a == 100
+    shown = _host_flatten(result, "#808080").getpixel((1, 1))
+    assert all(abs(c - d) <= 1 for c, d in zip(shown, (150, 110, 110)))
+    # A result of another size: the colour is taken out pixel by pixel.
+    small = with_transparency(filled.resize((2, 2)), alpha, source, filled, "#808080")
+    assert all(abs(c - d) <= 2 for c, d in zip(small.getpixel((0, 0)), (200, 30, 30, 100)))
+    # Without the background colour: as before.
+    plain = with_transparency(filled, alpha)
+    assert plain.getpixel((0, 0)) == (*filled.getpixel((0, 0)), 100)
+
+
 @pytest.mark.parametrize("on", [False, True])
 def test_keep_transparency_option_keeps_the_parameters_of_the_prompt_option(
     tmp_path, on
@@ -8199,8 +9153,15 @@ def test_keep_transparency_option_holds_for_skip_img2img(tmp_path, capsys, mode)
     assert (saved.mode, saved.size) == ("RGBA", (64, 64))
     assert _alpha(saved) == _alpha(cut_out)
     assert saved.getpixel((32, 32)) == (0, 0, 255, 255)
-    # Under the alpha, the filled result: a JPEG of it shows the same picture.
-    assert saved.convert("RGB").tobytes() == detailed.tobytes()
+    # Under the alpha, the filled result where the picture is transparent or
+    # opaque, and the picture's own colours where it is see-through (the
+    # filled result had the background colour mixed in there).
+    see_through = cut_out.convert("RGBA").getchannel("A").point(
+        lambda v: 255 if 0 < v < 255 else 0
+    )
+    expected = detailed.copy()
+    expected.paste(cut_out.convert("RGB"), mask=see_through)
+    assert saved.convert("RGB").tobytes() == expected.tobytes()
     # The WebUI reuses the init image for the next batches.
     assert p.init_images == [cut_out]
     assert cut_out.mode == mode
@@ -8208,6 +9169,86 @@ def test_keep_transparency_option_holds_for_skip_img2img(tmp_path, capsys, mode)
     _a1111_writer(saved, "", str(name), ".png")
     with Image.open(name) as file:
         assert _alpha(file) == _alpha(cut_out)
+    assert "transparency" not in capsys.readouterr().err
+    assert p.comments == {}
+
+
+@pytest.mark.parametrize(
+    ("fmt", "saved_files", "own_colours"),
+    [
+        ("png", True, True),
+        ("png", False, True),
+        ("jpg", False, False),
+        ("jpg", True, False),
+    ],
+)
+def test_keep_transparency_option_keeps_see_through_colours_with_skip_img2img(
+    fmt, saved_files, own_colours
+):
+    # With Skip img2img the see-through pixels (soft edges, shadows) came out
+    # with the img2img background colour mixed in. They get the picture's own
+    # colours back, unless the WebUI's file format has no transparency (JPEG):
+    # the saved file, the API's answer and the gallery's Save button show the
+    # picture filled, as with the option off, also when the job saves
+    # nothing, so the colours under the alpha stay filled.
+    cut_out = _see_through_cut_out()
+    run, _passes = _skip_img2img_transparency_job(on=True, fmt=fmt)
+    p = _img2img_p(cut_out, saved=saved_files)
+
+    detailed, saved = run(p)
+
+    assert saved.mode == "RGBA"
+    assert _alpha(saved) == _alpha(cut_out)
+    assert saved.getpixel((32, 32)) == (0, 0, 255, 255)
+    if own_colours:
+        assert saved.getpixel((57, 30)) == (0, 0, 0, 128)
+        assert _visible_pixels(saved) == _visible_pixels(cut_out)
+    else:
+        assert saved.convert("RGB").tobytes() == detailed.tobytes()
+    assert not getattr(p, "_ad_skip_fill", None)
+
+
+@pytest.mark.parametrize(
+    ("fmt", "writer", "lossy"),
+    [
+        ("jpg", _a1111_writer, True),
+        ("webp", _a1111_writer, True),
+        ("jpg", _neo_writer, True),
+        ("webp", _neo_writer, False),
+        ("png", _a1111_writer, False),
+    ],
+)
+def test_keep_transparency_option_skip_img2img_unsaved_result_without_alpha_is_as_option_off(
+    capsys, fmt, writer, lossy
+):
+    # The job saves nothing (an API request with save_images off, the
+    # default; "Always save all generated images" off), but the WebUI still
+    # writes the result in its file format: the API's answer
+    # (encode_pil_to_base64) and the gallery's Save button drop the alpha
+    # with convert("RGB") in a JPEG (and a WebP on AUTOMATIC1111). There a
+    # soft shadow (0, 0, 0, alpha 128) came out as a black patch and a soft
+    # edge as a hard one: the result shows the picture filled, as with the
+    # option off. A format with transparency keeps the picture's colours.
+    cut_out = _see_through_cut_out()
+    off_run, _passes = _skip_img2img_transparency_job(on=False, fmt=fmt, writer=writer)
+    _detailed, off = off_run(_img2img_p(cut_out, saved=False))
+    run, _passes = _skip_img2img_transparency_job(on=True, fmt=fmt, writer=writer)
+    p = _img2img_p(cut_out, saved=False)
+
+    _detailed, kept = run(p)
+
+    assert kept.mode == "RGBA"
+    assert _alpha(kept) == _alpha(cut_out)
+    # What the API's encoder and the Save button do in such a format.
+    flat = kept.convert("RGB")
+    if lossy:
+        assert flat.tobytes() == off.convert("RGB").tobytes()
+        assert flat.getpixel((57, 30)) == off.getpixel((57, 30)) != (0, 0, 0)
+        assert flat.getpixel((30, 50)) == off.getpixel((30, 50)) != (200, 30, 30)
+    else:
+        assert kept.getpixel((57, 30)) == (0, 0, 0, 128)
+        assert _visible_pixels(kept) == _visible_pixels(cut_out)
+    # Nothing is saved: no note.
     assert "transparency" not in capsys.readouterr().err
     assert p.comments == {}
 
@@ -9839,6 +10880,21 @@ def test_the_changelog_dates_the_bbox_note_to_beta_2():
 _IN_DEVELOPMENT_HEADING = "## In development"
 
 
+def _after_beta3_changelog_section(changelog):
+    """The section of the changes made after plus.10 beta 3: they were kept
+    under the "In development" heading on top until the stable v26.2.0+plus.10
+    took them, as its own changes since beta 3."""
+    sections = changelog.split("\n## ")[1:]
+    stable = [s for s in sections if s.startswith("v26.2.0+plus.10 ")]
+    assert len(stable) == 1, "one section of the stable plus.10"
+    section = stable[0]
+    # It comes right above beta 3 and says it is beta 3 with these changes.
+    assert sections[sections.index(section) + 1].startswith("v26.2.0+plus.10.beta.3 ")
+    assert "It is beta 3 (v26.2.0+plus.10.beta.3, below) with the changes listed in this section" in section
+    assert "\n**Added since beta 3: console**\n" in section
+    return section
+
+
 def _released_headings(changelog):
     """The ``## `` headings of ``changelog``, without the one of the changes
     still in development."""
@@ -11406,6 +12462,92 @@ def test_the_readme_says_which_base_settings_a_standalone_run_uses():
     assert f"the {flux['scheduler']} scheduler" in section
 
 
+def test_the_troubleshooting_tells_the_base_settings_of_beta_3():
+    # "Problems and fixes" still gave only the values of before beta 3 and
+    # told to tick the "Use separate ..." options for Flux dev, while Forge
+    # Neo now takes its preset and a Flux model gets Forge's Flux values.
+    tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"))
+    flux = ast.literal_eval(next(
+        node.value for node in tree.body
+        if isinstance(node, ast.Assign)
+        and getattr(node.targets[0], "id", "") == "_FLUX_STANDALONE"
+    ))
+    section = _readme_section("### Existing images and folder runs", "\n\n### ")
+    bullet = next(
+        line for line in section.splitlines()
+        if line.startswith("- Steps, CFG scale and sampler come from")
+    )
+    assert "28 steps, CFG scale 7" in bullet
+    assert "From plus.10, on Forge Neo" in bullet
+    assert "preset in Settings for the family of its model" in bullet
+    assert f"{flux['steps']} steps, CFG scale {flux['cfg_scale']:g}, {flux['sampler']}" in bullet
+    assert f"the {flux['scheduler']} scheduler" in bullet
+    assert "(#run-adetailer-on-an-image)" in bullet
+    assert "Flux dev" not in bullet
+    assert "AUTOMATIC1111 and reForge" in bullet
+
+
+def test_the_readme_tells_the_preset_distilled_cfg_of_a_run_with_a_tab_checkpoint():
+    # With a separate checkpoint a generation keeps the default Distilled CFG
+    # 3.5, but "Run ADetailer on an image" on Forge Neo passes the one of the
+    # preset (get_i2i_p, _ad_standalone): the two general sentences said 3.5.
+    lines = _public_docs()["README.md"].splitlines()
+    for words in ("it uses the default, 3.5", "it uses the WebUI's default, 3.5"):
+        line = next(line for line in lines if words in line)
+        sentence = line[line.index(words):].split(". ")[0]
+        assert 'except in "Run ADetailer on an image" on Forge Neo' in sentence
+        assert "Distilled CFG (Shift) of the preset" in sentence
+        assert "(#run-adetailer-on-an-image)" in sentence
+        # The family of a tab checkpoint is read from its header alone (SD
+        # 1.5, SDXL, Flux): any other gets no preset, so no Shift either.
+        assert "when that preset has one" in sentence
+        assert "the tab's checkpoint when it has one" not in sentence
+    run = _readme_section("### Run ADetailer on an image", "### Manual mode")
+    assert "the Distilled CFG (Shift) of its preset reaches the pass too" in run
+
+
+def test_the_notes_say_whose_preset_gives_the_shift_with_a_tab_checkpoint():
+    # A tab checkpoint the WebUI does not list runs as the main model, so the
+    # Shift comes from the main model's preset, not from that checkpoint's
+    # family, as the note made after beta 3 said.
+    development = _after_beta3_changelog_section(_public_docs()["CHANGELOG.md"])
+    line = next(
+        s for s in development.splitlines()
+        if s.startswith("- **With the tab's own checkpoint, the Distilled CFG (Shift) of the preset")
+    )
+    assert "read it from the preset of that checkpoint's family, as" not in line
+    assert (
+        "read it from the preset it takes its values from (that checkpoint's "
+        "family, or the main model's when the WebUI does not list that checkpoint "
+        "and runs the main model instead, as in the entry above)"
+    ) in line
+    # With the WebUI's settings frozen the Shift already reached the pass in
+    # beta 3: only a checkpoint the WebUI does not list is meant here.
+    assert "runs instead, as in the entry above" not in line
+
+    runtime = _load_script(
+        functions={"_standalone_family", "_img2img_preset_values"},
+        assigns={"_NEO_PRESETS", "_PRESET_I2I_OPTIONS", "_FLUX_STANDALONE"},
+        _own_checkpoint=lambda _args: "xl-model.safetensors",
+        _model_file_facts=lambda path: {"tab-file": ("sdxl", None)}.get(path),
+        _main_model_family=lambda: "flux",
+        _setting_frozen=lambda _key: False,
+        opts=SimpleNamespace(flux_i2i_dcfg=2.5, xl_i2i_dcfg=4.0),
+        modules=SimpleNamespace(sd_models=SimpleNamespace(checkpoint_aliases={})),
+    )
+    # Not listed: the main Flux model runs and its preset gives the Shift.
+    family = runtime._standalone_family(SimpleNamespace())
+    assert family == "flux"
+    assert runtime._img2img_preset_values(family)["distilled_cfg_scale"] == 2.5
+    # Listed: the tab's own SDXL checkpoint and its family's preset.
+    runtime.modules.sd_models.checkpoint_aliases = {
+        "xl-model.safetensors": SimpleNamespace(filename="tab-file"),
+    }
+    family = runtime._standalone_family(SimpleNamespace())
+    assert family == "sdxl"
+    assert runtime._img2img_preset_values(family)["distilled_cfg_scale"] == 4.0
+
+
 def test_the_readme_says_when_the_styles_still_reach_the_pass_twice():
     # When another extension rewrites the main prompts (wildcards), the
     # styles do not give them back and the pass keeps the old behaviour,
@@ -11517,6 +12659,76 @@ def test_the_detailer_pass_keeps_reforges_advanced_model_sampling_scripts(saved_
     assert "some_other_script" not in kept
     assert ("dynamic_prompting" in kept) is (saved_names != "")
     assert len(runner.alwayson_scripts) == len(files)
+
+
+def _script_filter_of(only_selected=True):
+    """script_filter, with "Apply only selected scripts to ADetailer"
+    `only_selected` and Soft Inpainting as the only script named."""
+    from adetailer.args import BUILTIN_SCRIPT
+
+    runtime = _load_script(
+        methods={"script_filter", "script_args_copy"},
+        copy=copy,
+        opts=SimpleNamespace(data={
+            "ad_only_selected_scripts": only_selected,
+            "ad_script_names": "soft_inpainting",
+        }),
+        SCRIPT_DEFAULT="soft_inpainting",
+        BUILTIN_SCRIPT=BUILTIN_SCRIPT,
+    )
+
+    def run(runner):
+        p = SimpleNamespace(scripts=runner, script_args=[])
+        args = SimpleNamespace(ad_controlnet_model="None")
+        return runtime.AfterDetailerScript().script_filter(p, args)
+
+    return run
+
+
+@pytest.mark.parametrize("only_selected", [True, False])
+def test_the_detailer_pass_runner_has_its_own_script_cache(only_selected):
+    # The copy of the runner the detailer pass runs shared the host's cache
+    # of ordered scripts (callback_map) with the main runner: it now has its
+    # own, as the runner without Dynamic Prompts, and the main one keeps its.
+    runner = _PassRunner(["soft_inpainting", "some_other_script"])
+    runner.process(SimpleNamespace(prompt="", negative_prompt=""))
+    cache = runner.callback_map
+    before = dict(cache)
+
+    filtered, _ = _script_filter_of(only_selected)(runner)
+    filtered.process(SimpleNamespace(prompt="face", negative_prompt=""))
+
+    assert filtered.callback_map is not cache
+    assert runner.callback_map is cache
+    assert cache == before
+
+
+def test_a_stale_script_cache_of_the_same_length_is_not_run_by_the_pass():
+    # The cache compares only the number of scripts: an entry of one script
+    # left by another copy ran that script instead of the pass's own.
+    stale = _PassScript("extensions/stale/scripts/stale.py")
+    runner = _PassRunner(
+        ["soft_inpainting", "some_other_script"],
+        callback_map={"script_process": (1, [stale])},
+    )
+
+    filtered, _ = _script_filter_of()(runner)
+
+    assert filtered.process(SimpleNamespace(prompt="face", negative_prompt="")) == [
+        "soft_inpainting"
+    ]
+    assert stale.seen == []
+
+
+def test_the_script_cache_guard_adds_nothing_to_a_runner_without_one():
+    # A WebUI whose runner has no cache gets none, and a pass without a
+    # runner still runs without scripts.
+    runner = SimpleNamespace(
+        alwayson_scripts=[SimpleNamespace(filename="ext/x/scripts/soft_inpainting.py")]
+    )
+    filtered, _ = _script_filter_of()(runner)
+    assert not hasattr(filtered, "callback_map")
+    assert _script_filter_of()(None) == (None, [])
 
 
 def test_network_hashes_of_a_detailer_pass_join_the_images_without_repeats():
@@ -12736,6 +13948,103 @@ def test_standalone_previews_and_masks_get_their_parameters(capsys):
     assert "create_infotext failed" not in capsys.readouterr().err
     # The detailer pass reads the shell itself: it is left as it was.
     assert vars(shell) == before
+
+
+class FakeInitialModel:
+    # Forge Neo's stand-in (modules/sd_models.py) until a generation loads
+    # the model: none of the fields create_infotext reads.
+    first_stage_model = None
+    cond_stage_model = None
+
+
+def _neo_create_infotext(p, *_args):
+    # Forge Neo's create_infotext reads these model fields unguarded.
+    info = f"Steps: {p.steps}"
+    if p.sd_model.use_distilled_cfg_scale:
+        info += f", Distilled CFG Scale: {p.distilled_cfg_scale}"
+    if p.sd_model.use_shift:
+        info += f", Shift: {p.distilled_cfg_scale}"
+    if p.sd_model.is_sd1:
+        info += ", Clip skip: 2"
+    return info
+
+
+@pytest.mark.parametrize(
+    ("live", "expected"),
+    [
+        # Still not loaded when the file is saved: no model fields.
+        (FakeInitialModel(), "Steps: 28"),
+        (None, "Steps: 28"),
+        # Loaded by the pass since: that model's fields.
+        (
+            SimpleNamespace(use_distilled_cfg_scale=True, use_shift=False, is_sd1=False),
+            "Steps: 28, Distilled CFG Scale: 3.5",
+        ),
+    ],
+)
+def test_standalone_files_get_their_parameters_before_neo_loads_a_model(
+    capsys, live, expected
+):
+    # Forge Neo just started loads the model only in a generation, so the
+    # shell of the first "Run ADetailer on an image" (and of the first file
+    # of a folder) holds its FakeInitialModel: its previews and masks were
+    # saved with no parameters and the console said "create_infotext failed".
+    script = _load_script(
+        methods={"infotext", "_standalone_infotext_p"},
+        create_infotext=_neo_create_infotext, get_i=lambda _p: 0,
+        shared=SimpleNamespace(sd_model=live),
+    ).AfterDetailerScript()
+    shell = _standalone_shell()
+    shell.sd_model = FakeInitialModel()
+    before = dict(vars(shell))
+
+    assert script.infotext(shell) == expected
+    assert "create_infotext failed" not in capsys.readouterr().err
+    # The detailer pass reads the shell itself: it is left as it was.
+    assert vars(shell) == before
+    # A loaded model in the shell is used as it is.
+    shell.sd_model = SimpleNamespace(use_distilled_cfg_scale=False, use_shift=True, is_sd1=True)
+    assert script.infotext(shell) == "Steps: 28, Shift: 3.5, Clip skip: 2"
+
+
+@pytest.mark.parametrize("scaling_factor", [1.0, 1.02])
+def test_standalone_files_get_their_parameters_with_neo_epsilon_scaling(
+    capsys, scaling_factor
+):
+    # Forge Neo's "Epsilon Scaling" option above 1.0 also makes its
+    # create_infotext read the model's model_config: with the stand-in the
+    # first preview was still saved with no parameters.
+    opts = SimpleNamespace(scaling_factor=scaling_factor)
+
+    def create_infotext(p, *args):
+        info = _neo_create_infotext(p, *args)
+        if (
+            opts.scaling_factor > 1.0
+            and p.sd_model.model_config.model_type.name == "EPS"
+        ):
+            info += f", eps_scaling_factor: {opts.scaling_factor}"
+        return info
+
+    script = _load_script(
+        methods={"infotext", "_standalone_infotext_p"},
+        create_infotext=create_infotext, get_i=lambda _p: 0,
+        shared=SimpleNamespace(sd_model=FakeInitialModel()),
+    ).AfterDetailerScript()
+    shell = _standalone_shell()
+    shell.sd_model = FakeInitialModel()
+
+    # The model is not known: no eps_scaling_factor, as no other model field.
+    assert script.infotext(shell) == "Steps: 28"
+    assert "create_infotext failed" not in capsys.readouterr().err
+    # A loaded EPS model still gets it from the WebUI.
+    shell.sd_model = SimpleNamespace(
+        use_distilled_cfg_scale=False, use_shift=False, is_sd1=True,
+        model_config=SimpleNamespace(model_type=SimpleNamespace(name="EPS")),
+    )
+    expected = "Steps: 28, Clip skip: 2"
+    if scaling_factor > 1.0:
+        expected += ", eps_scaling_factor: 1.02"
+    assert script.infotext(shell) == expected
 
 
 def test_standalone_files_are_named_with_the_completed_shell(tmp_path):
@@ -16161,6 +17470,32 @@ def test_a_wildcard_an_xyz_prompt_sr_put_in_the_tab_takes_the_value():
         _ad_xyz_prompt_sr=[SimpleNamespace(s="__color__", r="__size__", main=True)],
     )
     assert reuse(p, _tab("__color__ eyes"), ["__size__ eyes"], [""])[0] == ["big eyes"]
+
+
+@pytest.mark.parametrize("main", [False, True])
+def test_a_wildcard_an_xyz_prompt_sr_puts_in_a_tab_without_one_takes_the_value(main):
+    # The tab's text had no "__" at all: "close-up, blue eyes", with the axis
+    # "blue, __eyecolor__". The wildcard the S/R put there was drawn again in
+    # the pass, unless the tab held some other "__" by chance.
+    reuse, _printed = _wildcards()
+    p = _drawn(
+        "1girl, __eyecolor__ eyes", "1girl, green eyes",
+        _ad_xyz_prompt_sr=[SimpleNamespace(s="blue", r="__eyecolor__", main=main)],
+    )
+    tab = _tab("close-up, blue eyes", "blurry")
+    assert reuse(p, tab, ["close-up, __eyecolor__ eyes"], ["blurry"]) == (
+        ["close-up, green eyes"], ["blurry"],
+    )
+    # The same with another "__" in the tab, as before.
+    tab = _tab("close-up, blue eyes, __mood__")
+    assert reuse(p, tab, ["close-up, __eyecolor__ eyes, __mood__"], [""])[0] == [
+        "close-up, green eyes, __mood__"
+    ]
+    # Without the S/R, a tab without "__" is left as it is.
+    plain = _drawn("1girl, __eyecolor__ eyes", "1girl, green eyes")
+    assert reuse(plain, _tab("close-up, blue eyes"), ["close-up, blue eyes"], [""]) == (
+        ["close-up, blue eyes"], [""],
+    )
 
 
 def test_the_matcher_gives_up_on_a_prompt_too_long_to_compare():
@@ -20011,6 +21346,450 @@ def test_the_repeated_lora_note_is_ascii_and_never_breaks_the_pass(monkeypatch, 
     assert runtime._repeated_lora_note(None, _region("<lora:a:1> <lora:a:1>"), 0) == ""
 
 
+
+# The stable plus.10: a LoRA of a tab's prompt that the WebUI did not apply.
+
+
+class _LoraParams:
+    """The host's ExtraNetworkParams of a tag's text, such as "detail:0.8"."""
+
+    def __init__(self, text):
+        self.items = text.split(":")
+        self.positional, self.named = [], {}
+        for item in self.items:
+            parts = item.split("=", 2)
+            if len(parts) == 2:
+                self.named[parts[0]] = parts[1]
+            else:
+                self.positional.append(item)
+
+
+class _HostLoraNetwork:
+    """The class of the WebUI's own LoRA network (ExtraNetworkLora)."""
+
+
+def _lora_host(  # noqa: PLR0913
+    monkeypatch, *, a1111, files=("detail",), aliases=None, loaded=(),
+    lyco=None, model=None, nunchaku=False,
+):
+    """A WebUI's LoRA extension (the module ``networks``) after a pass:
+    AUTOMATIC1111's (``a1111``, with network_apply_weights and the "lyco"
+    alias) or Forge's. ``files``: the LoRA files it lists; ``loaded``: what
+    the pass loaded; ``model``: the model loaded now."""
+    lora = _HostLoraNetwork()
+    nets = SimpleNamespace(
+        extra_network_lora=lora,
+        available_networks={name: object() for name in files},
+        available_network_aliases={
+            **{name: object() for name in files}, **(aliases or {}),
+        },
+        forbidden_network_aliases={"none"},
+        loaded_networks=list(loaded),
+    )
+    if a1111:
+        nets.network_apply_weights = lambda *_args: None
+    monkeypatch.setitem(sys.modules, "networks", nets)
+    monkeypatch.setitem(
+        sys.modules,
+        "modules.extra_networks",
+        SimpleNamespace(
+            extra_network_registry={"lora": lora},
+            extra_network_aliases={"lyco": lora} if (a1111 if lyco is None else lyco) else {},
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules, "modules.sd_models",
+        SimpleNamespace(model_data=SimpleNamespace(sd_model=model)),
+    )
+    monkeypatch.setitem(
+        sys.modules, "backend.args",
+        SimpleNamespace(dynamic_args=SimpleNamespace(nunchaku=nunchaku)),
+    )
+    return nets
+
+
+def _lora_pass(**tags):
+    """The p2 of a region whose final prompt the host read as ``tags``:
+    kind -> the texts of its tags."""
+    return SimpleNamespace(extra_network_data={
+        kind: [_LoraParams(text) for text in texts] for kind, texts in tags.items()
+    })
+
+
+def _loaded_lora(name, modules=None, bundle=None):
+    """A LoRA in the host's loaded_networks, as the prompt named it."""
+    return SimpleNamespace(
+        mentioned_name=name, modules={} if modules is None else modules,
+        bundle_embeddings=bundle or {},
+    )
+
+
+def _unapplied_runtime():
+    return _load_script(
+        functions={"_unapplied_lora_note", "_pass_model"}, assigns={"_MODEL_OVERRIDES"}
+    )
+
+
+_NO_SUCH_LORA = (
+    "[-] ADetailer: tab {}: the WebUI found no LoRA named 'flux_face' for the "
+    "prompt of its detailer pass, so the pass ran without it. Use the name or "
+    "the alias the Lora tab of the WebUI shows."
+)
+
+
+@pytest.mark.parametrize("a1111", [True, False])
+def test_a_lora_of_a_tabs_prompt_that_the_webui_did_not_find_is_said(
+    monkeypatch, capsys, a1111
+):
+    # A LoRA name that the WebUI finds neither as a file nor as an alias was
+    # skipped by the detailer pass without a word in the console (on
+    # AUTOMATIC1111 only with a setting that is off by default).
+    _lora_host(monkeypatch, a1111=a1111, loaded=[_loaded_lora("detail", {"layer": 1})])
+    note = _unapplied_runtime()._unapplied_lora_note
+    p = SimpleNamespace()
+
+    line = note(p, _lora_pass(lora=["detail:1", "flux_face:0.8"]), 0)
+
+    assert line == _NO_SUCH_LORA.format(1)
+    assert capsys.readouterr().out == line + "\n"
+    # Once per generation, tab and LoRA in the console, but given back every
+    # time, for the status of "Run ADetailer on an image".
+    assert note(p, _lora_pass(lora=["flux_face:0.8"]), 0) == line
+    assert capsys.readouterr().out == ""
+    assert note(p, _lora_pass(lora=["flux_face:0.8"]), 1) == _NO_SUCH_LORA.format(2)
+    assert capsys.readouterr().out == _NO_SUCH_LORA.format(2) + "\n"
+    # A new generation says it again.
+    note(SimpleNamespace(), _lora_pass(lora=["flux_face:0.8"]), 0)
+    assert capsys.readouterr().out == line + "\n"
+
+
+def test_a_lora_found_by_its_alias_or_with_weight_0_is_not_said(monkeypatch, capsys):
+    _lora_host(
+        monkeypatch, a1111=True, aliases={"Pretty": object()},
+        loaded=[_loaded_lora("Pretty", {"layer": 1})],
+    )
+    note = _unapplied_runtime()._unapplied_lora_note
+    assert note(SimpleNamespace(), _lora_pass(lora=["Pretty:1"]), 0) == ""
+    # Both weights 0: the tag asks for nothing, even with no such LoRA.
+    assert note(SimpleNamespace(), _lora_pass(lora=["gone:0", "gone:te=0:unet=0"]), 0) == ""
+    assert note(SimpleNamespace(), _lora_pass(lora=["gone:0:0"]), 0) == ""
+    assert capsys.readouterr().out == ""
+
+
+def test_a_lora_named_with_its_folder_is_told_to_drop_the_folder(monkeypatch):
+    # The WebUI looks a LoRA up by its file name without folders, or its alias.
+    _lora_host(monkeypatch, a1111=False)
+    line = _unapplied_runtime()._unapplied_lora_note(
+        SimpleNamespace(), _lora_pass(lora=["faces/flux_face:1"]), 1
+    )
+    assert line.startswith("[-] ADetailer: tab 2: the WebUI found no LoRA named 'faces/flux_face'")
+    assert line.endswith("Use the name or the alias the Lora tab of the WebUI shows, without its folder.")
+
+
+@pytest.mark.parametrize(
+    ("a1111", "tag"),
+    [
+        (True, "gone:abc"), (False, "gone:abc"), (True, "gone:1:x"),
+        (False, "gone:te=x"),
+        # AUTOMATIC1111 does not read "@" as a weight, nor a "dyn" that is
+        # not a number.
+        (True, "gone:@"), (True, "gone:1:1:x"), (True, "gone:1:dyn=x"),
+    ],
+)
+def test_no_lora_note_when_the_webui_could_not_read_a_weight(monkeypatch, capsys, a1111, tag):
+    # The host stops on that error itself, and its LoRAs are those of before.
+    _lora_host(monkeypatch, a1111=a1111)
+    note = _unapplied_runtime()._unapplied_lora_note
+    assert note(SimpleNamespace(), _lora_pass(lora=[tag, "flux_face:1"]), 0) == ""
+    assert capsys.readouterr().out == ""
+
+
+def test_forge_reads_an_at_sign_as_a_text_encoder_weight_of_0(monkeypatch):
+    _lora_host(monkeypatch, a1111=False)
+    note = _unapplied_runtime()._unapplied_lora_note
+    assert note(SimpleNamespace(), _lora_pass(lora=["flux_face:@"]), 0) == ""
+    assert "'flux_face'" in note(SimpleNamespace(), _lora_pass(lora=["flux_face:@:1"]), 0)
+
+
+@pytest.mark.parametrize("a1111", [True, False])
+def test_no_lora_note_without_extra_networks_or_for_a_file_the_webui_lists(monkeypatch, a1111):
+    _lora_host(monkeypatch, a1111=a1111, files=("detail", "flux_face"))
+    note = _unapplied_runtime()._unapplied_lora_note
+    # A listed file that did not load: the WebUI tells it itself.
+    assert note(SimpleNamespace(), _lora_pass(lora=["flux_face:1"]), 0) == ""
+    # A pass without extra networks, or without tags.
+    region = _lora_pass(lora=["gone:1"])
+    region.disable_extra_networks = True
+    assert note(SimpleNamespace(), region, 0) == ""
+    assert note(SimpleNamespace(), SimpleNamespace(extra_network_data={}), 0) == ""
+    assert note(SimpleNamespace(), SimpleNamespace(), 0) == ""
+    # A tag in the negative prompt is never read by the host, so never here.
+
+
+def test_a_lyco_tag_or_a_lora_kind_in_capitals_is_said_where_the_webui_skips_it(
+    monkeypatch, capsys
+):
+    # Forge and Forge Neo read no <lyco:...> tags, and no WebUI reads a kind
+    # written in capitals: the tag was skipped without a word.
+    _lora_host(monkeypatch, a1111=False)
+    note = _unapplied_runtime()._unapplied_lora_note
+    line = note(SimpleNamespace(), _lora_pass(lyco=["detail:1"], Lora=["detail:0.7"], hypernet=["x:1"]), 0)
+    assert line.splitlines() == [
+        "[-] ADetailer: tab 1: this WebUI does not read <lyco:...> tags, so "
+        "'detail' in the prompt of its detailer pass was not applied. Write "
+        "<lora:name:weight> instead.",
+        "[-] ADetailer: tab 1: this WebUI does not read <Lora:...> tags, so "
+        "'detail' in the prompt of its detailer pass was not applied. Write "
+        "<lora:name:weight> instead.",
+    ]
+    assert capsys.readouterr().out == line + "\n"
+    assert note(SimpleNamespace(), _lora_pass(LYCO=["detail:0"]), 0) == ""
+    # AUTOMATIC1111 reads <lyco:...> as a LoRA tag, but not <Lora:...>.
+    _lora_host(monkeypatch, a1111=True, loaded=[_loaded_lora("detail", {"layer": 1})])
+    assert note(SimpleNamespace(), _lora_pass(lyco=["detail:1"]), 0) == ""
+    assert "<Lora:...> tags" in note(SimpleNamespace(), _lora_pass(Lora=["detail:1"]), 0)
+
+
+_DID_NOT_FIT = (
+    "[-] ADetailer: tab 1: the WebUI loaded 'flux_face' from the prompt of its "
+    "detailer pass but did not apply it: it does not fit the checkpoint of the "
+    "pass, likely a LoRA made for another model family (for example a Flux "
+    "LoRA on an SDXL checkpoint). Use a LoRA made for that checkpoint."
+)
+
+
+def test_automatic1111_says_a_lora_none_of_whose_keys_fit_the_model(monkeypatch, capsys):
+    # AUTOMATIC1111 keeps such a LoRA loaded, with no layer, and says nothing.
+    _lora_host(
+        monkeypatch, a1111=True, files=("flux_face", "detail", "words"),
+        loaded=[
+            _loaded_lora("flux_face"), _loaded_lora("detail", {"layer": 1}),
+            _loaded_lora("words", bundle={"word": object()}),
+        ],
+    )
+    note = _unapplied_runtime()._unapplied_lora_note
+    line = note(SimpleNamespace(), _lora_pass(lora=["flux_face:1", "detail:1", "words:1"]), 0)
+    assert line == _DID_NOT_FIT
+    assert capsys.readouterr().out == line + "\n"
+    # A LoRA with layers, or with only embeddings, or at weight 0: nothing.
+    assert note(SimpleNamespace(), _lora_pass(lora=["detail:1", "words:1", "flux_face:0"]), 0) == ""
+    # A model with Forge's objects is not read as AUTOMATIC1111's.
+    model = _forge_lora_model(applied=False)
+    _lora_host(
+        monkeypatch, a1111=True, files=("flux_face",),
+        loaded=[_loaded_lora("flux_face")], model=model,
+    )
+    assert note(SimpleNamespace(), _lora_pass(lora=["flux_face:1"]), 0, model) == ""
+
+
+def _forge_lora_model(*, applied):
+    """A Forge model after a pass: its U-Net patched by a LoRA, or still
+    its own when no LoRA of the pass was applied."""
+    original = SimpleNamespace(unet=object(), clip=object())
+    after = SimpleNamespace(unet=object() if applied else original.unet, clip=original.clip)
+    return SimpleNamespace(
+        forge_objects_original=original, forge_objects_after_applying_lora=after
+    )
+
+
+@pytest.mark.parametrize(
+    ("applied", "override", "same", "nunchaku", "said"),
+    [
+        (False, {}, True, False, True),
+        # A LoRA of the pass was applied: Forge does not say which one.
+        (True, {}, True, False, False),
+        # The pass ran on another model and the WebUI put the main one back.
+        (False, {"sd_model_checkpoint": "other.safetensors"}, True, False, False),
+        (False, {"sd_vae": "other-vae.safetensors"}, True, False, False),
+        (False, {"forge_additional_modules": ["te.safetensors"]}, True, False, False),
+        (False, {}, False, False, False),
+        # Nunchaku applies a LoRA without cloning the model.
+        (False, {}, True, True, False),
+    ],
+)
+def test_forge_says_a_lora_only_when_no_lora_of_the_pass_was_applied(
+    monkeypatch, applied, override, same, nunchaku, said
+):
+    # Forge and Forge Neo load every listed LoRA before they know whether it
+    # fits; one that does not fit leaves the model's U-Net and text encoder
+    # as they were. Classic Forge's LoRAs keep an empty, unused "modules".
+    model = _forge_lora_model(applied=applied)
+    _lora_host(
+        monkeypatch, a1111=False, files=("flux_face",),
+        loaded=[_loaded_lora("flux_face")], model=model, nunchaku=nunchaku,
+    )
+    region = _lora_pass(lora=["flux_face:1"])
+    region.override_settings = override
+    line = _unapplied_runtime()._unapplied_lora_note(
+        SimpleNamespace(), region, 0, model if same else _forge_lora_model(applied=False)
+    )
+    assert (line == _DID_NOT_FIT) is said
+    if not said:
+        assert line == ""
+    # Without the model the pass started with, nothing either.
+    assert _unapplied_runtime()._unapplied_lora_note(SimpleNamespace(), region, 0) == ""
+
+
+def test_no_lora_note_on_a_webui_whose_lora_network_is_not_its_own(monkeypatch, capsys):
+    note = _unapplied_runtime()._unapplied_lora_note
+    region = _lora_pass(lora=["flux_face:1"])
+    for module in ("networks", "modules.extra_networks"):
+        _lora_host(monkeypatch, a1111=True)
+        monkeypatch.delitem(sys.modules, module)
+        assert note(SimpleNamespace(), region, 0) == ""
+    nets = _lora_host(monkeypatch, a1111=True)
+    nets.extra_network_lora = None
+    assert note(SimpleNamespace(), region, 0) == ""
+    # Another extension registered its own "lora" network.
+    _lora_host(monkeypatch, a1111=True)
+    sys.modules["modules.extra_networks"].extra_network_registry["lora"] = object()
+    assert note(SimpleNamespace(), region, 0) == ""
+    # A host whose lists cannot be read: nothing, and no error.
+    nets = _lora_host(monkeypatch, a1111=False)
+    nets.loaded_networks = 42
+    assert note(SimpleNamespace(), region, 0) == ""
+    assert note(SimpleNamespace(), SimpleNamespace(extra_network_data={"lora": [None]}), 0) == ""
+    assert capsys.readouterr().out == ""
+
+
+def test_the_unapplied_lora_note_is_ascii(monkeypatch, capsys):
+    _lora_host(monkeypatch, a1111=False)
+    line = _unapplied_runtime()._unapplied_lora_note(
+        SimpleNamespace(), _lora_pass(lora=["caf\xe9:1"]), 0
+    )
+    assert "'caf\\xe9'" in line
+    assert line.isascii()
+    assert capsys.readouterr().out.isascii()
+
+
+def test_the_unapplied_lora_note_is_said_once_for_a_folder_batch(monkeypatch, capsys):
+    # A folder batch of "Run ADetailer on an image" shares one set for all
+    # its pictures, the one of the repeated LoRA note.
+    _lora_host(monkeypatch, a1111=False)
+    note = _unapplied_runtime()._unapplied_lora_note
+    shared_set = {(0, "flux_face")}  # the repeated LoRA note's own entry
+    lines = [
+        note(SimpleNamespace(_ad_repeated_lora_noted=shared_set), _lora_pass(lora=["flux_face:1"]), 0)
+        for _picture in range(3)
+    ]
+    assert lines == [_NO_SUCH_LORA.format(1)] * 3
+    assert capsys.readouterr().out == _NO_SUCH_LORA.format(1) + "\n"
+    assert ("missing", 0, "flux_face") in shared_set
+
+
+def _lora_region_pass(monkeypatch, fail=None, regions=3):
+    """The real region loop of a tab whose prompt names a LoRA the WebUI
+    does not find; ``fail``: "nan" for the first region, "error" for each
+    one. The script and its p."""
+    _lora_host(monkeypatch, a1111=True)
+    nans = type("NansException", (Exception,), {})
+    calls = []
+
+    def process_images(p2):
+        calls.append(p2)
+        p2.extra_network_data = {"lora": [_LoraParams("flux_face:0.8")]}
+        if fail == "error" or (fail == "nan" and len(calls) == 1):
+            raise (nans if fail == "nan" else RuntimeError)("the pass failed")
+        return SimpleNamespace(images=[Image.new("RGB", (8, 8), "red")], infotexts=[""])
+
+    state = SimpleNamespace(
+        interrupted=False, skipped=False, job_count=0,
+        assign_current_image=lambda _image: None,
+    )
+    before = Image.new("RGB", (8, 8), "white")
+    pred = SimpleNamespace(preview=before)
+    runtime = _load_runtime(
+        state=state, shared=SimpleNamespace(state=state, opts=SimpleNamespace()),
+        modules=SimpleNamespace(sd_models=SimpleNamespace(model_data=SimpleNamespace(sd_model=None))),
+        re=re, time=time, copy=copy, get_i=lambda _p: 0, ordinal=str,
+        parse_csv=lambda text: text.split(","),
+        is_skip_img2img=lambda _p: False,
+        _ad_verbose=lambda: False,
+        _verbose_pass_header=lambda *_args: None,
+        _verbose_detection=lambda *_args: None,
+        disable_safe_unpickle=nullcontext,
+        ultralytics_predict=lambda *_args, **_kwargs: pred,
+        ensure_pil_image=lambda image, _mode: image,
+        process_images=process_images,
+        NansException=nans,
+    )
+    script = runtime.AfterDetailerScript()
+    pp = SimpleNamespace(image=before)
+    script.ultralytics_device = "cpu"
+    script.get_i2i_p = lambda *_args: SimpleNamespace(
+        init_images=[pp.image], prompt="face <lora:flux_face:0.8>", close=lambda: None,
+        denoising_strength=0.4, width=8, height=8,
+    )
+    script.get_prompt = lambda *_args: (["face <lora:flux_face:0.8>"], [""])
+    script.get_ad_model = lambda _name: "model.pt"
+    script.pred_preprocessing = lambda *_args: [before] * regions
+    script.save_image = lambda *_args, **_kwargs: None
+    script.i2i_prompts_replace = lambda *_args: None
+    script._apply_inline_class_prompts = lambda *_args: None
+    script._apply_auto_class_guard = lambda *_args: None
+    script.fix_p2 = lambda *_args: None
+    script.compare_prompt = lambda *_args, **_kwargs: None
+    args = _PassArgs(
+        ad_classes_sequential=False, ad_model_classes="",
+        ad_model_classes_exclude=False, ad_class_prompts="",
+        ad_model="model.pt", ad_confidence=0.3, ad_use_bbox_mask=False,
+        ad_detection_resolution=0, is_mediapipe=lambda: False,
+        ad_use_checkpoint=False,
+    )
+    p = SimpleNamespace(extra_generation_params={})
+    result = script._postprocess_image_inner(p, pp, args)
+    return script, result, calls
+
+
+def test_the_region_loop_says_an_unapplied_lora_once_after_a_region_that_ran(
+    monkeypatch, capsys
+):
+    script, result, calls = _lora_region_pass(monkeypatch)
+    assert result is True
+    assert len(calls) == 3
+    out = capsys.readouterr().out
+    assert out.count(_NO_SUCH_LORA.format(1)) == 1
+    assert script._ad_lora_note == _NO_SUCH_LORA.format(1)
+    # After a region that failed with a NaN error, the next one says it.
+    script, _result, _calls = _lora_region_pass(monkeypatch, fail="nan")
+    assert capsys.readouterr().out.count(_NO_SUCH_LORA.format(1)) == 1
+    # Not after a region that failed: the host's LoRAs are not those of a
+    # pass that failed.
+    script, _result, calls = _lora_region_pass(monkeypatch, fail="error")
+    assert len(calls) == 3
+    assert "found no LoRA" not in capsys.readouterr().out
+    assert not getattr(script, "_ad_lora_note", "")
+
+
+_LORA_STATUS = " ⚠️ A LoRA in the tab's prompt was not applied by the WebUI (see console)."
+
+
+def test_standalone_run_answer_says_a_lora_was_not_applied(tmp_path):
+    # "Run ADetailer on an image" answers in the page: the warning is there
+    # in short, and the next run without it no longer says it.
+    script = _standalone_runtime(tmp_path).AfterDetailerScript()
+    notes = [_NO_SUCH_LORA.format(1), ""]
+
+    def inner(_p, _pp, _args, n=0):
+        note = notes.pop(0)
+        if note:
+            script._ad_lora_note = note
+        return True
+
+    script._postprocess_image_inner = inner
+
+    _image, status = script.run_detailer_on_image(
+        Image.new("RGB", (64, 64)), SimpleNamespace(), save=False
+    )
+    assert status.startswith("✅ ADetailer pass complete.")
+    assert status.endswith(_LORA_STATUS)
+    _image, status = script.run_detailer_on_image(
+        Image.new("RGB", (64, 64)), SimpleNamespace(), save=False
+    )
+    assert status.startswith("✅ ADetailer pass complete.")
+    assert "LoRA" not in status
+
+
 _LORA_MAIN = "1girl, green eyes, <lora:detail:0.8>"
 
 
@@ -20577,7 +22356,7 @@ def test_the_docs_name_the_keep_transparency_option_by_its_label():
     readme, newest = _public_docs()["README.md"], _beta2_changelog_section()
     assert old not in readme
     assert old not in newest
-    row = next(line for line in readme.splitlines() if line.startswith(f"| 🟡 {label} "))
+    row = next(line for line in readme.splitlines() if line.startswith(f"| {label} *(fork, from plus.10)* "))
     assert 'in img2img with "Skip img2img" ticked' in row
     assert "Resolution Step" in row
     entry = next(line for line in newest.splitlines() if line.startswith(f'- **"{label}"'))
@@ -21058,7 +22837,231 @@ def test_the_docs_quote_the_subject_guide_as_the_panel_shows_it():
 
 
 def test_the_readme_and_the_changelog_give_the_same_number_of_tests():
+    # The summary of the newest release in the README and its CHANGELOG
+    # section give the same count: the stable release's own, not a beta's.
     readme = _public_docs()["README.md"]
-    beta = next(line for line in readme.splitlines() if line.startswith("**Beta 3** ("))
-    count = re.search(r"all (\d+) offline regression tests pass", beta).group(1)
-    assert f"All {count} offline regression tests pass" in _newest_changelog_section()
+    current = _current_version()
+    newest = _newest_changelog_section()
+    assert newest.startswith(f"v{current} ")
+    if ".beta." in current:
+        beta = current.rsplit(".", 1)[1]
+        summary = next(line for line in readme.splitlines() if line.startswith(f"**Beta {beta}** ("))
+    else:
+        summary = next(
+            line for line in readme.splitlines()
+            if line.startswith(f"The details are in the v{current} section of [CHANGELOG.md]")
+        )
+    count = re.search(r"[Aa]ll (\d+) offline regression tests pass", summary).group(1)
+    assert f"All {count} offline regression tests pass" in newest
+
+
+def test_the_stable_notes_tell_the_rare_cases_the_reviews_found():
+    # The reviews of the stable plus.10 found three notes too short: the
+    # shared cache of ordered scripts has one rare case in this release, and
+    # the main runner stopped rebuilding its list only when a script is left
+    # out; the LoRA line is not told on Forge with Nunchaku or after the pass
+    # loaded another model (the README named only a tab's own files); and on
+    # AUTOMATIC1111 a LoRA read before for another family is told as "does
+    # not fit", although the reason can be another one.
+    source = _SCRIPT_PATH.read_text(encoding="utf-8")
+    filt = source[source.index("    def script_filter(self, p, args: ADetailerArgs):"):]
+    filt = filt[: filt.index("\n    def ")]
+    # The copy gets its own cache before the option is read, so it holds also
+    # with "Apply only selected scripts to ADetailer" off.
+    assert filt.index("script_runner.callback_map = {}") < filt.index('opts.data.get("ad_only_selected_scripts", True)')
+    changelog = _public_docs()["CHANGELOG.md"]
+    stable = _after_beta3_changelog_section(changelog)
+    entry = next(
+        line for line in stable.splitlines()
+        if line.startswith("- **The copy of the WebUI's script runner that the detailer pass runs")
+    )
+    assert "No case of this is known in this release" not in entry
+    assert "the scripts chosen in Settings → ADetailer changed while a generation runs, to as many scripts as before" in entry
+    assert (
+        'With "Apply only selected scripts to ADetailer" on and at least one script left out of the pass, '
+        "the main runner also no longer builds its list again after each pass."
+    ) in entry
+    lora = next(
+        line for line in stable.splitlines()
+        if line.startswith("- **A console line when the WebUI did not apply a LoRA of a tab's prompt.**")
+    )
+    readme = _readme_section("### LoRAs in the detailer prompt", "\n### ")
+    note = next(line for line in readme.splitlines() if "A LoRA that the WebUI did not apply" in line)
+    for text in (lora, note):
+        assert "with Nunchaku" in text
+        assert 'the first "Run ADetailer on an image" on Forge Neo before the WebUI has loaded the main model' in text
+        assert '"With hires fix, detail with the hires checkpoint"' in text
+        assert "AUTOMATIC1111 reuses a LoRA it has already read in a pass with a checkpoint of another family" in text
+        assert "it was indeed not applied, but the reason can be another one" in text
+    assert "or when the pass loaded another model" in note
+
+
+def _plus10_stable_summary():
+    """The first paragraph of the stable plus.10 section: its summary."""
+    stable = _after_beta3_changelog_section(_public_docs()["CHANGELOG.md"])
+    return stable.split("\n\n")[1]
+
+
+def test_the_stable_summary_names_every_change_of_behaviour_of_the_betas():
+    # The summary said "one change of behaviour" (Dynamic Prompts), while
+    # beta 2 and beta 3 have "Changed" entries too, and it left out some
+    # additions that the betas list. Every "Changed" entry of the three betas
+    # is named in the summary, and the skip of a tab says, as the README, that
+    # it acts only when the files show it for sure.
+    summary = _plus10_stable_summary()
+    assert summary.startswith("The stable release of plus.10.")
+    assert "one change of behaviour" not in summary
+    sections = _public_docs()["CHANGELOG.md"].split("\n## ")[1:]
+    changed = set()
+    for beta in (1, 2, 3):
+        section = next(s for s in sections if s.startswith(f"v26.2.0+plus.10.beta.{beta} "))
+        for part in section.split("\n**Changed: ")[1:]:
+            part = part.split("\n**", 1)[0]
+            changed.update(
+                line[: line.index("**", 4) + 2]
+                for line in part.splitlines() if line.startswith("- **")
+            )
+    behaviour = {
+        "- **Dynamic Prompts no longer runs on the regions whose prompt holds no wildcard or variant.**":
+            "Dynamic Prompts no longer runs on the regions whose prompt holds no wildcard or variant",
+        "- **YOLOE detectors take typed classes, like YOLO-World.**":
+            "YOLOE detectors take the words typed in the classes field",
+        "- **YOLO detectors stay loaded for the whole generation.**":
+            "YOLO detectors stay loaded for the whole generation",
+        "- **\"Run ADetailer on an image\" takes Forge Neo's img2img values for every model family that has a preset, not only Flux.**":
+            'on Forge Neo "Run ADetailer on an image" takes the img2img values of the preset of its model\'s family',
+    }
+    other = {
+        "- **A coloured bar and an emoji before the title of each section of a tab.**":
+            "a coloured bar for each section of a tab",
+        "- **The status of \"Run ADetailer on an image\" says the values the pass used.**":
+            "a status that says the denoise, steps, CFG scale and sampler its pass used",
+    }
+    assert changed == set(behaviour) | set(other)
+    listed = summary.split("four changes of behaviour (")[1].split(")")[0]
+    assert len(behaviour) == 4 and listed.startswith("YOLOE")
+    for title, words in behaviour.items():
+        assert words in listed, title
+    for title, words in other.items():
+        assert words in summary, title
+    # The additions of the betas that the summary left out.
+    for beta, title, words in (
+        (1, "- **Detectors with the same file name in different folders are all listed.**",
+         "detectors with the same file name in different folders all listed"),
+        (1, "- **A built-in detector downloaded for the first time is saved in `models/adetailer`.**",
+         "built-in detectors downloaded for the first time saved in `models/adetailer`"),
+        (2, "- **A warning for a tab's checkpoint of another model family (Forge and Forge Neo).**",
+         "and a console warning for a tab's checkpoint of another model family"),
+    ):
+        section = next(s for s in sections if s.startswith(f"v26.2.0+plus.10.beta.{beta} "))
+        assert title in section
+        assert words in summary
+    readme = _public_docs()["README.md"]
+    intro = next(line for line in readme.splitlines() if line.startswith("**v26.2.0+plus.10**, released on "))
+    assert "detectors with the same file name in different folders are all listed" in intro
+    assert "a built-in detector downloaded for the first time is saved in `models/adetailer`" in intro
+    # The skip of a tab whose checkpoint cannot load: the same condition.
+    assert "skipped when its files show it for sure" in intro
+    assert (
+        "on Forge and Forge Neo a tab whose checkpoint cannot be loaded skipped, "
+        "when its `.safetensors` files show it for sure, instead of losing the whole generation"
+    ) in summary
+
+
+_PLUS10_LIMIT_AFTER_BETA3 = (
+    '- **On Forge and Forge Neo, "Run ADetailer on an image" keeps 28 steps, CFG scale 7 and the '
+    'first sampler until ADetailer has seen the main model loaded**, also after "Reload UI" in '
+    "Settings, which makes ADetailer forget the models it had seen loaded, when the model is of a "
+    "family that the header of its file does not tell (such as Z-Image, Qwen-Image, Lumina, Wan, "
+    "Anima or Flux.2 Klein), a file in another format (a Flux model in GGUF) or a Flux model in "
+    "Nunchaku (SVDQ) format. Make one generation with that model before the run (with ADetailer "
+    "on, outside manual mode; with ADetailer off, right before the run), or run it twice: once a "
+    "run has loaded the model with its own files, the next run takes the preset; or tick the "
+    'tab\'s "Use separate ..." options'
+)
+
+
+def test_the_stable_known_issues_have_the_limit_found_after_beta3():
+    # The known issues of the stable plus.10 said "beta 3 added none", while
+    # the fixes made after beta 3 found a limit of the values "Run ADetailer
+    # on an image" takes from beta 3. Both files now list it, as plus.9 did
+    # with "Two more limits were found after beta 3".
+    stable = _after_beta3_changelog_section(_public_docs()["CHANGELOG.md"])
+    issues = stable.split("\n**Known issues**\n")[1]
+    assert "beta 3 added none" not in issues
+    assert "(the beta 3 section lists none of its own)" in issues
+    head, items = issues.split(" One more limit was found after beta 3:\n\n")
+    assert "\n" not in head.strip()
+    assert items.startswith(
+        _PLUS10_LIMIT_AFTER_BETA3
+        + '. The README\'s "Run ADetailer on an image" says when ADetailer has seen a model loaded.'
+    )
+    known = _readme_section("### Known issues\n", "\nMore symptoms, with what to do")
+    assert "beta 3 added none" not in known
+    assert "beta 3 has no notes of its own, and the limit found after it is the last item below." in known
+    last = [line for line in known.splitlines() if line.startswith("- **")][-1]
+    assert last == _PLUS10_LIMIT_AFTER_BETA3 + ": see [Run ADetailer on an image](#run-adetailer-on-an-image)."
+    # The section it points at explains the same cases and the same advice.
+    run = _readme_section("### Run ADetailer on an image\n", "\n### ")
+    for words in (
+        "Z-Image, Qwen-Image, Lumina, Wan, Anima or Flux.2 Klein",
+        "such as a Flux model in GGUF",
+        "Flux model in Nunchaku (SVDQ) format",
+        '"Reload UI" in Settings starts a new session: ADetailer then forgets the models it had seen loaded',
+        "make one generation with it first, with ADetailer on (outside manual mode) or right before the run, "
+        'or tick the tab\'s "Use separate ..." options',
+        "the run uses 28 steps, CFG scale 7, the WebUI's first sampler",
+    ):
+        assert words in run
+
+
+def test_the_stable_notes_say_the_rare_case_of_callback_map_is_fixed():
+    # "In this release one rare case could do it" could be read as a case
+    # that still happens: it is the case the fix closes.
+    stable = _after_beta3_changelog_section(_public_docs()["CHANGELOG.md"])
+    entry = next(
+        line for line in stable.splitlines()
+        if line.startswith("- **The copy of the WebUI's script runner that the detailer pass runs")
+    )
+    assert "In this release one rare case could do it" not in entry
+    assert "Before this fix, one rare case could do it: the scripts chosen in Settings" in entry
+
+
+def test_the_readme_known_issues_count_those_that_come_from_plus9():
+    # The README said "The first five come from plus.9 or earlier; the other
+    # known issue of plus.9 is fixed". plus.9 had five known issues: four are
+    # still the first four, the third (Styles) is now the three rare cases.
+    def titles(section):
+        return [
+            line[: line.index("**", 4) + 2]
+            for line in section.splitlines() if line.startswith("- **")
+        ]
+
+    plus9 = titles(_readme_section("### Known issues of plus.9\n", "\nMore symptoms, with what to do"))
+    known = _readme_section("### Known issues\n", "\nMore symptoms, with what to do")
+    plus10 = titles(known)
+    assert len(plus9) == 5
+    assert plus9.index("- **Styles can still be applied twice.**") == 2
+    assert plus10[:4] == [title for title in plus9 if "Styles" not in title]
+    assert plus10[4] == "- **Styles can still be applied twice in three rare cases.**"
+    assert not set(plus10[5:]) & set(plus9)
+    assert "The first five come from plus.9" not in known
+    assert (
+        "The first four come from plus.9 or earlier (see [Known issues of plus.9](#known-issues-of-plus9)); "
+        "the fifth is what is left of the third known issue of plus.9, the Styles applied twice, "
+        "which beta 2 fixed apart from three rare cases."
+    ) in known
+
+
+def test_the_readme_switch_section_has_no_note_on_options_of_an_older_version():
+    # Once the stable plus.10 is out, beta and main are both plus.10: the
+    # note that plus.9 and beta 1 ignore the options of beta 2 is gone, as
+    # the README of the stable plus.9 had no such note in this section.
+    section = _readme_section("### Switch to the beta and back\n", "\n### ")
+    assert "ignored by plus.9" not in section
+    assert "plus.10 beta 2 added" not in section
+    assert (
+        "Your presets and remembered settings stay as they are in both directions. "
+        "A beta in testing is also on the Releases page, marked as a pre-release; "
+        "the `beta` branch can be ahead of it."
+    ) in section
