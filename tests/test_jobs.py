@@ -17,6 +17,11 @@ from PIL import Image
 
 from aaaaaa.jobs import wrap_adetailer_detection, wrap_adetailer_job
 
+# The end of every job imports adetailer.ultralytics (release_kept_detectors).
+# Its first import loads torch and takes seconds: done here, it stays out of
+# the short waits of the lock tests, also when this file runs on its own.
+import adetailer.ultralytics  # noqa: F401, E402
+
 _UI_PATH = Path(__file__).resolve().parents[1] / "aaaaaa" / "ui.py"
 
 
@@ -107,6 +112,28 @@ def test_action_waits_for_host_lock_before_touching_state_and_cleans_up(host, fa
     assert not host.state.skipped
     assert not host.state.stopping_generation
     assert (host.state.job, host.state.job_count) == ("", 0)
+
+
+def test_the_lock_tests_load_the_detector_module_before_their_short_waits():
+    # Run alone, this file once failed the lock test above with a TimeoutError:
+    # the job's end imported adetailer.ultralytics for the first time (torch,
+    # seconds) inside its 2-second wait. The file imports it first.
+    jobs = Path(__file__).resolve().parents[1] / "aaaaaa" / "jobs.py"
+    wrapper = next(
+        node for node in ast.walk(ast.parse(jobs.read_text(encoding="utf-8")))
+        if isinstance(node, ast.FunctionDef) and node.name == "wrap_adetailer_job"
+    )
+    assert any(
+        isinstance(node, ast.ImportFrom) and node.module == "adetailer.ultralytics"
+        for node in ast.walk(wrapper)
+    )
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    assert any(
+        isinstance(node, ast.Import)
+        and any(alias.name == "adetailer.ultralytics" for alias in node.names)
+        for node in tree.body
+    )
+    assert "release_kept_detectors" in vars(sys.modules["adetailer.ultralytics"])
 
 
 def test_action_runs_on_a_host_whose_begin_takes_no_job_label(host, monkeypatch):
@@ -202,16 +229,20 @@ def _listener_calls(source):
 
 
 @pytest.mark.parametrize(
-    ("relpath", "expected"), [("aaaaaa/ui.py", 28), ("scripts/!adetailer.py", 1)]
+    ("relpath", "expected"), [("aaaaaa/ui.py", 29), ("scripts/!adetailer.py", 1)]
 )
 def test_no_new_gradio_event_listener(relpath, expected):
     # Forge numbers the event handlers (fn_index) in registration order, so a
     # new listener shifts the WebUI's own handlers: the project adds none
     # without a live check of the gallery on AUTOMATIC1111 and Forge Neo
     # (Send to, Save, a full page reload). The 28th is the detector menu's
-    # 🔄 .click (_wire_model_refresh, plus.9 beta 3, issue #8).
+    # 🔄 .click (_wire_model_refresh, plus.9 beta 3, issue #8). The 29th is
+    # the .click of the subject guide's "Fill the tabs" button
+    # (_wire_subject_guide, plus.10 beta 2): one per side, registered last
+    # in adui(), after every other listener of the panel, so those keep
+    # their order.
     # This counts the registration calls in the source (the project's grep
-    # also counts a comment in ui.py, hence its 29); a call inside a loop,
+    # also counts a comment in ui.py, hence its 30); a call inside a loop,
     # such as the per-setting .change of ALL_ARGS, counts once here, which is
     # why tests/test_args.py pins ALL_ARGS too.
     calls = _listener_calls((_UI_PATH.parents[1] / relpath).read_text(encoding="utf-8"))
@@ -272,16 +303,18 @@ def test_the_listener_count_leaves_out_the_plain_methods_of_the_same_name(source
     assert _listener_calls(source) == []
 
 
-def _wired_apply(monkeypatch, script):
-    """Execute the actual callback wiring, omitting only WebUI import side effects."""
+def _wired_apply(monkeypatch, script, upright=False):
+    """Execute the actual callback wiring, omitting only WebUI import side effects.
+    `upright`: with the real _apply_exif_orientation, not one that does nothing."""
     args_module = ModuleType("adetailer.args")
     args_module.ADetailerArgs = SimpleNamespace
     monkeypatch.setitem(sys.modules, "adetailer.args", args_module)
     tree = ast.parse(_UI_PATH.read_text(encoding="utf-8"))
     body = ast.parse("from __future__ import annotations").body
+    names = {"_wire_detection_previews"} | ({"_apply_exif_orientation"} if upright else set())
     body.extend(
         node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_wire_detection_previews"
+        if isinstance(node, ast.FunctionDef) and node.name in names
     )
     namespace = {
         "ALL_ARGS": SimpleNamespace(attrs=("ad_model",)),
@@ -783,6 +816,44 @@ def test_combined_preview_reports_a_failed_detector(host, monkeypatch, second_ta
         assert "No detections" not in status
 
 
+@pytest.mark.parametrize("combine", [False, True])
+def test_preview_says_why_a_detector_could_not_be_used(
+    host, monkeypatch, capsys, combine
+):
+    # A model that is not a detector (an OBB or classification model) gives
+    # an empty result with a note: the preview answered with the detector's
+    # own error, or would say "No detections". The note is the answer, with
+    # one ASCII line in the console.
+    note = (
+        "the detector 'planes-ü.pt' is an OBB model (rotated boxes); ADetailer "
+        "needs a detection or segmentation model."
+    )
+
+    def predict(path, **_kwargs):
+        return SimpleNamespace(
+            bboxes=[], confidences=[], masks=[], preview=None,
+            note=note if path == "models/face.pt" else "",
+        )
+
+    callback = _wired_preview(monkeypatch, predict)
+    image, status, _boxes = callback(
+        Image.new("RGB", (8, 8), "white"), combine,
+        "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    if combine:
+        # The other tab ran and found nothing.
+        assert status == f"ℹ️ No detections across tabs — Tab1: ERR ({note}) | Tab2: 0"
+    else:
+        assert image is None
+        assert status == f"⚠️ Preview failed: {note}"
+    err = capsys.readouterr().err
+    assert err.splitlines() == [
+        "[-] ADetailer: the detector 'planes-\\xfc.pt' is an OBB model (rotated "
+        "boxes); ADetailer needs a detection or segmentation model."
+    ]
+
+
 @pytest.mark.parametrize(
     ("combine", "found", "fails"),
     [(True, True, False), (False, False, False), (False, True, True)],
@@ -1001,17 +1072,18 @@ def _load_draw_detection_numbers():
 @pytest.mark.parametrize(
     ("names", "labels"),
     [
-        (["eyes", "nose"], ["#1 eyes", "#2 nose"]),
-        (["eyes"], ["#1 eyes", "#2"]),
-        (["", "nose"], ["#1", "#2 nose"]),
-        ([], ["#1", "#2"]),
-        (None, ["#1", "#2"]),
+        (["eyes", "nose"], ["#1 eyes 6.8%", "#2 nose 9.1%"]),
+        (["eyes"], ["#1 eyes 6.8%", "#2 9.1%"]),
+        (["", "nose"], ["#1 6.8%", "#2 nose 9.1%"]),
+        ([], ["#1 6.8%", "#2 9.1%"]),
+        (None, ["#1 6.8%", "#2 9.1%"]),
     ],
 )
 def test_detection_number_chips_name_the_class(monkeypatch, names, labels):
     # mediapipe_face_features writes each part's name at the top-left corner of
     # its box, where the number chip covered it: the five overlapping boxes of
-    # a face showed only #1 to #5, so the number to type was a guess.
+    # a face showed only #1 to #5, so the number to type was a guess. Every
+    # chip ends with the box's share of the picture.
     from PIL import ImageDraw
 
     draw_numbers = _load_draw_detection_numbers()
@@ -1030,14 +1102,14 @@ def test_detection_number_chips_name_the_class(monkeypatch, names, labels):
 
     assert drawn == labels
     # Without a name the chips are drawn as before.
-    assert (out.tobytes() == plain.tobytes()) is (labels == ["#1", "#2"])
+    assert (out.tobytes() == plain.tobytes()) is (labels == ["#1 6.8%", "#2 9.1%"])
 
 
 @pytest.mark.parametrize(
     ("names", "labels"),
     [
-        (["顔", "hand"], ["#1", "#2 hand"]),
-        (["hand", "łapa"], ["#1 hand", "#2"]),
+        (["顔", "hand"], ["#1 6.8%", "#2 hand 9.1%"]),
+        (["hand", "łapa"], ["#1 hand 6.8%", "#2 9.1%"]),
     ],
 )
 def test_detection_number_chips_keep_the_number_with_a_bitmap_font(
@@ -1072,14 +1144,162 @@ def test_detection_number_chips_keep_the_number_with_a_bitmap_font(
     assert out.tobytes() != image.tobytes()
 
 
+def _drawn_labels(monkeypatch):
+    """Every text drawn on a picture from now on, in drawing order."""
+    from PIL import ImageDraw
+
+    drawn = []
+    text = ImageDraw.ImageDraw.text
+
+    def record(self, xy, label, *args, **kwargs):
+        drawn.append(label)
+        return text(self, xy, label, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", record)
+    return drawn
+
+
+def _upright(boxes, size):
+    """``boxes`` given for a wide picture, turned for a tall one."""
+    if size[0] >= size[1]:
+        return [list(b) for b in boxes]
+    return [[y1, x1, y2, x2] for x1, y1, x2, y2 in boxes]
+
+
+_AREA_BOXES = [[0, 0, 400, 200], [0, 0, 200, 120], [100, 100, 120, 116], [10, 10, 14, 13]]
+
+
+@pytest.mark.parametrize("size", [(400, 200), (200, 400)])
+def test_detection_number_chips_end_with_the_share_of_the_picture(monkeypatch, size):
+    # "Mask min area ratio" and "Mask max area ratio" compare a box's share of
+    # the whole image, but the preview gave no value to set them to. Each chip
+    # ends with that share: a box as large as the picture, a large one, one
+    # under 1% (a decimal) and one too small for a step of the sliders, on a
+    # wide and on a tall picture.
+    from adetailer.mask import filter_by_ratio
+
+    draw_numbers = _load_draw_detection_numbers()
+    image = Image.new("RGB", size, "gray")
+    boxes = _upright(_AREA_BOXES, size)
+    drawn = _drawn_labels(monkeypatch)
+    out = draw_numbers(image, boxes, ["face", "", "eyes"])
+
+    assert drawn == ["#1 face 100%", "#2 30.0%", "#3 eyes 0.4%", "#4 <0.1%"]
+    assert out.tobytes() != image.tobytes()
+    # The same value as the filter: 30.0% read here is 0.3 on the sliders.
+    pred = SimpleNamespace(
+        bboxes=_upright(_AREA_BOXES, size), masks=list("abcd"),
+        confidences=[0.9] * 4, class_names=[], preview=image,
+    )
+    assert filter_by_ratio(pred, 0.3, 1.0).masks == ["a", "b"]
+
+
+def test_detection_number_chips_are_drawn_without_the_area_helper(monkeypatch):
+    # The area is an extra: when it cannot be worked out the chips are drawn
+    # with the number and the name, as before.
+    monkeypatch.setitem(sys.modules, "adetailer.mask", ModuleType("adetailer.mask"))
+    draw_numbers = _load_draw_detection_numbers()
+    image = Image.new("RGB", (256, 256), "gray")
+    drawn = _drawn_labels(monkeypatch)
+    out = draw_numbers(image, [[10, 10, 100, 60], [20, 70, 120, 130]], ["eyes"])
+
+    assert drawn == ["#1 eyes", "#2"]
+    assert out.tobytes() != image.tobytes()
+
+
+def test_detection_number_chips_skip_the_area_of_a_broken_box(monkeypatch):
+    draw_numbers = _load_draw_detection_numbers()
+    image = Image.new("RGB", (100, 100), "gray")
+    drawn = _drawn_labels(monkeypatch)
+    draw_numbers(image, [[10, 10, 60, 60], [70, 5, 40, 30], "bad"], None)
+
+    # A box turned inside out has no share; one that cannot be read, no chip.
+    assert drawn == ["#1 25.0%", "#2"]
+
+
+def test_single_tab_preview_writes_the_share_of_the_preview_picture(host, monkeypatch):
+    # Through the real wiring: the share is worked out on the detector's
+    # preview picture, the one filter_by_ratio measures, and neither the
+    # status nor the boxes sent to picker.js change.
+    def predict(_path, **_kwargs):
+        return SimpleNamespace(
+            bboxes=[[10, 20, 300, 200], [0, 0, 640, 320]], confidences=[0.9, 0.8],
+            masks=[], preview=Image.new("RGB", (640, 320)), class_names=["face", "face"],
+        )
+
+    callback = _wired_preview(
+        monkeypatch, predict, _draw_detection_numbers=_load_draw_detection_numbers()
+    )
+    drawn = _drawn_labels(monkeypatch)
+    _image, status, boxes = callback(
+        Image.new("RGB", (640, 320), "white"), False,
+        "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    # (A picture wide enough for its labels: on a narrower one they are cut.)
+    assert drawn == ["#1 face 25.4%", "#2 face 100%"]
+    assert status == "\u2705 2 detection(s). Click the boxes to choose which to inpaint."
+    assert json.loads(boxes) == {
+        "w": 640, "h": 320, "boxes": [[10, 20, 300, 200], [0, 0, 640, 320]],
+    }
+
+
+@pytest.mark.parametrize("size", [(400, 200), (200, 400)])
+def test_combined_preview_labels_end_with_the_share_of_the_picture(
+    host, monkeypatch, size
+):
+    def predict(path, **_kwargs):
+        face = "face" in path
+        found = _AREA_BOXES[1:2] if face else _AREA_BOXES[2:] + _AREA_BOXES[:1]
+        found = _upright(found, size)
+        return SimpleNamespace(
+            bboxes=found, confidences=[0.9] * len(found), masks=[], preview=None,
+            class_names=["face" if face else "hand"] * len(found),
+        )
+
+    callback = _wired_preview(monkeypatch, predict)
+    drawn = _drawn_labels(monkeypatch)
+    image, status, _boxes = callback(
+        Image.new("RGB", size, "white"), True,
+        "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert image is not None
+    assert status.startswith("\u2705 4 detection(s) across 2 tab(s)")
+    assert drawn == [
+        "#1 1:face 0.90 30.0%", "#1 2:hand 0.90 0.4%", "#2 2:hand 0.90 <0.1%",
+        "#3 2:hand 0.90 100%",
+    ]
+
+
+def test_combined_preview_labels_are_drawn_without_the_area_helper(host, monkeypatch):
+    monkeypatch.setitem(sys.modules, "adetailer.mask", ModuleType("adetailer.mask"))
+
+    def predict(_path, **_kwargs):
+        return SimpleNamespace(
+            bboxes=[[10, 20, 60, 70]], confidences=[0.9], masks=[], preview=None,
+            class_names=["face"],
+        )
+
+    callback = _wired_preview(monkeypatch, predict)
+    drawn = _drawn_labels(monkeypatch)
+    image, _status, _boxes = callback(
+        Image.new("RGB", (128, 128), "white"), True,
+        "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert image is not None
+    assert drawn == ["#1 1:face 0.90", "#1 2:face 0.90"]
+
+
 @pytest.mark.parametrize(
     ("names", "confidences", "labels"),
     [
-        (["hand"], [0.9], ["#1 1:hand 0.90", "#1 2:hand 0.90"]),
-        (["visage"], [0.9], ["#1 1:visage 0.90", "#1 2:visage 0.90"]),
-        (["顔"], [0.9], ["#1 1 0.90", "#1 2 0.90"]),
-        (["łapa"], [], ["#1 1", "#1 2"]),
-        ([], [0.9], ["#1 1:T1 0.90", "#1 2:T2 0.90"]),
+        (["hand"], [0.9], ["#1 1:hand 0.90 15.2%", "#1 2:hand 0.90 15.2%"]),
+        (["visage"], [0.9], ["#1 1:visage 0.90 15.2%", "#1 2:visage 0.90 15.2%"]),
+        (["顔"], [0.9], ["#1 1 0.90 15.2%", "#1 2 0.90 15.2%"]),
+        (["łapa"], [], ["#1 1 15.2%", "#1 2 15.2%"]),
+        ([], [0.9], ["#1 1:T1 0.90 15.2%", "#1 2:T2 0.90 15.2%"]),
     ],
 )
 def test_combined_preview_keeps_its_labels_with_a_bitmap_font(
@@ -1109,13 +1329,14 @@ def test_combined_preview_keeps_its_labels_with_a_bitmap_font(
 
     def predict(_path, **_kwargs):
         return SimpleNamespace(
-            bboxes=[[10, 20, 60, 70]], confidences=confidences, masks=[],
+            bboxes=[[10, 20, 110, 120]], confidences=confidences, masks=[],
             preview=None, class_names=names,
         )
 
+    # A picture wide enough for its labels: on a narrower one they are cut.
     callback = _wired_preview(monkeypatch, predict)
     image, status, _boxes = callback(
-        Image.new("RGB", (128, 128), "white"), True,
+        Image.new("RGB", (256, 256), "white"), True,
         "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
     )
 
@@ -1279,6 +1500,626 @@ def test_wired_folder_counts_files_with_nothing_to_inpaint(
     assert "1 left unchanged (nothing to inpaint)" in status
     assert "nothing detected" not in status
     assert sorted(f.name for f in tmp_path.iterdir()) == ["a.png"]
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_wired_folder_gives_each_picture_its_own_saved_prompt(
+    host, monkeypatch, tmp_path, capsys, same_folder
+):
+    # Settings > ADetailer "Run ADetailer on an image uses the prompt saved
+    # in the image": in a folder of mixed pictures each one is detailed with
+    # the prompts it was made with, read from the file; one without saved
+    # parameters keeps an empty main prompt, and the status counts it.
+    from tests.test_pipeline import _prompt_runtime, _saved_picture_bytes
+
+    pictures = {"a.png": "png", "b.jpg": "JPEG", "c.png": "plain", "d.webp": "WEBP"}
+    for name, kind in pictures.items():
+        text = (
+            f"{name} prompt\nNegative prompt: {name} negative\n"
+            "Steps: 20, Seed: 1, Size: 64x64"
+        )
+        (tmp_path / name).write_bytes(_saved_picture_bytes(kind, text))
+    out = tmp_path / "out"
+    script, shells, _reads = _prompt_runtime(out, on=True)
+    out.mkdir()
+    callback = _wired_apply(monkeypatch, script)
+
+    _gallery, status = callback(
+        None, str(tmp_path), same_folder, True,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert [(p.prompt, p.negative_prompt) for p in shells] == [
+        ("a.png prompt", "a.png negative"),
+        ("b.jpg prompt", "b.jpg negative"),
+        ("", ""),
+        ("d.webp prompt", "d.webp negative"),
+    ]
+    assert ", 1 without a saved prompt that could be read (main prompt left empty)" in status
+    assert capsys.readouterr().err.count("no saved prompt") == 1
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_wired_folder_says_once_how_many_pictures_have_no_saved_prompt(
+    host, monkeypatch, tmp_path, capsys, same_folder
+):
+    # A folder of photos without parameters printed the same "no saved
+    # prompt" line once for every photo: one line now, at the end, with the
+    # count and no file name. A single image still gets its own line.
+    from tests.test_pipeline import _prompt_runtime, _saved_picture_bytes
+
+    src = tmp_path / "photos"
+    src.mkdir()
+    for k in range(3):
+        (src / f"photo{k}.png").write_bytes(_saved_picture_bytes("plain"))
+    out = tmp_path / "out"
+    script, _shells, _reads = _prompt_runtime(out, on=True)
+    out.mkdir()
+    callback = _wired_apply(monkeypatch, script)
+
+    _gallery, status = callback(
+        None, str(src), same_folder, True,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert ", 3 without a saved prompt that could be read" in status
+    lines = [
+        line for line in capsys.readouterr().err.splitlines()
+        if "no saved prompt" in line
+    ]
+    assert lines == [
+        "[-] ADetailer: 3 image(s) of the folder had no saved prompt that could "
+        "be read; their main prompt was empty."
+    ]
+
+    script.run_detailer_on_image(
+        Image.open(src / "photo0.png"), SimpleNamespace(), save=False
+    )
+    assert capsys.readouterr().err.count("the image has no saved prompt") == 1
+
+
+@pytest.mark.parametrize("ends", ["done", "error"])
+def test_wired_folder_warns_once_about_a_tab_checkpoint_of_another_family(
+    host, monkeypatch, tmp_path, capsys, ends
+):
+    # Forge / Forge Neo: a tab's own checkpoint of another model family that
+    # keeps the main model's files. Each picture of a folder gets a new p, so
+    # the console said it once for every picture: once for the folder now,
+    # and the next folder (also after one that ended with an error) and a
+    # single image say it again.
+    from tests.test_pipeline import (
+        _OWN, _SDXL, _engine, _family_runtime, _own_tab, _prompt_runtime,
+    )
+
+    family, data = _family_runtime()
+    family._main_model_family()  # the main model was loaded
+    data.load(_engine(**_SDXL), as_settings_ask=False)  # the tab's checkpoint
+    src = tmp_path / "photos"
+    src.mkdir()
+    for k in range(3):
+        Image.new("RGB", (8, 8), "white").save(src / f"photo{k}.png")
+    out = tmp_path / "out"
+    out.mkdir()
+    script, shells, _reads = _prompt_runtime(out, on=None)
+
+    class Stop(BaseException):
+        pass
+
+    def inner(p, _pp, _args, n=0):
+        shells.append(p)
+        note = family._warn_other_family_modules(p, _own_tab(), n, _OWN)
+        if note:
+            script._ad_family_note = note
+        if ends == "error" and script._ad_folder_run and len(shells) == 2:
+            raise Stop
+        return True
+
+    script._postprocess_image_inner = inner
+    callback = _wired_apply(monkeypatch, script)
+    tab = ("face.pt", "", "", False, 0.3, "face.pt")
+
+    def run_folder():
+        if ends == "error":
+            with pytest.raises(Stop):
+                callback(None, str(src), False, True, *tab)
+        else:
+            callback(None, str(src), False, True, *tab)
+        return capsys.readouterr().err.count("[-] ADetailer: tab 1 uses checkpoint")
+
+    assert run_folder() == 1
+    assert len({id(p) for p in shells}) == len(shells) > 1  # a new p per picture
+    shells.clear()
+    assert run_folder() == 1
+    assert not getattr(script, "_ad_folder_run", False)
+    script.run_detailer_on_image(Image.new("RGB", (8, 8)), SimpleNamespace(), save=False)
+    script.run_detailer_on_image(Image.new("RGB", (8, 8)), SimpleNamespace(), save=False)
+    assert capsys.readouterr().err.count("[-] ADetailer: tab 1 uses checkpoint") == 2
+
+
+def test_wired_folder_says_once_why_its_detector_could_not_be_used(
+    host, monkeypatch, tmp_path, capsys
+):
+    # A folder run with a model that is not a detector: every picture has a
+    # new p, so the console would say it once for every picture, and the
+    # summary would count them all as "left unchanged (nothing to inpaint)".
+    # One line for the folder, the files counted as failed with the reason;
+    # the next folder and a single image say it again.
+    from tests.test_pipeline import _UNUSABLE_DETECTOR, _detector_note_runtime
+
+    src = tmp_path / "photos"
+    src.mkdir()
+    for k in range(3):
+        Image.new("RGB", (8, 8), "white").save(src / f"photo{k}.png")
+    out = tmp_path / "out"
+    out.mkdir()
+    pred = SimpleNamespace(preview=None, note=_UNUSABLE_DETECTOR)
+    script, args = _detector_note_runtime(out, pred)
+    real_pass = script._postprocess_image_inner
+    # The wiring builds the tab's settings from its own fields: the pass
+    # gets complete ones.
+    script._postprocess_image_inner = lambda p, pp, _args, n=0: real_pass(
+        p, pp, args, n=n
+    )
+    callback = _wired_apply(monkeypatch, script)
+    tab = ("face.pt", "", "", False, 0.3, "face.pt")
+    said = "[-] ADetailer: tab 1 inpaints nothing: the detector"
+
+    for _folder in range(2):
+        _gallery, status = callback(None, str(src), False, True, *tab)
+        assert status.startswith("⚠️ Batch failed — 3 image(s): 0 detailed")
+        assert "3 failed (ADetailer run failed: the detector 'planes-ü.pt' is" in status
+        assert "left unchanged" not in status
+        assert capsys.readouterr().err.count(said) == 1
+
+    image = Image.new("RGB", (8, 8))
+    script.run_detailer_on_image(image, args, save=False)
+    script.run_detailer_on_image(image, args, save=False)
+    assert capsys.readouterr().err.count(said) == 2
+
+
+@pytest.mark.parametrize("ends", ["done", "error"])
+def test_wired_folder_says_once_a_lora_its_pass_names_twice(
+    host, monkeypatch, tmp_path, capsys, ends
+):
+    # Each picture of a folder gets a new p, where the "already said" memory
+    # of the line lived: the console said it once for every picture. Once for
+    # the folder, tab and LoRA now; the next folder (also after one that
+    # ended with an error) and a single image say it again.
+    from tests.test_pipeline import _lora_note_runtime, _prompt_runtime, _region
+
+    note = _lora_note_runtime(monkeypatch)
+    src = tmp_path / "photos"
+    src.mkdir()
+    for k in range(4):
+        Image.new("RGB", (8, 8), "white").save(src / f"photo{k}.png")
+    out = tmp_path / "out"
+    out.mkdir()
+    script, shells, _reads = _prompt_runtime(out, on=None)
+    twice = "<lora:detail:1> face <lora:detail:0.5>"
+
+    class Stop(BaseException):
+        pass
+
+    def inner(p, _pp, _args, n=0):
+        shells.append(p)
+        # Two regions, then another tab; from the third picture on the first
+        # tab's prompt names a second LoRA twice as well.
+        note._repeated_lora_note(p, _region(twice), n)
+        note._repeated_lora_note(p, _region(twice), n)
+        note._repeated_lora_note(p, _region(twice), n + 1)
+        if len(shells) > 2:
+            note._repeated_lora_note(p, _region("<lora:skin:1> <lora:skin:1>"), n)
+        if ends == "error" and script._ad_folder_run and len(shells) == 3:
+            raise Stop
+        return True
+
+    script._postprocess_image_inner = inner
+    callback = _wired_apply(monkeypatch, script)
+    tab = ("face.pt", "", "", False, 0.3, "face.pt")
+
+    def run_folder():
+        if ends == "error":
+            with pytest.raises(Stop):
+                callback(None, str(src), False, True, *tab)
+        else:
+            callback(None, str(src), False, True, *tab)
+        said = capsys.readouterr().out
+        return [
+            said.count("tab 1 names the same LoRA more than once"),
+            said.count("tab 2 names the same LoRA more than once"),
+            said.count("'detail' (2 times)"),
+            said.count("'skin' (2 times)"),
+        ]
+
+    assert run_folder() == [2, 1, 2, 1]
+    assert len({id(p) for p in shells}) == len(shells) > 2  # a new p per picture
+    shells.clear()
+    assert run_folder() == [2, 1, 2, 1]
+    assert not getattr(script, "_ad_folder_run", False)
+    shells.clear()
+    script.run_detailer_on_image(Image.new("RGB", (8, 8)), SimpleNamespace(), save=False)
+    script.run_detailer_on_image(Image.new("RGB", (8, 8)), SimpleNamespace(), save=False)
+    assert capsys.readouterr().out.count("names the same LoRA more than once") == 4
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_wired_folder_counts_a_camera_comment_with_pairs_as_no_saved_prompt(
+    host, monkeypatch, tmp_path, capsys, same_folder
+):
+    # A camera's EXIF comment with three "Name: value" pairs passed as the
+    # WebUI's parameters with an empty prompt: the folder didn't count it.
+    from tests.test_pipeline import (
+        _CAMERA_PAIRS_COMMENT,
+        _prompt_runtime,
+        _saved_picture_bytes,
+    )
+
+    src = tmp_path / "photos"
+    src.mkdir()
+    (src / "a.jpg").write_bytes(_saved_picture_bytes("JPEG", _CAMERA_PAIRS_COMMENT))
+    (src / "b.jpg").write_bytes(
+        _saved_picture_bytes("JPEG", "a cat\nSteps: 20, Seed: 1, Size: 64x64")
+    )
+    out = tmp_path / "out"
+    script, shells, _reads = _prompt_runtime(out, on=True)
+    out.mkdir()
+    callback = _wired_apply(monkeypatch, script)
+
+    _gallery, status = callback(
+        None, str(src), same_folder, True,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert [p.prompt for p in shells] == ["", "a cat"]
+    assert ", 1 without a saved prompt that could be read" in status
+    assert capsys.readouterr().err.count("no saved prompt") == 1
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_wired_folder_says_once_how_many_saved_prompts_couldnt_be_read(
+    host, monkeypatch, tmp_path, capsys, same_folder
+):
+    # A folder whose pictures' saved prompt couldn't be read printed one
+    # "couldn't read" line for every picture, plus the count at its end: only
+    # the count now. A single image still gets its own line. (The reader
+    # fails, and the pictures' EXIF can't be read without it either.)
+    from tests.test_pipeline import _prompt_runtime
+
+    def unreadable(_image):
+        msg = "bad EXIF data"
+        raise ValueError(msg)
+
+    src = tmp_path / "photos"
+    src.mkdir()
+    for k in range(3):
+        Image.new("RGB", (8, 8), "white").save(
+            src / f"photo{k}.png", exif=b"Exif\x00\x00garbage"
+        )
+    out = tmp_path / "out"
+    script, _shells, _reads = _prompt_runtime(out, on=True, reader=unreadable)
+    out.mkdir()
+    callback = _wired_apply(monkeypatch, script)
+
+    _gallery, status = callback(
+        None, str(src), same_folder, True,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert ", 3 without a saved prompt that could be read" in status
+    lines = [
+        line for line in capsys.readouterr().err.splitlines() if "prompt" in line
+    ]
+    assert lines == [
+        "[-] ADetailer: 3 image(s) of the folder had no saved prompt that could "
+        "be read; their main prompt was empty."
+    ]
+
+    script.run_detailer_on_image(
+        Image.open(src / "photo0.png"), SimpleNamespace(), save=False
+    )
+    assert capsys.readouterr().err.count(
+        "couldn't read the prompt saved in the image (bad EXIF data)"
+    ) == 1
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_wired_folder_reads_the_prompt_of_jpegs_turned_upright(
+    host, monkeypatch, tmp_path, capsys, same_folder
+):
+    # The folder batch turns a rotated JPEG upright before the pass reads it:
+    # the WebUI's reader stopped on the EXIF comment Pillow wrote back, so a
+    # camera photo with a blank comment counted as "couldn't be read" and a
+    # WebUI picture rotated in a viewer lost its prompt.
+    from tests.test_pipeline import (
+        _BLANK_CAMERA_COMMENT,
+        _CAMERA_COMMENT,
+        _SAVED_PROMPTS,
+        _WEBUI_UNICODE_COMMENT,
+        _prompt_runtime,
+        _rotated_jpeg_bytes,
+        _webui_reader_with_piexif,
+    )
+
+    src = tmp_path / "photos"
+    src.mkdir()
+    (src / "a.jpg").write_bytes(_rotated_jpeg_bytes(_WEBUI_UNICODE_COMMENT, 6))
+    (src / "b.jpg").write_bytes(_rotated_jpeg_bytes(_BLANK_CAMERA_COMMENT, 8))
+    (src / "c.jpg").write_bytes(_rotated_jpeg_bytes(_CAMERA_COMMENT, 6))
+    out = tmp_path / "out"
+    script, shells, reads = _prompt_runtime(
+        out, on=True, reader=_webui_reader_with_piexif
+    )
+    out.mkdir()
+    callback = _wired_apply(monkeypatch, script, upright=True)
+
+    _gallery, status = callback(
+        None, str(src), same_folder, True,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert [image.size for image in reads] == [(32, 64)] * 3  # turned upright
+    assert [(p.prompt, p.negative_prompt) for p in shells] == [
+        _SAVED_PROMPTS, ("", ""), ("", "")
+    ]
+    assert ", 2 without a saved prompt that could be read" in status
+    err = capsys.readouterr().err
+    assert "couldn't read" not in err
+    assert "tuple" not in err
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_wired_folder_counts_pictures_without_a_saved_prompt_that_fail_or_are_cancelled(
+    host, monkeypatch, tmp_path, capsys, same_folder
+):
+    # A folder leaves out each picture's own "no saved prompt" line and counts
+    # them at its end from the pass's answers: a picture whose pass then
+    # failed (NaN, an error) or was cancelled was neither written nor counted.
+    from tests.test_pipeline import _prompt_runtime, _saved_picture_bytes
+
+    src = tmp_path / "photos"
+    src.mkdir()
+    for k in range(4):
+        (src / f"photo{k}.png").write_bytes(_saved_picture_bytes("plain"))
+    out = tmp_path / "out"
+    script, shells, _reads = _prompt_runtime(out, on=True)
+    out.mkdir()
+    state = script.run_detailer_on_image.__globals__["state"]
+
+    def inner(p, _pp, _args, n=0):
+        shells.append(p)
+        k = len(shells) - 1
+        if k == 0:
+            script._ad_nan_regions = 1
+        elif k == 1:
+            script._ad_error_regions = 1
+            script._ad_first_region_error = "CUDA error"
+        elif k == 2:
+            msg = "out of memory"
+            raise RuntimeError(msg)
+        else:
+            state.interrupted = True
+        return False
+
+    script._postprocess_image_inner = inner
+    callback = _wired_apply(monkeypatch, script)
+
+    _gallery, status = callback(
+        None, str(src), same_folder, True,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert len(shells) == 4
+    assert ", 3 failed (ADetailer run failed: NaN error while inpainting — see console)" in status
+    assert ", 1 cancelled" in status
+    assert ", 4 without a saved prompt that could be read (main prompt left empty)" in status
+    lines = [
+        line for line in capsys.readouterr().err.splitlines()
+        if "no saved prompt" in line
+    ]
+    assert lines == [
+        "[-] ADetailer: 4 image(s) of the folder had no saved prompt that could "
+        "be read; their main prompt was empty."
+    ]
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+@pytest.mark.parametrize("saved_prompt", ["none", "unreadable", "option off"])
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        # The tab skipped because its checkpoint cannot be loaded.
+        (
+            "skipped",
+            "ADetailer did not run. ⚠️ The tab was skipped: its checkpoint cannot "
+            "be loaded with the main model's VAE file",
+        ),
+        # A failed region, with the warning about the tab's checkpoint.
+        (
+            "nan",
+            "ADetailer run failed: NaN error while inpainting. ⚠️ The tab's "
+            "checkpoint could not be loaded while the pass kept the main model's",
+        ),
+        # A detector that cannot be used: said before the note, always kept.
+        ("detector", "ADetailer run failed: 'cls.pt' is not a detection model — see console)"),
+    ],
+    ids=["skipped", "nan", "detector"],
+)
+def test_wired_folder_gives_the_reason_written_after_the_saved_prompt_note(  # noqa: PLR0913
+    host, monkeypatch, tmp_path, same_folder, saved_prompt, failure, reason
+):
+    # The pass's answer puts the "no saved prompt" note before the reason a
+    # tab was skipped: the folder's summary cut the answer at the note, and
+    # said only "ADetailer did not run".
+    from tests.test_pipeline import _prompt_runtime, _saved_picture_bytes
+
+    def unreadable(_image):
+        msg = "bad EXIF data"
+        raise ValueError(msg)
+
+    src = tmp_path / "photos"
+    src.mkdir()
+    for k in range(2):
+        if saved_prompt == "unreadable":
+            Image.new("RGB", (8, 8), "white").save(
+                src / f"photo{k}.png", exif=b"Exif\x00\x00garbage"
+            )
+        else:
+            (src / f"photo{k}.png").write_bytes(_saved_picture_bytes("plain"))
+    out = tmp_path / "out"
+    reader = {"reader": unreadable} if saved_prompt == "unreadable" else {}
+    script, shells, _reads = _prompt_runtime(out, on=saved_prompt != "option off", **reader)
+    out.mkdir()
+
+    def inner(p, _pp, _args, n=0):
+        shells.append(p)
+        if failure == "skipped":
+            script._ad_family_note = (
+                "[-] ADetailer: tab 1 skipped: its checkpoint 'xl.safetensors' "
+                "(SDXL) cannot be loaded with the main model's VAE file."
+            )
+        elif failure == "nan":
+            script._ad_nan_regions = 1
+            script._ad_family_note = (
+                "[-] ADetailer: tab 1's checkpoint could not be loaded."
+            )
+        else:
+            script._ad_detector_note = "'cls.pt' is not a detection model"
+        return False
+
+    script._postprocess_image_inner = inner
+    callback = _wired_apply(monkeypatch, script)
+
+    _gallery, status = callback(
+        None, str(src), same_folder, True,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert len(shells) == 2
+    assert f", 2 failed ({reason}" in status
+    # The note itself is counted, not repeated in the reason.
+    assert "so the main prompt was empty" not in status
+    counted = ", 2 without a saved prompt that could be read" in status
+    assert counted == (saved_prompt != "option off")
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+@pytest.mark.parametrize(
+    ("note", "error_regions", "reason"),
+    [
+        (
+            "[-] ADetailer: tab 1 skipped: its checkpoint 'xl.safetensors' (SDXL) "
+            "cannot be loaded with the main model's (Flux) VAE file (ae.safetensors), "
+            "which the pass would keep. Give the tab its own: 'Use separate VAE' "
+            "with Automatic.",
+            0,
+            "ADetailer did not run. ⚠️ The tab was skipped: its checkpoint cannot be "
+            "loaded with the main model's VAE file, which the pass would keep. Give "
+            "the tab its own: Use separate VAE with Automatic — see console)",
+        ),
+        (
+            "[-] ADetailer: tab 1 skipped: its checkpoint 'xl.safetensors' (SDXL) "
+            "cannot be loaded with the VAE file chosen in the tab (ae.safetensors).",
+            0,
+            "ADetailer did not run. ⚠️ The tab was skipped: its checkpoint cannot be "
+            "loaded with the VAE file chosen in the tab. Choose another one in Use "
+            "separate VAE — see console)",
+        ),
+        (
+            "[-] ADetailer: tab 1 skipped: its checkpoint 'flux.safetensors' (Flux) "
+            "cannot be loaded with the main model's (SDXL) VAE file (xl.safetensors).",
+            0,
+            "ADetailer did not run. ⚠️ The tab was skipped: its checkpoint cannot be "
+            "loaded with the main model's VAE file, which the pass would keep. Pick "
+            "a VAE file of the checkpoint's family in the tab's Use separate VAE — "
+            "see console)",
+        ),
+        # A failed region without its error's text, then the checkpoint warning.
+        (
+            "[-] ADetailer: tab 1's checkpoint 'xl.safetensors' could not be loaded.",
+            1,
+            "ADetailer run failed: error while inpainting. ⚠️ The tab's checkpoint "
+            "could not be loaded while the pass kept the main model's VAE / text "
+            "encoder files: if it is of another model family, give the tab its own "
+            "— see console)",
+        ),
+        ("", 1, "ADetailer run failed: error while inpainting — see console)"),
+    ],
+    ids=["skipped", "skipped-tab-vae", "skipped-flux", "error-and-warning", "error"],
+)
+def test_wired_folder_says_see_console_once_in_the_reason_of_the_failed_files(  # noqa: PLR0913
+    host, monkeypatch, tmp_path, same_folder, note, error_regions, reason
+):
+    # The pass's answer already ends with "(see console).": the folder's
+    # summary said "...with Automatic (see console) — see console)".
+    from tests.test_pipeline import _prompt_runtime, _saved_picture_bytes
+
+    src = tmp_path / "photos"
+    src.mkdir()
+    for k in range(2):
+        (src / f"photo{k}.png").write_bytes(_saved_picture_bytes("plain"))
+    out = tmp_path / "out"
+    script, shells, _reads = _prompt_runtime(out, on=False)
+    out.mkdir()
+
+    def inner(p, _pp, _args, n=0):
+        shells.append(p)
+        script._ad_family_note = note
+        script._ad_error_regions = error_regions
+        return False
+
+    script._postprocess_image_inner = inner
+    callback = _wired_apply(monkeypatch, script)
+
+    _gallery, status = callback(
+        None, str(src), same_folder, True,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert len(shells) == 2
+    assert f", 2 failed ({reason}." in status
+    assert status.count("see console") == 1
+
+
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_wired_folder_results_record_each_pictures_own_prompts(
+    host, monkeypatch, tmp_path, same_folder
+):
+    # With "...uses the prompt saved in the image" on, each result recorded
+    # the face tab's prompt as its main prompt (the WebUI writes the region
+    # pass's): a folder of results run again with the hand tab redrew the
+    # hands with it. Saved beside the source or to ADetailer-Inpaint.
+    from tests.test_pipeline import (
+        _REGION_PARAMETERS_LINE,
+        _region_pass_runtime,
+        _saved_picture_bytes,
+    )
+
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("a.png", "b.png"):
+        text = (
+            f"{name} prompt\nNegative prompt: {name} negative\n"
+            "Steps: 20, Seed: 1, Size: 64x64"
+        )
+        (src / name).write_bytes(_saved_picture_bytes("png", text))
+    saved = []
+    script, _shells = _region_pass_runtime(tmp_path, on=True, saved=saved)
+    callback = _wired_apply(monkeypatch, script)
+
+    _gallery, status = callback(
+        None, str(src), same_folder, True,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert status.startswith("✅ Batch done — 2 image(s): 2 detailed")
+    if same_folder:
+        recorded = [_read_parameters(src / n) for n in ("a-ad.png", "b-ad.png")]
+    else:
+        recorded = [kwargs["info"] for kwargs in saved]
+    assert recorded == [
+        f"{name} prompt\nNegative prompt: {name} negative\n{_REGION_PARAMETERS_LINE}"
+        for name in ("a.png", "b.png")
+    ]
 
 
 @pytest.mark.parametrize("same_folder", [False, True])
@@ -1523,6 +2364,135 @@ def test_wired_folder_keeps_the_transparency_of_a_cut_out(host, monkeypatch, tmp
     assert seen[4][0] == "RGB"
 
 
+def _transparent_result(image):
+    """What the pass gives with Settings > ADetailer "...keep the
+    transparency of the picture" on: an RGBA result for a cut-out."""
+    result = Image.new("RGBA", image.size, (0, 0, 255, 0))
+    result.paste((0, 0, 255, 255), (2, 2, 6, 6))
+    return result
+
+
+def test_wired_same_folder_copy_keeps_the_transparency_its_format_can_hold(
+    host, monkeypatch, tmp_path, capsys
+):
+    # The copy saved beside each source keeps the source's file format: a
+    # PNG, WebP or TIFF holds the transparency of the result; a picture with
+    # transparency named .jpg (a PNG inside) is written filled as
+    # with the option off, instead of failing, and the folder says once how
+    # many were saved without it.
+    cutout = _transparent_result(Image.new("RGB", (8, 8)))
+    for name in ("a.png", "b.webp", "c.tif"):
+        cutout.save(tmp_path / name)
+    cutout.save(tmp_path / "d.jpg", format="PNG")
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(tmp_path / "f.jpg")
+
+    def detail(image, _args, save, tab=0):
+        if image.mode == "RGBA":
+            return _transparent_result(image), "✅ ADetailer pass complete."
+        return image.copy(), "✅ ADetailer pass complete."
+
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail))
+    _gallery, status = callback(
+        None, str(tmp_path), True, False,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert status.startswith("✅ Batch done — 5 image(s): 5 detailed")
+    assert ", 1 saved without their transparency (their file format has none)" in status
+    for name, mode in (
+        ("a-ad.png", "RGBA"), ("b-ad.webp", "RGBA"), ("c-ad.tif", "RGBA"),
+        ("d-ad.jpg", "RGB"), ("f-ad.jpg", "RGB"),
+    ):
+        with Image.open(tmp_path / name) as result:
+            assert result.mode == mode, name
+            if mode == "RGBA":
+                assert result.getpixel((0, 0))[3] == 0
+                assert result.getpixel((3, 3)) == (0, 0, 255, 255)
+    err = capsys.readouterr().err
+    assert err.count("without their transparency") == 1
+    assert "1 image(s) of the folder" in err
+
+
+def test_wired_same_folder_copy_without_transparency_is_filled_like_the_webui(
+    host, monkeypatch, tmp_path
+):
+    # The result of a picture with see-through pixels carries their own
+    # colours under the alpha. A copy in a file format without transparency
+    # is filled with the WebUI's img2img background colour, as img2img fills
+    # a picture, instead of dropping the alpha: a soft shadow stays a soft
+    # grey, not a black patch. Without the WebUI's filling: as before.
+    def flatten(img, bgcolor):
+        # The WebUI's images.flatten (AUTOMATIC1111 and Forge Neo).
+        if img.mode == "RGBA":
+            background = Image.new("RGBA", img.size, bgcolor)
+            background.paste(img, mask=img)
+            img = background
+        return img.convert("RGB")
+
+    result = Image.new("RGBA", (8, 8), (255, 255, 255, 0))
+    result.paste((0, 0, 0, 128), (2, 2, 6, 6))
+    result.save(tmp_path / "a.jpg", format="PNG")
+
+    def detail(_image, _args, save, tab=0):
+        return result.copy(), "✅ ADetailer pass complete."
+
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail))
+    colours = []
+    for filled in (True, False):
+        if filled:
+            monkeypatch.setattr(sys.modules["modules"], "images", SimpleNamespace(flatten=flatten), raising=False)
+            sys.modules["modules"].shared.opts = SimpleNamespace(img2img_background_color="#808080")
+        else:
+            monkeypatch.delattr(sys.modules["modules"], "images")
+        for old in tmp_path.glob("a-ad*"):
+            old.unlink()
+        _gallery, status = callback(
+            None, str(tmp_path), True, False,
+            "face.pt", "", "", False, 0.3, "face.pt",
+        )
+        assert "1 saved without their transparency" in status
+        with Image.open(tmp_path / "a-ad.jpg") as copy:
+            colours.append(copy.convert("RGB").getpixel((3, 3)))
+
+    shown, before = colours
+    assert all(abs(c - 64) <= 3 for c in shown)
+    assert all(c <= 3 for c in before)
+
+
+def test_wired_folder_counts_results_saved_without_transparency_once(
+    host, monkeypatch, tmp_path, capsys
+):
+    # Saved to the ADetailer-Inpaint folder in the WebUI's format: the pass
+    # says it of each picture, the folder once, with the count.
+    for name in ("a.png", "b.png", "c.png"):
+        Image.new("RGB", (8, 8), (10, 20, 30)).save(tmp_path / name)
+    answers = iter([
+        "✅ ADetailer pass complete. Saved to the 'ADetailer-Inpaint' folder. "
+        "The saved file has no transparency: the WebUI writes 'jpg' files without it.",
+        "✅ ADetailer pass complete. Saved to the 'ADetailer-Inpaint' folder.",
+        "✅ ADetailer pass complete. Saved to the 'ADetailer-Inpaint' folder. "
+        "The saved file has no transparency: the WebUI writes 'jpg' files without it.",
+    ])
+
+    def detail(image, _args, save, tab=0):
+        return image, next(answers)
+
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail))
+    _gallery, status = callback(
+        None, str(tmp_path), False, True,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert status == (
+        "✅ Batch done — 3 image(s): 3 detailed and saved to the "
+        "'ADetailer-Inpaint' folder, 2 saved without their transparency "
+        "(their file format has none)."
+    )
+    err = capsys.readouterr().err
+    assert err.count("without their transparency") == 1
+    assert "2 image(s) of the folder" in err
+
+
 def test_run_on_an_image_input_keeps_transparency():
     # Gradio's default image_mode, "RGB", dropped a dropped cut-out's alpha
     # channel before the pass could fill it. The Detection preview input is
@@ -1745,6 +2715,22 @@ def test_a_chip_stays_inside_the_image():
         assert 0 <= y < 20
 
 
+def test_a_chip_larger_than_the_image_starts_at_its_edge():
+    # A chip wider than the image started wherever its box was, up to the last
+    # pixel of the row, so on a narrow picture its number could be the only
+    # part left, or nothing: it starts at the left edge, where the number is.
+    chip_spot = _load_chip_spot()
+    box = (309, 1024, 460, 1228)
+    for taken in ([], [[0, 0, 40, 40]], [[0, 1000, 512, 1100]]):
+        assert chip_spot((311, 1026), box, (517, 54), (512, 2048), taken)[0] == 0
+    # Taller than the image: at its top edge.
+    assert chip_spot((7, 7), (5, 5, 15, 15), (10, 60), (40, 20), []) == (7, 0)
+    # A chip that fits is moved left only as far as it takes.
+    assert chip_spot((311, 1026), box, (512, 54), (512, 2048), []) == (0, 1026)
+    assert chip_spot((311, 1026), box, (300, 54), (512, 2048), []) == (212, 1026)
+    assert chip_spot((111, 1026), box, (300, 54), (512, 2048), []) == (111, 1026)
+
+
 def test_a_chip_with_no_free_spot_covers_the_least():
     chip_spot = _load_chip_spot()
     taken = [[0, 0, 512, 512]]
@@ -1773,8 +2759,8 @@ def _chip_spot_every_chip(first, box, size, image_size, taken):
                 spots += [(x, y) for x in (r[2] + 1, r[0] - w - 1) if x1 - w < x < x2]
     best = None
     for sx, sy in spots:
-        x = max(0, min(sx, img_w - w if w <= img_w else img_w - 1))
-        y = max(0, min(sy, img_h - h if h <= img_h else img_h - 1))
+        x = max(0, min(sx, img_w - w))
+        y = max(0, min(sy, img_h - h))
         cover = sum(
             max(0, min(x + w, r[2]) - max(x, r[0])) * max(0, min(y + h, r[3]) - max(y, r[1]))
             for r in taken
@@ -1946,6 +2932,204 @@ def test_combined_preview_labels_do_not_cover_each_other(host, monkeypatch):
     # The first label stays where it was: on the box's left edge, just above it.
     assert (rects[0][0], rects[0][3]) == (40, 60)
     assert not _overlap(rects[0], rects[1])
+
+
+def _bitmap_font_only(monkeypatch):
+    """No TrueType font found, as on macOS with Pillow < 10.1: the small
+    Latin-1 bitmap font."""
+    from PIL import ImageFont
+
+    bitmap = getattr(ImageFont, "load_default_imagefont", ImageFont.load_default)()
+
+    def no_truetype(*_args, **_kwargs):
+        raise OSError("cannot open resource")
+
+    # No `size` argument, as on Pillow < 10.1.
+    monkeypatch.setattr(ImageFont, "truetype", no_truetype)
+    monkeypatch.setattr(ImageFont, "load_default", lambda: bitmap)
+
+
+def _chips_with_labels(monkeypatch, draw, *args):
+    """The chips ``draw(*args)`` paints, each with its text and font."""
+    from PIL import ImageDraw
+
+    texts = []
+    text = ImageDraw.ImageDraw.text
+
+    def record(self, xy, label, *a, **kw):
+        texts.append((label, kw.get("font")))
+        return text(self, xy, label, *a, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ImageDraw.ImageDraw, "text", record)
+        rects = _chip_rects(patch, draw, *args)
+    assert len(rects) == len(texts)
+    return [(rect, label, font) for rect, (label, font) in zip(rects, texts)]
+
+
+def _chip_width(label, font):
+    from PIL import ImageDraw
+
+    box = ImageDraw.Draw(Image.new("RGB", (8, 8))).textbbox((0, 0), label, font=font)
+    return box[2] - box[0] + 8
+
+
+def _first_that_fits(labels, font, width):
+    """(label, its place in ``labels``): the first one whose chip is no wider
+    than ``width``, the last one when none is."""
+    for place, label in enumerate(labels):
+        if _chip_width(label, font) <= width:
+            return label, place
+    return labels[-1], len(labels) - 1
+
+
+_NARROW_SIZES = [
+    (1024, 1024),  # wide enough for the whole label
+    (512, 2048), (384, 2304), (256, 2048), (160, 512), (128, 128), (96, 96), (80, 80),
+]
+
+
+@pytest.mark.parametrize("small_font", [False, True])
+@pytest.mark.parametrize("name", ["left_eyebrow", "a person holding an umbrella"])
+def test_a_detection_number_chip_wider_than_the_picture_is_shortened(
+    monkeypatch, name, small_font
+):
+    # The font follows the picture's height, so on a narrow, tall picture
+    # (512x2048) a chip with a long class name was wider than the picture: it
+    # started at its box and ran past the right edge, and the share of the
+    # picture at its end could not be read. The name is cut, then left out,
+    # until the chip fits; the number and the share stay.
+    from adetailer.mask import bbox_ratio_label
+
+    if small_font:
+        _bitmap_font_only(monkeypatch)
+    draw_numbers = _load_draw_detection_numbers()
+    kinds = set()
+    for width, height in _NARROW_SIZES:
+        box = [width * 0.6, height * 0.5, width * 0.9, height * 0.6]
+        share = bbox_ratio_label(box, (width, height))
+        image = Image.new("RGB", (width, height), "gray")
+        ((chip, label, font),) = _chips_with_labels(
+            monkeypatch, draw_numbers, image, [box], [name]
+        )
+        choices = [f"#1 {name} {share}"]
+        choices += [
+            f"#1 {name[:cut].rstrip()}... {share}" for cut in range(len(name) - 1, 0, -1)
+        ]
+        choices += [f"#1 {share}"]
+        expected, place = _first_that_fits(choices, font, width)
+
+        assert share.endswith("%")
+        assert label == expected, (width, height)
+        assert chip[2] - chip[0] == _chip_width(label, font)
+        if _chip_width(label, font) <= width:
+            # Whole inside the picture.
+            assert 0 <= chip[0] and chip[2] <= width, (width, height)
+        else:
+            # Too narrow even for the number and the share: from the left edge.
+            assert chip[0] == 0
+        assert 0 <= chip[1] and chip[3] <= height
+        kinds.add("whole" if place == 0 else "no name" if expected == choices[-1] else "cut")
+    # Premise: some pictures take the whole label, some a cut name.
+    assert {"whole", "cut"} <= kinds
+
+
+@pytest.mark.parametrize("small_font", [False, True])
+def test_a_combined_preview_label_wider_than_the_picture_is_shortened(
+    host, monkeypatch, small_font
+):
+    # The same with "Combine all tabs": the class name is cut, then left out,
+    # then the confidence; the detection number, the tab and the share stay.
+    from adetailer.mask import bbox_ratio_label
+
+    if small_font:
+        _bitmap_font_only(monkeypatch)
+    name = "left_eyebrow"
+    kinds = set()
+    for width, height in _NARROW_SIZES:
+        box = [width * 0.6, height * 0.5, width * 0.9, height * 0.6]
+        share = bbox_ratio_label(box, (width, height))
+
+        def predict(_path, box=box, **_kwargs):
+            return SimpleNamespace(
+                bboxes=[box], confidences=[0.9], masks=[], preview=None,
+                class_names=[name],
+            )
+
+        callback = _wired_preview(monkeypatch, predict)
+        chips = _chips_with_labels(
+            monkeypatch, callback, Image.new("RGB", (width, height), "white"), True,
+            "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
+        )
+
+        assert len(chips) == 2
+        for tab, (chip, label, font) in enumerate(chips, 1):
+            choices = [f"#1 {tab}:{name} 0.90 {share}"]
+            choices += [
+                f"#1 {tab}:{name[:cut]}... 0.90 {share}"
+                for cut in range(len(name) - 1, 0, -1)
+            ]
+            choices += [f"#1 {tab} 0.90 {share}", f"#1 {tab} {share}"]
+            expected, place = _first_that_fits(choices, font, width)
+
+            assert label == expected, (width, height)
+            if _chip_width(label, font) <= width:
+                assert 0 <= chip[0] and chip[2] <= width, (width, height)
+            else:
+                assert chip[0] == 0
+            kinds.add(
+                "whole" if place == 0
+                else "no confidence" if expected == choices[-1]
+                else "no name" if expected == choices[-2]
+                else "cut"
+            )
+    # Premise: the whole label, a cut name and a label without confidence.
+    assert {"whole", "cut", "no confidence"} <= kinds
+
+
+def test_a_combined_preview_label_of_a_class_without_a_name_is_shortened(
+    host, monkeypatch
+):
+    # A class whose name is "" on a picture narrower than its label: the
+    # search for the letters of the name that fit had no end, and the preview
+    # never came back. The label goes without the name, then without the
+    # confidence, as for any other class.
+    import threading
+
+    from adetailer.mask import bbox_ratio_label
+
+    width, height = 80, 600
+    box = [10, 100, 60, 300]
+    share = bbox_ratio_label(box, (width, height))
+
+    def predict(_path, **_kwargs):
+        return SimpleNamespace(
+            bboxes=[box], confidences=[0.9], masks=[], preview=None, class_names=[""]
+        )
+
+    callback = _wired_preview(monkeypatch, predict)
+    found = []
+
+    def run():
+        found.extend(
+            _chips_with_labels(
+                monkeypatch, callback, Image.new("RGB", (width, height), "white"),
+                True, "face.pt", "", "", False, 0.3, "None", "", "", False, 0.3,
+                "face.pt",
+            )
+        )
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(30)
+
+    assert not worker.is_alive(), "the preview never came back"
+    ((chip, label, font),) = found
+    choices = [f"#1 1: 0.90 {share}", f"#1 1 0.90 {share}", f"#1 1 {share}"]
+    expected, place = _first_that_fits(choices, font, width)
+    # Premise: the whole label is wider than the picture.
+    assert place > 0
+    assert label == expected
 
 
 def _chips_and_texts(monkeypatch, draw, *args):
