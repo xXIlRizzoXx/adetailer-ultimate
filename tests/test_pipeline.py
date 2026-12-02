@@ -83,6 +83,8 @@ def _load_runtime(**host_globals):
             "_forge_wanted_modules", "_parse_class_prompts", "_class_prompt_for",
             "_empty_prompt_note", "_strip_host_comments", "_without_dynamic_prompts",
             "_repeated_lora_note", "_unapplied_lora_note", "_pass_model",
+            "_anima_reference_off", "_anima_reference_restore",
+            "_forge_other_model_pending",
             *(_MAIN_WILDCARD_FUNCTIONS - set(host_globals)),
             *(_FAMILY_WARNING_FUNCTIONS - set(host_globals)),
         }:
@@ -605,6 +607,12 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     # And those that read Settings > ADetailer "Max inpaint size".
     if {"fix_p2", "extra_params"} & set(methods):
         functions = {*functions, "_max_inpaint_side", "_cap_inpaint_size"}
+    # And fix_p2, which gives the pass the multiple of pixels its VAE needs.
+    if "fix_p2" in methods:
+        functions = {
+            *functions, "_vae_size_multiple", "_fit_vae_size", "_forge_other_model_pending",
+        }
+        assigns = {*assigns, "_MODEL_OVERRIDES", "_VAE_SIZE_REPORTED"}
     # And the parameters line of the "1 megapixel" bbox size matching.
     if "extra_params" in methods:
         from adetailer.args import InpaintBBoxMatchMode
@@ -628,6 +636,11 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         # or names one that the WebUI did not apply.
         functions = {*functions, "_repeated_lora_note", "_unapplied_lora_note", "_pass_model"}
         assigns = {*assigns, "_LORA_NAME_RE", "_MODEL_OVERRIDES"}
+        # And turns Forge Neo's "[Anima] Enable Reference" off for the pass.
+        functions = {
+            *functions, "_anima_reference_off", "_anima_reference_restore",
+            "_forge_other_model_pending",
+        }
     # And the hook that learns the main model's family when the generation starts.
     if "process" in methods:
         functions = {*functions, *(_FAMILY_WARNING_FUNCTIONS - set(host_globals))}
@@ -23065,3 +23078,382 @@ def test_the_readme_switch_section_has_no_note_on_options_of_an_older_version():
         "A beta in testing is also on the Releases page, marked as a pre-release; "
         "the `beta` branch can be ahead of it."
     ) in section
+
+
+# Forge Neo: Flux.2 (Klein), MOSS, PiD and Qwen-Image 2.1 have a VAE that
+# needs sides in multiples of 16. With a side that is a multiple of 8 only
+# (1000 x 1000) the pass stopped with an einops error and the region was left
+# as it was.
+
+
+def _forge_model(ratio, module="backend.diffusion_engine.flux2"):
+    cls = type("Engine", (), {"__module__": module})
+    model = cls()
+    model.forge_objects = SimpleNamespace(vae=SimpleNamespace(downscale_ratio=ratio))
+    return model
+
+
+def _forge_data(loaded="main", wanted="main"):
+    """modules.sd_models.model_data of Forge: the model loaded (forge_hash)
+    and the one the settings ask for (forge_loading_parameters)."""
+    params = {"checkpoint_info": wanted}
+    data = SimpleNamespace(
+        forge_loading_parameters=params,
+        forge_hash=str({"checkpoint_info": loaded}) if loaded else "",
+    )
+    return SimpleNamespace(sd_models=SimpleNamespace(model_data=data))
+
+
+def _vae_helpers(modules=None):
+    host = {} if modules is None else {"modules": modules}
+    return _load_script(
+        functions={"_vae_size_multiple", "_fit_vae_size", "_forge_other_model_pending"},
+        assigns={"_MODEL_OVERRIDES", "_VAE_SIZE_REPORTED"},
+        **host,
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "overrides", "multiple"),
+    [
+        (None, {}, 8),  # AUTOMATIC1111 and reForge: no Forge VAE
+        ("plain", {}, 8),
+        ("sdxl", {}, 8),
+        ("flux2", {}, 16),
+        ("video", {}, 16),
+        ("bool", {}, 8),
+        ("sdxl", {"sd_model_checkpoint": "other"}, 16),
+        ("sdxl", {"forge_additional_modules": ["vae"]}, 16),
+        ("sdxl", {"sd_vae": "vae"}, 16),
+        ("sdxl", {"CLIP_stop_at_last_layers": 2}, 8),
+        ("flux2", {"sd_model_checkpoint": "other"}, 16),
+    ],
+)
+def test_vae_size_multiple_follows_the_vae_of_the_pass(model, overrides, multiple):
+    runtime = _vae_helpers()
+    models = {
+        "plain": SimpleNamespace(),
+        "sdxl": _forge_model(8, "backend.diffusion_engine.sdxl"),
+        "flux2": _forge_model(16),
+        "video": _forge_model((4, 16, 16), "backend.diffusion_engine.wan"),
+        "bool": _forge_model(True),
+    }
+    p2 = SimpleNamespace(sd_model=models.get(model), override_settings=overrides)
+
+    assert runtime._vae_size_multiple(p2) == multiple
+
+
+def test_vae_size_multiple_is_8_when_the_model_cannot_be_read():
+    class Broken:
+        @property
+        def forge_objects(self):
+            raise RuntimeError
+
+    runtime = _vae_helpers()
+    assert runtime._vae_size_multiple(SimpleNamespace(sd_model=Broken())) == 8
+    assert runtime._vae_size_multiple(SimpleNamespace()) == 8
+
+
+@pytest.mark.parametrize(
+    ("size", "multiple", "fitted"),
+    [
+        ((1000, 1000), 16, (992, 992)),
+        ((1024, 1000), 16, (1024, 992)),
+        ((1024, 1024), 16, (1024, 1024)),
+        ((40, 72), 16, (64, 64)),
+        ((1004, 1000), 8, (1004, 1000)),  # the models that need 8: as before
+        ((1000, 1000), 8, (1000, 1000)),
+    ],
+)
+def test_fit_vae_size_rounds_down_to_the_multiple(size, multiple, fitted, capsys):
+    runtime = _vae_helpers()
+
+    assert runtime._fit_vae_size(*size, multiple) == fitted
+    out = capsys.readouterr().out
+    if fitted == size:
+        assert out == ""
+    else:
+        assert f"{size[0]}x{size[1]} -> {fitted[0]}x{fitted[1]}" in out
+        assert f"multiples of {multiple}" in out
+
+
+@pytest.mark.parametrize(
+    ("ratio", "size"), [(16, (992, 992)), (8, (1000, 1000)), (None, (1000, 1000))]
+)
+def test_fix_p2_gives_the_pass_the_multiple_its_vae_needs(ratio, size):
+    from adetailer.args import ADetailerArgs, InpaintBBoxMatchMode
+    from adetailer.opts import dynamic_denoise_strength, optimal_crop_size
+
+    runtime = _load_script(
+        methods={
+            "fix_p2", "get_dynamic_denoise_strength", "get_optimal_crop_image_size",
+            "get_seed", "get_each_tab_seed",
+        },
+        opts=SimpleNamespace(data={}),
+        shared=SimpleNamespace(opts=SimpleNamespace(data={}), sd_model=None),
+        get_i=lambda _p: 0,
+        InpaintBBoxMatchMode=InpaintBBoxMatchMode,
+        dynamic_denoise_strength=dynamic_denoise_strength,
+        optimal_crop_size=optimal_crop_size,
+    )
+    model = _forge_model(ratio) if ratio is not None else None
+    # The user's own size, as in the live test: 1000 x 1000.
+    p2 = SimpleNamespace(
+        width=1000, height=1000, denoising_strength=0.3, sd_model=model,
+        override_settings={},
+    )
+    args = ADetailerArgs(
+        ad_model="face_yolov8n.pt", ad_use_inpaint_width_height=True,
+        ad_inpaint_width=1000, ad_inpaint_height=1000,
+    )
+    outer = SimpleNamespace(seed=1, subseed=1, all_seeds=[1], all_subseeds=[1])
+
+    runtime.AfterDetailerScript().fix_p2(
+        outer, p2, SimpleNamespace(image=Image.new("RGB", (1000, 1000))), args,
+        SimpleNamespace(bboxes=[[300, 100, 600, 500]]), 0,
+    )
+
+    assert (p2.width, p2.height) == size
+
+
+def _anima_helpers(data, modules=None):
+    host = {} if modules is None else {"modules": modules}
+    return _load_script(
+        functions={
+            "_anima_reference_off", "_anima_reference_restore", "_forge_other_model_pending",
+        },
+        opts=SimpleNamespace(data=data),
+        **host,
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "module", "overrides", "turned_off"),
+    [
+        (True, "backend.diffusion_engine.anima", {}, True),
+        (True, "backend.diffusion_engine.sdxl", {"sd_model_checkpoint": "anima"}, True),
+        (True, "backend.diffusion_engine.sdxl", {}, False),
+        (True, "backend.diffusion_engine.flux2", {"sd_vae": "vae"}, False),
+        (False, "backend.diffusion_engine.anima", {}, False),
+        (None, "backend.diffusion_engine.anima", {}, False),
+    ],
+)
+def test_anima_reference_is_off_only_for_a_pass_that_may_run_anima(
+    value, module, overrides, turned_off
+):
+    data = {} if value is None else {"anima_do_reference": value}
+    runtime = _anima_helpers(data)
+    p2 = SimpleNamespace(sd_model=_forge_model(8, module), override_settings=overrides)
+
+    saved = runtime._anima_reference_off(p2)
+
+    assert (saved is not None) is turned_off
+    if turned_off:
+        assert data["anima_do_reference"] is False
+    runtime._anima_reference_restore(saved)
+    assert data == ({} if value is None else {"anima_do_reference": value})
+
+
+def test_anima_reference_comes_back_after_a_pass_that_fails():
+    # The pass wraps process_images: the option comes back also when the
+    # region fails, and the next region (and the next generation) has it.
+    data = {"anima_do_reference": True}
+    state = SimpleNamespace(
+        interrupted=False, skipped=False, job_count=0,
+        assign_current_image=lambda _image: None,
+    )
+    seen = []
+
+    def process_images(_p):
+        seen.append(data["anima_do_reference"])
+        msg = "einops"
+        raise RuntimeError(msg)
+
+    before = Image.new("RGB", (8, 8), "white")
+    pred = SimpleNamespace(preview=before)
+    runtime = _load_runtime(
+        state=state, shared=SimpleNamespace(state=state),
+        re=re, time=time, copy=copy, get_i=lambda _p: 0,
+        parse_csv=lambda text: text.split(","),
+        is_skip_img2img=lambda _p: False,
+        _ad_verbose=lambda: False,
+        _verbose_pass_header=lambda *_args: None,
+        _verbose_detection=lambda *_args: None,
+        disable_safe_unpickle=nullcontext,
+        ultralytics_predict=lambda *_args, **_kwargs: pred,
+        ensure_pil_image=lambda image, _mode: image,
+        process_images=process_images,
+        NansException=type("NansException", (Exception,), {}),
+        opts=SimpleNamespace(data=data),
+    )
+    script = runtime.AfterDetailerScript()
+    pp = SimpleNamespace(image=before)
+    script.ultralytics_device = "cpu"
+    model = _forge_model(8, "backend.diffusion_engine.anima")
+    script.get_i2i_p = lambda *_args: SimpleNamespace(
+        init_images=[pp.image], prompt="face", close=lambda: None,
+        sd_model=model, override_settings={},
+    )
+    script.get_prompt = lambda *_args: (["face"], [""])
+    script.get_ad_model = lambda _name: "model.pt"
+    script.pred_preprocessing = lambda *_args: [before, before]
+    script.save_image = lambda *_args, **_kwargs: None
+    script.i2i_prompts_replace = lambda *_args: None
+    script._apply_inline_class_prompts = lambda *_args: None
+    script._apply_auto_class_guard = lambda *_args: None
+    script.fix_p2 = lambda *_args: None
+    script.compare_prompt = lambda *_args, **_kwargs: None
+
+    class Args(SimpleNamespace):
+        def copy(self, update):
+            return Args(**{**vars(self), **update})
+
+    args = Args(
+        ad_classes_sequential=False, ad_model_classes="",
+        ad_model_classes_exclude=False, ad_class_prompts="",
+        ad_model="model.pt", ad_confidence=0.3, ad_use_bbox_mask=False,
+        ad_detection_resolution=0, is_mediapipe=lambda: False,
+    )
+
+    assert script._postprocess_image_inner(
+        SimpleNamespace(extra_generation_params={}), pp, args
+    ) is False
+    # Off during both regions, back on after each one.
+    assert seen == [False, False]
+    assert data == {"anima_do_reference": True}
+
+
+@pytest.mark.parametrize(
+    ("loaded", "wanted", "model", "sure_only", "multiple"),
+    [
+        # The model loaded is the one the pass runs: its VAE decides.
+        ("main", "main", "sdxl", False, 8),
+        ("main", "main", "flux2", False, 16),
+        # Another model of the settings loads inside the pass (after a tab
+        # with its own checkpoint, or a checkpoint picked without generating).
+        ("tab", "main", "sdxl", False, 16),
+        # With the whole picture redrawn only what is known for sure.
+        ("tab", "main", "sdxl", True, 8),
+        ("tab", "main", "flux2", True, 16),
+        # Forge's placeholder before the first model is loaded.
+        ("", "main", "placeholder", False, 16),
+        ("", "main", "placeholder", True, 8),
+    ],
+)
+def test_vae_size_multiple_when_the_pass_loads_another_model(
+    loaded, wanted, model, sure_only, multiple
+):
+    runtime = _vae_helpers(_forge_data(loaded, wanted))
+    models = {
+        "sdxl": _forge_model(8, "backend.diffusion_engine.sdxl"),
+        "flux2": _forge_model(16),
+        "placeholder": type("FakeInitialModel", (), {})(),
+    }
+    p2 = SimpleNamespace(sd_model=models[model], override_settings={})
+
+    assert runtime._vae_size_multiple(p2, sure_only=sure_only) == multiple
+
+
+def test_vae_size_multiple_is_16_for_a_vae_that_packs_latent_pairs():
+    # Forge Neo's Mugen VAE says 8 but packs 2x2 latent pixels like Flux.2's.
+    runtime = _vae_helpers(_forge_data())
+    model = _forge_model(8, "backend.diffusion_engine.mugen")
+    model.forge_objects.vae.first_stage_model = SimpleNamespace(ps=[2, 2])
+    p2 = SimpleNamespace(sd_model=model, override_settings={})
+
+    assert runtime._vae_size_multiple(p2) == 16
+    assert runtime._vae_size_multiple(p2, sure_only=True) == 16
+
+
+def test_vae_size_line_is_printed_once_per_size(capsys):
+    runtime = _vae_helpers()
+    for _ in range(3):
+        assert runtime._fit_vae_size(1000, 1000, 16) == (992, 992)
+    assert capsys.readouterr().out.count("1000x1000 -> 992x992") == 1
+    runtime._fit_vae_size(1000, 1080, 16)
+    assert "1000x1080 -> 992x1072" in capsys.readouterr().out
+
+
+def test_anima_reference_is_off_when_the_pass_loads_another_model():
+    data = {"anima_do_reference": True}
+    runtime = _anima_helpers(data, _forge_data("tab", "main"))
+    p2 = SimpleNamespace(
+        sd_model=_forge_model(8, "backend.diffusion_engine.sdxl"), override_settings={}
+    )
+
+    saved = runtime._anima_reference_off(p2)
+    assert data["anima_do_reference"] is False
+    runtime._anima_reference_restore(saved)
+    assert data["anima_do_reference"] is True
+
+
+def _fix_p2_runtime(modules, opts_data=None, shared_data=None):
+    from adetailer.args import InpaintBBoxMatchMode
+    from adetailer.opts import dynamic_denoise_strength, optimal_crop_size
+
+    return _load_script(
+        methods={
+            "fix_p2", "get_dynamic_denoise_strength", "get_optimal_crop_image_size",
+            "get_seed", "get_each_tab_seed",
+        },
+        opts=SimpleNamespace(data=opts_data or {}),
+        shared=SimpleNamespace(opts=SimpleNamespace(data=shared_data or {}), sd_model=None),
+        modules=modules,
+        get_i=lambda _p: 0,
+        InpaintBBoxMatchMode=InpaintBBoxMatchMode,
+        dynamic_denoise_strength=dynamic_denoise_strength,
+        optimal_crop_size=optimal_crop_size,
+    )
+
+
+@pytest.mark.parametrize(
+    ("only_masked", "loaded", "size"),
+    [(True, "tab", (992, 992)), (False, "tab", (1000, 1000)), (True, "main", (1000, 1000))],
+)
+def test_fix_p2_whole_picture_keeps_the_size_unless_the_vae_needs_16(
+    only_masked, loaded, size
+):
+    from adetailer.args import ADetailerArgs
+
+    runtime = _fix_p2_runtime(_forge_data(loaded, "main"))
+    # An SDXL model loaded while the pass may load another one: a crop goes to
+    # 16, which suits every VAE; the whole picture keeps its size.
+    p2 = SimpleNamespace(
+        width=1000, height=1000, denoising_strength=0.3, override_settings={},
+        sd_model=_forge_model(8, "backend.diffusion_engine.sdxl"),
+    )
+    args = ADetailerArgs(
+        ad_model="face_yolov8n.pt", ad_inpaint_only_masked=only_masked,
+        ad_use_inpaint_width_height=True, ad_inpaint_width=1000, ad_inpaint_height=1000,
+    )
+    outer = SimpleNamespace(seed=1, subseed=1, all_seeds=[1], all_subseeds=[1])
+
+    runtime.AfterDetailerScript().fix_p2(
+        outer, p2, SimpleNamespace(image=Image.new("RGB", (1000, 1000))), args,
+        SimpleNamespace(bboxes=[[300, 100, 600, 500]]), 0,
+    )
+
+    assert (p2.width, p2.height) == size
+
+
+def test_fix_p2_fits_the_scaled_size_under_the_max_inpaint_size_to_16():
+    from adetailer.args import ADetailerArgs
+
+    runtime = _fix_p2_runtime(_forge_data(), opts_data={"ad_max_inpaint_side": 1000})
+    p2 = SimpleNamespace(
+        width=1000, height=1000, denoising_strength=0.3, override_settings={},
+        sd_model=_forge_model(16),
+    )
+    args = ADetailerArgs(
+        ad_model="face_yolov8n.pt", ad_use_resolution_scale=True, ad_resolution_scale=3.0,
+    )
+    outer = SimpleNamespace(seed=1, subseed=1, all_seeds=[1], all_subseeds=[1])
+
+    runtime.AfterDetailerScript().fix_p2(
+        outer, p2, SimpleNamespace(image=Image.new("RGB", (1000, 1000))), args,
+        SimpleNamespace(bboxes=[[300, 100, 610, 455]]), 0,
+    )
+
+    assert p2.width % 16 == 0
+    assert p2.height % 16 == 0
+    assert max(p2.width, p2.height) <= 1000

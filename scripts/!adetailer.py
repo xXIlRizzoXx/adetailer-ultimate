@@ -1851,6 +1851,118 @@ def _cap_inpaint_size(width: int, height: int, max_side: int) -> tuple[int, int]
     return new_w, new_h
 
 
+def _forge_other_model_pending() -> "bool | None":
+    """Forge / Forge Neo: True when the model loaded may not be the one the
+    pass runs: the WebUI loads the model its settings ask for only inside
+    process_images (after a tab with its own checkpoint, after picking another
+    checkpoint without generating, or before the first model is loaded).
+    False when the model loaded is exactly the one of the settings (the
+    WebUI's own check before it reloads). None on the other WebUIs."""
+    try:
+        data = modules.sd_models.model_data
+        params = getattr(data, "forge_loading_parameters", None)
+    except Exception:  # noqa: BLE001 — not Forge
+        return None
+    if not isinstance(params, dict):
+        return None
+    try:
+        return not (data.forge_hash and data.forge_hash == str(params))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _vae_size_multiple(p2, sure_only: bool = False) -> int:
+    """Forge / Forge Neo: the multiple of pixels the VAE of the pass needs on
+    each side. Flux.2 (Klein), MOSS, PiD and Qwen-Image 2.1, and Mugen, pack
+    2x2 latent pixels, so their VAE needs multiples of 16 (with 8 the pass
+    stops with an einops error); the others need 8. 8 on the other WebUIs,
+    whose model has no Forge VAE. When the VAE of the pass is not known yet
+    (a tab's own checkpoint, VAE or modules, which load only inside
+    process_images, or another model of the settings not loaded yet): 16,
+    which suits every Forge VAE; with `sure_only` (the whole picture redrawn,
+    which would come back smaller) the multiple of the VAE loaded, as before."""
+    try:
+        pending = _forge_other_model_pending()
+        model = getattr(p2, "sd_model", None)
+        vae = getattr(getattr(model, "forge_objects", None), "vae", None)
+        ratio = getattr(vae, "downscale_ratio", None)
+        # A video VAE gives (time, height, width).
+        if isinstance(ratio, (tuple, list)) and len(ratio) >= 2:
+            ratio = max(ratio[-2:])
+        if not isinstance(ratio, int) or isinstance(ratio, bool) or ratio <= 0:
+            # Forge's placeholder before the first model is loaded.
+            return 16 if pending and not sure_only else 8
+        multiple = ratio if ratio % 8 == 0 else ratio * 8
+        if multiple % 16 == 0:
+            return multiple
+        # Mugen's VAE says 8 and packs 2x2 latent pixels like Flux.2's.
+        if list(getattr(getattr(vae, "first_stage_model", None), "ps", None) or []) == [2, 2]:
+            return multiple * 2
+        if sure_only:
+            return multiple
+        overrides = getattr(p2, "override_settings", None) or {}
+        if pending or any(key in overrides for key in _MODEL_OVERRIDES):
+            return multiple * 2
+        return multiple
+    except Exception:  # noqa: BLE001 — never break the pass over this
+        return 8
+
+
+# The sizes _fit_vae_size has reported, so the console line comes once per
+# size and multiple, not for every region of every picture.
+_VAE_SIZE_REPORTED: set = set()
+
+
+def _fit_vae_size(width: int, height: int, multiple: int) -> tuple[int, int]:
+    """width x height rounded down to `multiple` (at least 64, itself rounded
+    up). Unchanged with 8, so the models that need only 8 keep their size."""
+    if multiple <= 8 or (width % multiple == 0 and height % multiple == 0):
+        return width, height
+    floor = -(-64 // multiple) * multiple
+    new_w = max(floor, width // multiple * multiple)
+    new_h = max(floor, height // multiple * multiple)
+    if (width, height, multiple) not in _VAE_SIZE_REPORTED:
+        if len(_VAE_SIZE_REPORTED) >= 64:
+            _VAE_SIZE_REPORTED.clear()
+        _VAE_SIZE_REPORTED.add((width, height, multiple))
+        print(
+            f"[-] ADetailer: inpaint size {width}x{height} -> {new_w}x{new_h} "
+            f"(the model's VAE needs multiples of {multiple})."
+        )
+    return new_w, new_h
+
+
+def _anima_reference_off(p2):
+    """Forge Neo: "[Anima] Enable Reference" turns img2img into Edit with the
+    picture as reference, which the detailer pass cannot use (its latents of
+    two sizes stop the pass). Off for the pass, in memory only, when the pass
+    may run an Anima model: the model loaded, a tab's own checkpoint, or a
+    model of the settings that the pass loads. What
+    _anima_reference_restore needs, or None when nothing was changed."""
+    try:
+        data = getattr(opts, "data", None)
+        if not isinstance(data, dict) or data.get("anima_do_reference") is not True:
+            return None
+        model = getattr(p2, "sd_model", None)
+        anima = any(
+            getattr(cls, "__module__", "") == "backend.diffusion_engine.anima"
+            for cls in type(model).__mro__
+        )
+        overrides = getattr(p2, "override_settings", None) or {}
+        if not anima and "sd_model_checkpoint" not in overrides and not _forge_other_model_pending():
+            return None
+        data["anima_do_reference"] = False
+        return data
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _anima_reference_restore(saved) -> None:
+    """Put back "[Anima] Enable Reference" after the pass."""
+    if saved is not None:
+        saved["anima_do_reference"] = True
+
+
 def _blend_region(before, after, opacity: int):
     """Mix a region's result with the picture before that region, `opacity`
     percent of the result. Outside the mask the two pictures are already
@@ -4380,6 +4492,14 @@ class AfterDetailerScript(scripts.Script):
             p2.width, p2.height = _cap_inpaint_size(
                 p2.width, p2.height, _max_inpaint_side()
             )
+        # Forge / Forge Neo: every size above, the user's own included, to the
+        # multiple the model's VAE needs (16 with Flux.2, Qwen-Image 2.1, ...).
+        # With the whole picture redrawn only a multiple known for sure, or the
+        # picture would come back smaller for a model that needs only 8.
+        p2.width, p2.height = _fit_vae_size(
+            p2.width, p2.height,
+            _vae_size_multiple(p2, sure_only=not args.ad_inpaint_only_masked),
+        )
 
     @rich_traceback
     def process(self, p, *args_):
@@ -5207,8 +5327,12 @@ class AfterDetailerScript(scripts.Script):
             _main_model_family()
             # And the model the pass starts with, for _unapplied_lora_note.
             pass_model = _pass_model()
+            anima_reference = _anima_reference_off(p2)
             try:
-                processed = process_images(p2)
+                try:
+                    processed = process_images(p2)
+                finally:
+                    _anima_reference_restore(anima_reference)
             except NansException as e:
                 msg = f"[-] ADetailer: 'NansException' occurred with {ordinal(n + 1)} settings.\n{e}"
                 print(msg, file=sys.stderr)
