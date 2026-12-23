@@ -445,16 +445,22 @@ def test_pictures_taken_out_of_image_stitch_leave_the_next_generation(monkeypatc
     assert neo.stitch.cached_parameters is None
 
 
-def test_run_adetailer_on_an_image_leaves_the_image_stitch_pictures(monkeypatch):
-    neo = _NeoWithImageStitch(monkeypatch, _TAB_MODELS[0])
+@pytest.mark.parametrize("tab", _TAB_MODELS[:2])
+def test_run_adetailer_on_an_image_leaves_the_image_stitch_pictures(monkeypatch, tab):
+    # The generation before has no model of a tab: one would already have made
+    # Image Stitch forget its pictures, whatever the run on an image does.
+    neo = _NeoWithImageStitch(monkeypatch, None)
     assert neo.generate(["a girl"], [_PHOTO]) == [[_PHOTO]]
-    neo.generate(["a girl"], [_PHOTO])
+    assert neo.stitch.cached_parameters
+
+    neo.tab = tab
     job = neo.job(standalone=True)
     args = job.script.get_args(job.p, True, False, *job.tabs)[0]
     neo.reload()
     job.script._postprocess_image_inner(job.p, SimpleNamespace(image=job.image), args)
 
-    assert neo.generate(["a girl"], [_PHOTO]) == [[_PHOTO]]
+    neo.tab = None
+    assert neo.generate(["a cat"], [_PHOTO]) == [[_PHOTO]]
 
 
 class _NeoTabs(_NeoWithImageStitch):

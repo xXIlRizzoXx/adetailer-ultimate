@@ -15693,6 +15693,79 @@ def _load_install(monkeypatch):
     return module
 
 
+def _installed_packages(monkeypatch, install, versions):
+    """The packages install.py finds: {name: version}, the others missing."""
+
+    def find_spec(name):
+        if "." in name:  # its parent package is missing
+            raise ModuleNotFoundError(name)
+        return object() if name in versions else None
+
+    monkeypatch.setattr(
+        install, "importlib", SimpleNamespace(util=SimpleNamespace(find_spec=find_spec))
+    )
+    monkeypatch.setattr(install, "version", lambda name: versions[name])
+
+
+@pytest.mark.parametrize(
+    ("package", "found", "low", "high", "expected"),
+    [
+        ("mediapipe", None, "0.10.13", "0.10.99", False),
+        # Compared as numbers: as text, 0.10.9 comes after 0.10.13.
+        ("mediapipe", "0.10.9", "0.10.13", "0.10.99", False),
+        ("mediapipe", "0.10.12", "0.10.13", "0.10.99", False),
+        ("mediapipe", "0.10.13", "0.10.13", "0.10.99", True),
+        ("mediapipe", "0.10.99", "0.10.13", "0.10.99", True),
+        ("mediapipe", "0.10.100", "0.10.13", "0.10.99", False),
+        ("mediapipe", "1.0.1", "0.10.13", "0.10.99", False),
+        ("mediapipe", "1.0.1", None, "0.10.99", False),
+        ("ultralytics", "8.3.74", "8.3.75", None, False),
+        ("ultralytics", "8.3.75", "8.3.75", None, True),
+        ("ultralytics", "8.10.0", "8.3.75", None, True),
+        ("ultralytics", "not a version", "8.3.75", None, False),
+        ("ultralytics", "not a version", None, None, True),
+        ("ultralytics", None, None, None, False),
+        ("protobuf", None, None, None, False),
+    ],
+)
+def test_install_knows_which_packages_are_there(
+    monkeypatch, package, found, low, high, expected
+):
+    # The other tests of install.py replace is_installed: this is the real one.
+    install = _load_install(monkeypatch)
+    _installed_packages(monkeypatch, install, {package: found} if found else {})
+
+    assert install.is_installed(package, low, high) is expected
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({}, []),
+        ({"ultralytics": None}, [("ultralytics>=8.3.75",)]),
+        ({"mediapipe": "1.0.1"}, [("mediapipe>=0.10.13,<=0.10.99",)]),
+        (
+            {"ultralytics": None, "mediapipe": "1.0.1"},
+            [("ultralytics>=8.3.75",), ("mediapipe>=0.10.13,<=0.10.99",)],
+        ),
+    ],
+)
+def test_install_asks_pip_only_for_what_is_missing_or_out_of_range(
+    monkeypatch, changes, expected
+):
+    install = _load_install(monkeypatch)
+    found = {"ultralytics": "8.4.50", "mediapipe": "0.10.35", "rich": "13.7.0"}
+    found = {k: v for k, v in {**found, **changes}.items() if v}
+    _installed_packages(monkeypatch, install, found)
+    calls = []
+    monkeypatch.setattr(install, "run_pip", lambda *args: calls.append(args))
+    monkeypatch.setattr(install, "numpy_pin", lambda: [])
+
+    install.install()
+
+    assert calls == expected
+
+
 def test_install_keeps_going_when_mediapipe_has_no_wheel(monkeypatch, capsys):
     # Linux aarch64 on Python 3.13 has no mediapipe 0.10.x: with one pip
     # command for everything, that failure also left ultralytics uninstalled.

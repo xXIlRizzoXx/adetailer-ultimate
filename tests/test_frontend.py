@@ -289,7 +289,7 @@ def run_js(tmp_path: Path, script: str, scenario: str):
     return json.loads(result.stdout)
 
 
-CLASS_SYNC = r"""
+CLASS_SYNC_PAGE = r"""
 const P = "script_txt2img_adetailer_";
 const token = (s) => new El("div", { class: "token" }, [
     new El("span", {}, [s]), new El("div", { class: "token-remove" }, ["x"])]);
@@ -306,7 +306,11 @@ const body = new El("body", {}, [
         new El("input", { type: "checkbox" })]),
 ]);
 run(SCRIPT, body, { localization: CASE.localization });
-// Generate click: the capture-phase listener syncs every tab.
+"""
+
+# The script already filled the field when it loaded: this Generate click must
+# only leave it as it is. LATE_CHOICE below tests what each trigger writes.
+CLASS_SYNC = CLASS_SYNC_PAGE + r"""
 (listeners.click || []).forEach((f) => f({ target: new El("button") }));
 console.log(JSON.stringify(include.value));
 """
@@ -357,6 +361,49 @@ def test_class_sync_leaves_the_typed_classes_of_a_yoloe_detector(
     scenario = f"const CASE = {case};\n" + CLASS_SYNC.replace(
         '{ value: "faces.pt" }', "{ value: " + json.dumps(model) + " }"
     )
+    assert run_js(tmp_path, "class-sync.js", scenario) == expected
+
+
+LATE_CHOICE = CLASS_SYNC_PAGE + r"""
+const excluded = body.querySelectorAll("textarea")[1];
+const flag = body.querySelector('input[type="checkbox"]');
+// Chosen once the page is open, as a user does.
+body.querySelector(".wrap-inner").append(token("hand"));
+include.events = [];
+excluded.events = [];
+const fire = (type, event) => (listeners[type] || []).forEach((f) => f(event));
+({
+    // Only the observers that really watch the page.
+    observer: () => observers.filter((o) => o.target === body && o.options.childList
+        && o.options.subtree).forEach((o) => o.cb([])),
+    click: () => fire("click", { target: new El("button") }),
+    keydown: () => fire("keydown", { key: "Enter", ctrlKey: true }),
+    exclude: () => { flag.checked = true; fire("change", { target: flag }); },
+})[CASE.trigger]();
+console.log(JSON.stringify(
+    [include.value, excluded.value, include.events, excluded.events]));
+"""
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("trigger", "expected"),
+    [
+        ("observer", ["face,hand", "", ["input"], []]),
+        ("click", ["face,hand", "", ["input"], []]),
+        ("keydown", ["face,hand", "", ["input"], []]),
+        # "Exclude selected (NOT)": the classes move to the other field.
+        ("exclude", ["", "face,hand", ["input"], ["input"]]),
+    ],
+)
+def test_class_sync_copies_a_later_choice_at_once(tmp_path, trigger, expected):
+    # Each trigger alone, without the others: the hidden field gets the classes
+    # and Gradio is told with an `input` event, or a Generate started while the
+    # queue is busy uses the old filter (an empty one inpaints every class).
+    case = json.dumps(
+        {"tokens": ["face"], "localization": {}, "backstop": "", "trigger": trigger}
+    )
+    scenario = f"const CASE = {case};\n" + LATE_CHOICE
     assert run_js(tmp_path, "class-sync.js", scenario) == expected
 
 
