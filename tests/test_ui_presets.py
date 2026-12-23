@@ -2465,6 +2465,24 @@ def test_detector_change_drops_an_ambiguous_or_unknown_class_name(callbacks):
 
 
 @pytest.mark.parametrize("exclude", [False, True])
+def test_detector_change_keeps_a_name_that_two_classes_have(callbacks, exclude):
+    # As in the engine: "Hand" is every class named "hand", and the last
+    # class keeps its number.
+    callbacks["get_model_class_names"] = lambda path: ["hand", "face", "hand"]
+    csv = "Hand,2,3"
+    result = callbacks["on_ad_model_update"](
+        "faces.pt", [], {"faces.pt": "faces.pt"},
+        current_include="" if exclude else csv,
+        current_exclude=exclude,
+        current_excluded=csv if exclude else "",
+    )
+    assert result[1]["value"] == ["hand", "2"]
+    assert result[1]["choices"] == ["hand", "face", "2"]
+    assert result[0]["value"] == ("" if exclude else "hand,2")
+    assert result[3]["value"] == ("hand,2" if exclude else "")
+
+
+@pytest.mark.parametrize("exclude", [False, True])
 def test_detector_change_keeps_a_numeric_class_id(callbacks, exclude):
     # The API may send a class id ("1" is the 2nd class, hand) and detection
     # accepts it, but the detector change that follows a paste or Load dropped

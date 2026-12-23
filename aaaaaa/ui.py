@@ -660,11 +660,12 @@ def on_ad_model_update(
     # Preserve requested values if metadata could not be read; silently
     # erasing the filter would mean "detect every class". A name in another
     # case maps to the model's own name, as in resolve_class_ids (an exact
-    # match wins; a name matching several classes is dropped). A class id
+    # match wins; one matching several different names is dropped). A class id
     # ("1") detection accepts is kept as written; the MediaPipe face features
     # match names only. A number that cannot be converted is dropped like
     # any unknown name.
-    folded = [n.casefold() for n in names]
+    distinct = list(dict.fromkeys(names))
+    folded = [n.casefold() for n in distinct]
 
     def _is_id(s: str) -> bool:
         if model == MEDIAPIPE_FACE_FEATURES_MODEL or not s.isdecimal():
@@ -678,7 +679,7 @@ def on_ad_model_update(
         dict.fromkeys(
             s
             if not names or s in names or _is_id(s)
-            else names[folded.index(s.casefold())]
+            else distinct[folded.index(s.casefold())]
             for s in requested
             if not names or s in names or _is_id(s) or folded.count(s.casefold()) == 1
         )

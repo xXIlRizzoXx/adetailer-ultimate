@@ -17,6 +17,7 @@ from adetailer.common import (
     create_bbox_from_mask,
     create_mask_from_bbox,
     _short_path,
+    _without_folders,
     describe_file,
     say_progress,
 )
@@ -370,9 +371,12 @@ def _report_mediapipe_unavailable(exc: BaseException) -> None:
     if _UNAVAILABLE_REPORTED:
         return
     _UNAVAILABLE_REPORTED = True
+    # Windows names the full path of a library that does not load.
+    detail = _without_folders(str(exc))
+    reason = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
     msg = (
-        f"[-] ADetailer: MediaPipe could not be loaded ({type(exc).__name__}:"
-        f" {exc}), so the MediaPipe detectors may find nothing until it is"
+        f"[-] ADetailer: MediaPipe could not be loaded ({reason}), so the"
+        " MediaPipe detectors may find nothing until it is"
         " fixed (reinstall mediapipe in the WebUI's environment)."
     )
     try:

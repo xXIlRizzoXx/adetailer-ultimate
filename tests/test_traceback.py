@@ -2,6 +2,7 @@
 
 import io
 import sys
+from traceback import format_exception
 
 import pytest
 from rich.console import Console
@@ -100,3 +101,53 @@ def test_error_report_takes_any_launch_arguments(monkeypatch):
     # Never an error of its own in place of the real one.
     monkeypatch.setattr(sys, "argv", [None, "--api-auth", 5, b"x"])
     assert ad_traceback.sys_info()["Commandline"] == [None, "--api-auth", "<hidden>", b"x"]
+
+
+class _MissingEntry(KeyError):
+    pass
+
+
+class _HidesItsText(Exception):
+    def __str__(self):
+        return "hidden"
+
+
+@pytest.mark.parametrize(
+    ("raised", "line", "kind"),
+    [
+        # Python shows the text of a KeyError as a repr: the panel came out as
+        # one line of thousands of characters, with "\\n" written in it.
+        (KeyError("missing_key"), "KeyError: 'missing_key'", RuntimeError),
+        (_MissingEntry("missing_key"), "_MissingEntry: 'missing_key'", RuntimeError),
+        # Any other class whose text is not the one it was made with.
+        (_HidesItsText("x"), "_HidesItsText: hidden", RuntimeError),
+        # The others keep their type, or the RuntimeError of a class that
+        # cannot be made with one text.
+        (ValueError("bad value"), "ValueError: bad value", ValueError),
+        (FileNotFoundError("no file"), "FileNotFoundError: no file", FileNotFoundError),
+        (
+            UnicodeDecodeError("utf-8", b"x", 0, 1, "bad byte"),
+            "UnicodeDecodeError: 'utf-8' codec",
+            RuntimeError,
+        ),
+    ],
+    ids=lambda value: type(value).__name__ if isinstance(value, Exception) else None,
+)
+def test_error_report_is_a_readable_panel_for_every_error(monkeypatch, raised, line, kind):
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(ad_traceback, "sys_info", lambda: {"Platform": "test"})
+    monkeypatch.setattr(ad_traceback, "processing", lambda *args: {})
+
+    @ad_traceback.rich_traceback
+    def process(p):
+        raise raised
+
+    with pytest.raises(kind) as exc:
+        process(object())
+
+    # What the WebUIs print: traceback.format_exc().
+    printed = "".join(format_exception(exc.type, exc.value, exc.tb))
+    assert type(exc.value) is kind
+    assert len(str(exc.value).splitlines()) > 5
+    assert line in printed
+    assert "\\n" not in printed.split("System info", 1)[1]

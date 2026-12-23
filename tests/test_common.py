@@ -2138,3 +2138,126 @@ def test_short_paths_stop_after_three_parent_folders(tmp_path):
     one = tmp_path / "one" / "p" / "q" / "r" / "adetailer"
     two = tmp_path / "two" / "p" / "q" / "r" / "adetailer"
     assert short(one, two) == ["adetailer/hand.pt", "adetailer/hand.pt"]
+
+
+@pytest.mark.parametrize("step", ["mkdir", "exists"])
+@pytest.mark.parametrize("error", [FileExistsError, PermissionError])
+def test_a_models_folder_that_cannot_be_made_does_not_stop_the_extension(
+    tmp_path, monkeypatch, capsys, error, step
+):
+    # models/adetailer as a link whose target folder was moved: it "does not
+    # exist" but cannot be created either. The error stopped the script while
+    # the WebUI loaded it, and ADetailer did not appear at all.
+    from pathlib import Path
+
+    from adetailer.common import safe_mkdir
+
+    folder = tmp_path / "adetailer"
+
+    def refuse(self, *args, **kwargs):
+        raise error(17, "Cannot create a file", str(self))
+
+    monkeypatch.setattr(Path, step, refuse)
+    safe_mkdir(folder)
+    monkeypatch.undo()
+
+    out = capsys.readouterr().err
+    assert out.startswith("[-] ADetailer: the models/adetailer folder cannot be used")
+    assert error.__name__ in out
+    # Never the path: it can hold the user name.
+    assert str(tmp_path) not in out
+    assert tmp_path.name not in out
+    assert out.isascii()
+    assert out.count("\n") == 1
+    assert not folder.exists()
+
+
+def test_a_broken_link_to_the_models_folder_leaves_the_other_detectors(
+    tmp_path, monkeypatch, capsys
+):
+    from adetailer import common
+
+    target, link = tmp_path / "shared", tmp_path / "adetailer"
+    target.mkdir()
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("this system does not let the tests make a link")
+    target.rename(tmp_path / "moved")
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "hand.pt").write_bytes(b"x")
+
+    common.safe_mkdir(link)
+    models = common.get_models(link, extra, huggingface=False)
+
+    assert "cannot be used" in capsys.readouterr().err
+    assert models["hand.pt"] == str(extra / "hand.pt")
+    assert "mediapipe_face_full" in models
+    # The link is the user's: it is left as it was.
+    assert link.is_symlink()
+    assert not target.exists()
+
+
+def test_a_missing_models_folder_is_still_created_without_a_message(tmp_path, capsys):
+    from adetailer.common import safe_mkdir
+
+    folder = tmp_path / "adetailer"
+    safe_mkdir(folder)
+    safe_mkdir(folder)  # already there
+    safe_mkdir(tmp_path / "missing" / "adetailer")  # no parent: nothing to do
+
+    assert folder.is_dir()
+    assert not (tmp_path / "missing").exists()
+    assert tuple(capsys.readouterr()) == ("", "")
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        (
+            "Could not find a suitable TLS CA certificate bundle, invalid path:"
+            " C:\\Users\\someone\\cert.pem",
+            "Could not find a suitable TLS CA certificate bundle, invalid path: cert.pem",
+        ),
+        # A folder this program knows goes whole, also with a space in it.
+        (
+            "[Errno 13] Permission denied: 'C:\\\\Users\\\\some one\\\\.cache\\\\x.lock'",
+            "[Errno 13] Permission denied: 'x.lock'",
+        ),
+        ("cannot open /home/someone/.cache/hub/face.pt", "cannot open face.pt"),
+        # Cut at 200 characters after the path is gone, not in the middle of it.
+        (f"{'a' * 170} C:\\Users\\someone\\{'b' * 40}\\face.pt", f"{'a' * 170} face.pt"),
+        # A web address and a text without a path stay as they are.
+        ("404 for https://example.org/a/face.pt", "404 for https://example.org/a/face.pt"),
+        ("[Errno 11001] getaddrinfo failed", "[Errno 11001] getaddrinfo failed"),
+    ],
+    ids=["drive", "known", "root", "long", "web", "none"],
+)
+def test_the_reason_of_a_failed_download_holds_no_folder(monkeypatch, text, kept):
+    # The console line ends up pasted in public reports, and the folder of a
+    # user holds the user name.
+    import adetailer.ultralytics as module
+    from adetailer import common
+
+    monkeypatch.setattr(common, "hf_hub_download", object())
+    monkeypatch.setattr(module, "_known_folders", lambda _p: ["C:\\Users\\some one"])
+
+    reason = common._short_reason(OSError(text))
+
+    assert reason == f"OSError: {kept}"
+
+
+def test_the_reason_of_a_failed_download_is_only_its_name_when_it_cannot_be_cleaned(
+    monkeypatch,
+):
+    import adetailer.ultralytics as module
+    from adetailer import common
+
+    def broken(*_args):
+        raise RuntimeError
+
+    monkeypatch.setattr(common, "hf_hub_download", object())
+    monkeypatch.setattr(module, "_file_names_only", broken)
+
+    assert common._short_reason(OSError("C:\\Users\\someone\\cert.pem")) == "OSError"

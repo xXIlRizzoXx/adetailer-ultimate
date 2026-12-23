@@ -52,6 +52,19 @@ MEDIAPIPE_FACE_FEATURES_MODEL = "mediapipe_face_features"
 FACE_FEATURE_CLASSES = ["eyes", "mouth", "nose", "eyebrows", "face", "iris"]
 
 
+def _names_in_order(by_id: dict[int, Any]) -> list[str]:
+    """The names of a {class number: name} map as a list, where the place of a
+    name is its class number: [] unless the numbers are 0..n-1, as Ultralytics
+    wants them, each with a name. With one left out, the names after it would
+    select the class before theirs."""
+    if sorted(by_id) != list(range(len(by_id))):
+        return []
+    names = [by_id[i] for i in range(len(by_id))]
+    if not all(isinstance(v, (str, int, float)) for v in names):
+        return []
+    return [str(v) for v in names]
+
+
 def _names_from_json(data: Any) -> list[str]:
     """Try to extract a class-names list from a parsed JSON blob.
 
@@ -62,10 +75,11 @@ def _names_from_json(data: Any) -> list[str]:
       - {"names": ["face", "hand", ...]}               (Ultralytics-export-style)
       - {"names": {"0": "face", "1": "hand", ...}}     (Ultralytics-dict-style)
       - {"0": "face", "1": "hand", ...}                (bare integer-keyed map)
-    Anything else (e.g. civitai_helper sidecar JSONs) returns [].
+    Anything else (e.g. civitai_helper sidecar JSONs) returns [], and so does
+    a list or a map that leaves a class out (see _names_in_order).
     """
     if isinstance(data, list):
-        return [str(x) for x in data if isinstance(x, (str, int, float))]
+        return _names_in_order(dict(enumerate(data)))
 
     if not isinstance(data, dict):
         return []
@@ -73,34 +87,19 @@ def _names_from_json(data: Any) -> list[str]:
     if "names" in data:
         inner = data["names"]
         if isinstance(inner, list):
-            return [str(x) for x in inner if isinstance(x, (str, int, float))]
+            return _names_in_order(dict(enumerate(inner)))
         if isinstance(inner, dict):
             try:
-                keys = sorted(int(k) for k in inner)
+                return _names_in_order({int(k): v for k, v in inner.items()})
             except (TypeError, ValueError):
                 return []
-            return [
-                str(inner[str(i)])
-                for i in keys
-                if str(i) in inner and isinstance(inner[str(i)], (str, int, float))
-            ]
 
     # Bare {"0": "face", "1": "hand"}. Require ALL top-level keys to be ints
     # AND all values to be scalars — otherwise treat as unrelated metadata.
     try:
-        int_keys = [int(k) for k in data]
+        return _names_in_order({int(k): v for k, v in data.items()})
     except (TypeError, ValueError):
         return []
-    if not int_keys or len(int_keys) != len(data):
-        return []
-    keys = sorted(int_keys)
-    result: list[str] = []
-    for i in keys:
-        v = data.get(str(i))
-        if not isinstance(v, (str, int, float)):
-            return []
-        result.append(str(v))
-    return result
 
 
 def _host_refuses_unpickle() -> bool:
@@ -122,6 +121,8 @@ def _host_refuses_unpickle() -> bool:
 
 # Class names read successfully, per model path, kept for the session.
 _RESOLVED_NAMES: dict[str, list[str]] = {}
+# The <model>.names.json files already named in the console as not used.
+_UNUSED_SIDECARS: set[str] = set()
 
 
 def get_model_class_names(model_path: str) -> list[str]:
@@ -147,6 +148,7 @@ def get_model_class_names(model_path: str) -> list[str]:
 
 def _clear_class_name_cache() -> None:
     _RESOLVED_NAMES.clear()
+    _UNUSED_SIDECARS.clear()
 
 
 # Keeps the reset hook of the lru_cache this replaced.
@@ -185,7 +187,8 @@ def _read_class_names(model_path: str, load_pt: bool = True) -> list[str]:
     if is_open_vocab_model(p) or not p.exists() or p.suffix != ".pt":
         return []
 
-    for sidecar in (p.with_name(p.stem + ".names.json"), p.with_suffix(".json")):
+    own = p.with_name(p.stem + ".names.json")
+    for sidecar in (own, p.with_suffix(".json")):
         if not sidecar.is_file():
             continue
         try:
@@ -199,6 +202,15 @@ def _read_class_names(model_path: str, load_pt: bool = True) -> list[str]:
             names = _names_from_json(data)
             if names:
                 return names
+            # Said for the dedicated file only: <model>.json is often another
+            # program's. ASCII only, as in resolve_class_ids.
+            if sidecar == own and str(own) not in _UNUSED_SIDECARS:
+                _UNUSED_SIDECARS.add(str(own))
+                msg = (
+                    f"[-] ADetailer: {own.name} is not used: it must name every"
+                    " class of the detector, numbered from 0 with none left out."
+                )
+                print(msg.encode("ascii", "backslashreplace").decode("ascii"))
 
     if not load_pt:
         # The WebUI would refuse (and report) a torch.load here: read the
@@ -322,13 +334,12 @@ def _names_from_checkpoint(p: Path) -> list[str]:
 
 def resolve_class_ids(model_path: str, requested: list[str]) -> list[int]:
     """Convert user-provided class names (or numeric ids as strings) to int ids.
-    Without an exact match a name matches case-insensitively, as an API call or
+    A name that several classes have stands for all of them. Without an exact match a name matches case-insensitively, as an API call or
     an old preset may send "Face" for "face". Unknown entries are dropped —
     matches uddetailer's behavior — and named in the console when the model's
     class names are known.
     """
     names = get_model_class_names(model_path)
-    folded = [n.casefold() for n in names]
     out: list[int] = []
     unknown: list[str] = []
     for token in requested:
@@ -343,10 +354,11 @@ def resolve_class_ids(model_path: str, requested: list[str]) -> list[int]:
             else:
                 unknown.append(token)
             continue
-        if token in names:
-            out.append(names.index(token))
-        elif folded.count(token.casefold()) == 1:
-            out.append(folded.index(token.casefold()))
+        same = {token} if token in names else {
+            n for n in names if n.casefold() == token.casefold()
+        }
+        if len(same) == 1:
+            out.extend(i for i, n in enumerate(names) if n in same)
         else:
             unknown.append(token)
     if unknown and names:

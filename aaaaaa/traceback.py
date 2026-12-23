@@ -193,6 +193,9 @@ def rich_traceback(func: Callable[P, T]) -> Callable[P, T]:
 
             try:
                 error = e.__class__(output)
+                # A KeyError shows its text as a repr: the whole panel on one line.
+                if output not in str(error):
+                    error = RuntimeError(output)
             except Exception:
                 error = RuntimeError(output)
             raise error from None

@@ -13,6 +13,7 @@ from adetailer.mask import (
     bbox_ratio_label,
     dilate_erode,
     filter_by_ratio,
+    filter_k_by,
     filter_overlapping,
     has_intersection,
     is_all_black,
@@ -807,3 +808,58 @@ def test_sort_by_confidence_keeps_the_detector_order_on_equal_scores():
     original = _sort_pred((0.8, 0.8, 0.9))
     pred = sort_bboxes(_sort_pred((0.8, 0.8, 0.9)), SortBy.CONFIDENCE)
     assert pred.bboxes == [original.bboxes[i] for i in (2, 0, 1)]
+
+
+_FACE_PARTS = ["eyes", "mouth", "nose", "eyebrows", "face"]
+
+
+def _scored(confidences, class_names=_FACE_PARTS, sizes=None):
+    n = len(confidences)
+    sizes = sizes or [20] * n
+    return PredictOutput(
+        bboxes=[[30 * i, 0, 30 * i + s, 20] for i, s in enumerate(sizes)],
+        masks=[Image.new("L", (200, 20), i + 1) for i in range(n)],
+        confidences=list(confidences),
+        class_names=list(class_names[:n]),
+    )
+
+
+def _kept(pred):
+    """The numbers of the kept detections; every parallel list must agree."""
+    numbers = [m.getpixel((0, 0)) for m in pred.masks]
+    assert [b[0] // 30 + 1 for b in pred.bboxes] == numbers
+    if pred.class_names:
+        assert pred.class_names == [_FACE_PARTS[i - 1] for i in numbers]
+    return numbers
+
+
+@pytest.mark.parametrize("by", ["Confidence", "Area"])
+@pytest.mark.parametrize(
+    ("k", "kept"),
+    [(0, [1, 2, 3, 4, 5]), (1, [1]), (2, [1, 2]), (5, [1, 2, 3, 4, 5]), (10, [1, 2, 3, 4, 5])],
+)
+def test_top_k_keeps_the_detector_order_on_a_tie(by, k, kept):
+    # The MediaPipe landmark detectors give every detection the score 1.0: the
+    # last ones were kept, in reverse order, also when none was dropped, so
+    # the [SEP] parts went to the wrong regions and the face came first.
+    pred = filter_k_by(_scored([1.0] * 5), k=k, by=by)
+    assert _kept(pred) == kept
+    # A detector without class names (mediapipe_face_mesh).
+    pred = filter_k_by(_scored([1.0] * 5, class_names=()), k=k, by=by)
+    assert _kept(pred) == kept
+    # "Confidence" as the sort order keeps the detector's order too.
+    pred = sort_bboxes(filter_k_by(_scored([1.0] * 5), k=k, by=by), SortBy.CONFIDENCE)
+    assert _kept(pred) == kept
+
+
+def test_top_k_still_ranks_different_scores_and_areas():
+    scores = [0.5, 0.9, 0.7, 0.8]
+    sizes = [5, 9, 7, 8]
+    for k, kept in ((1, [2]), (2, [2, 4]), (4, [2, 4, 3, 1]), (9, [2, 4, 3, 1])):
+        pred = filter_k_by(_scored(scores), k=k, by="Confidence")
+        assert _kept(pred) == kept
+        assert pred.confidences == [scores[i - 1] for i in kept]
+        pred = filter_k_by(_scored([1.0] * 4, sizes=sizes), k=k, by="Area")
+        assert _kept(pred) == kept
+    # A tie among the best ones only.
+    assert _kept(filter_k_by(_scored([0.9, 0.5, 0.9]), k=2, by="Confidence")) == [1, 3]

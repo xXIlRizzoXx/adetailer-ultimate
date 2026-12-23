@@ -51,16 +51,32 @@ class PredictOutput(Generic[T]):
     note: str = ""
 
 
+def _without_folders(text: str) -> str:
+    """The text of an error with the full paths in it cut to the file names, for
+    the console: a path can hold the user name, and console lines end up pasted
+    in public bug reports. "" when that cannot be done."""
+    try:
+        # Not at the top: that module imports this one.
+        from adetailer.ultralytics import _file_names_only, _known_folders
+
+        folders = _known_folders(__file__)
+        return "\n".join(_file_names_only(line, folders) for line in text.splitlines())
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _short_reason(error: BaseException | None) -> str:
     """The cause of a failed download in one short ASCII line, for the console:
-    the exception name and the first line of its text, cut at 200 characters.
+    the exception name and the first line of its text, without folders, cut at
+    200 characters.
     Escaped for rich, which would read "[...]" in the text as markup."""
     if hf_hub_download is None:
         return "huggingface_hub is not installed"
     if error is None:
         return ""
     lines = str(error).strip().splitlines()
-    text = f"{type(error).__name__}: {lines[0]}" if lines else type(error).__name__
+    detail = _without_folders(lines[0]) if lines else ""
+    text = f"{type(error).__name__}: {detail}" if detail else type(error).__name__
     text = text.encode("ascii", "backslashreplace").decode("ascii")
     if len(text) > 200:
         text = text[:197] + "..."
@@ -284,8 +300,27 @@ def hf_download(
 
 def safe_mkdir(path: str | os.PathLike[str]) -> None:
     path = Path(path)
-    if not path.exists() and path.parent.exists() and os.access(path.parent, os.W_OK):
-        path.mkdir()
+    try:
+        if (
+            not path.exists()
+            and path.parent.exists()
+            and os.access(path.parent, os.W_OK)
+        ):
+            path.mkdir()
+    except OSError as e:
+        # A link whose target folder is gone, or no permission. This runs while
+        # the WebUI loads the script: an error would cost the whole extension,
+        # which works without the folder. Not the error's text: it holds the
+        # full path.
+        try:
+            builtins.print(
+                f"[-] ADetailer: the models/adetailer folder cannot be used"
+                f" ({type(e).__name__}), so no detector is read from it. If it is a"
+                " link, check that the folder it points to exists.",
+                file=sys.stderr,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _say_unreadable(kind: str, path: Path, error: OSError) -> None:

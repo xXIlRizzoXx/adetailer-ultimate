@@ -3537,19 +3537,27 @@ class AfterDetailerScript(scripts.Script):
         )
         pred = filter_k_by(pred, k=args.ad_mask_k, by=args.ad_mask_filter_method)
         pred = self.sort_bboxes(pred)
+        # With the host's "Whole picture" only the detections in the painted area
+        # count, so Merge joins the masks after that filter. Not Merge and Invert:
+        # its background is what no detection covers, painted or not.
+        in_painted_area = is_img2img_inpaint(p) and not is_inpaint_only_masked(p)
+        merge_later = in_painted_area and args.ad_mask_merge_invert == "Merge"
         masks, groups = mask_preprocess(
             pred.masks,
             kernel=args.ad_dilate_erode,
             x_offset=args.ad_x_offset,
             y_offset=args.ad_y_offset,
-            merge_invert=args.ad_mask_merge_invert,
+            merge_invert="None" if merge_later else args.ad_mask_merge_invert,
         )
 
-        if is_img2img_inpaint(p) and not is_inpaint_only_masked(p):
+        if in_painted_area:
             image_mask = self.get_image_mask(p)
             keep = self.inpaint_mask_filter(image_mask, masks)
             masks = [masks[k] for k in keep]
             groups = [groups[k] for k in keep]
+        if merge_later:
+            masks, joined = mask_preprocess(masks, merge_invert="Merge")
+            groups = [[i for k in g for i in groups[k]] for g in joined]
 
         # Keep pred (bboxes / confidences / class_names) aligned with the FINAL
         # mask list. Erosion drops all-black masks, Merge collapses them, and the
@@ -4476,7 +4484,9 @@ class AfterDetailerScript(scripts.Script):
                 return
             detected = cn[j]
             if seq_pass:
-                lines = _parse_class_prompts(args.ad_class_prompts)
+                lines = _parse_class_prompts(
+                    _strip_host_comments(args.ad_class_prompts)
+                )
                 if (
                     _class_prompt_for(lines, detected) is not None
                     # The pass's own class, as the sequential branch looks it
@@ -4897,8 +4907,11 @@ class AfterDetailerScript(scripts.Script):
                 # Class-specific prompts: each class can have its own
                 # positive/negative prompt that overrides the tab's default
                 # for that pass only. Format documented in
-                # _parse_class_prompts.
-                class_prompts = _parse_class_prompts(args.ad_class_prompts)
+                # _parse_class_prompts. The comments go first: a "|" inside
+                # one would split the line.
+                class_prompts = _parse_class_prompts(
+                    _strip_host_comments(args.ad_class_prompts)
+                )
 
                 # Snapshot pp.image BEFORE any class pass so we can roll
                 # back if the user presses Skip / Interrupt mid-sequential.

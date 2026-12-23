@@ -1181,6 +1181,7 @@ hand: five fingers | blurry hands, extra fingers
 - Used only in sequential mode.
 - The part after the first `|` is the negative prompt, and it is optional. A `|` inside brackets, as in `{smiling|laughing}` or `[smiling|laughing]`, stays in the prompt.
 - A line replaces the tab prompt for that class's pass; `[PROMPT]` in it inserts the main prompt. A class without a line, or with one half of its line empty, uses the tab's prompt or negative prompt for that half. The append fields and LoRA options still apply.
+- With the WebUI's prompt comments on, comments are removed before the lines are read: a half with only a comment counts as empty, and a `|` inside a comment does not split the line. A comment runs to the end of its line, so write it after the negative prompt. This is so after plus.10 *(in development; covered by the offline tests only)*; up to plus.10 the line is split first, so a commented `| ...` becomes the negative prompt, and a line with only a comment uses the main prompt instead of the tab's.
 - Class names match regardless of case (an exact match wins). Lines without a `:` are ignored.
 - 🟢 With a class filter given as class numbers, the line written with the class name applies (a line written for the number itself wins), and either one takes the place of the Auto class-guard in its pass.
 
@@ -2005,7 +2006,7 @@ Prompt comments (`#`, and on Forge Neo also `//` and `/* */`), which the WebUI r
 | --- | --- | --- |
 | Detection model confidence threshold | Only detections the detector is more sure of than this are used. Lower finds more, and more false, detections. | 0.3 |
 | Method to filter top k masks by (confidence or area) | What "Mask only the top k" ranks the detections by: Area or Confidence. | Area |
-| Mask only the top k (0 to disable) | Keeps only the k largest (or most confident) detections. | 0 |
+| Mask only the top k (0 to disable) | Keeps only the k largest (or most confident) detections. On a tie the first ones found are kept, in the detector's order, as with the MediaPipe face mesh and face parts detectors, which give every detection the same score; up to plus.10 the last ones are kept, in reverse order. Fixed after plus.10 *(in development; covered by the offline tests only)*. | 0 |
 | Mask min area ratio, Mask max area ratio | Keeps only detections whose area, as a share of the whole image, is between these two values. To leave out small things in the background, try a minimum of about 0.01. From plus.10, the [Detection preview](#detection-preview) writes this share on each box as a percentage, cut down to one decimal: 12.3% is 0.123. As the minimum that value keeps the box; as the maximum, set one step more (0.124). | 0 and 1 |
 
 **Mask Preprocessing**
@@ -2039,7 +2040,7 @@ These work like the options of the same name in img2img's Inpaint tab.
 
 How the separate checkpoint, VAE, text encoder and CLIP skip work in this fork, and what plus.8 changes, is in [Separate checkpoint, VAE, text encoder and CLIP skip](#separate-checkpoint-vae-text-encoder-and-clip-skip).
 
-In img2img inpainting (an Inpaint tab, an inpaint Batch mask folder or an API request with a mask), ADetailer does nothing when the mask is empty, and with the WebUI's "Inpaint area" on "Whole picture" it details only the detections that touch the area the WebUI inpaints. From plus.8 a mask drawn on a transparent layer is read from its transparency, as the WebUI reads it, also with Soft inpainting on, where the WebUI keeps its semi-transparent parts; before, ADetailer read its brightness, so it switched itself off, or also detailed the faces outside the painted area.
+In img2img inpainting (an Inpaint tab, an inpaint Batch mask folder or an API request with a mask), ADetailer does nothing when the mask is empty, and with the WebUI's "Inpaint area" on "Whole picture" it details only the detections that touch the area the WebUI inpaints. "Mask merge mode" on Merge then joins only those; up to plus.10 it joins every detection when one of them touches the area, so an unpainted face can be redrawn too (fixed after plus.10 *(in development; covered by the offline tests only)*). From plus.8 a mask drawn on a transparent layer is read from its transparency, as the WebUI reads it, also with Soft inpainting on, where the WebUI keeps its semi-transparent parts; before, ADetailer read its brightness, so it switched itself off, or also detailed the faces outside the painted area.
 
 **ControlNet** (at the bottom of each tab)
 
@@ -2135,6 +2136,8 @@ A detector that does not list its classes, or lists them under names you don't l
 ```
 
 - These forms work too: `{"names": ["face", "hand"]}`, `{"names": {"0": "face", "1": "hand"}}` and `{"0": "face", "1": "hand"}`.
+- Name the classes from 0 up and leave none out. After plus.10 *(in development; covered by the offline tests only)*, a file with a missing number or name is not used: the console says so, and the names come from the detector itself. Up to plus.10 the names after the gap select the wrong class, without a message.
+- Two classes can have the same name, for example `hand` for `left hand` and `right hand`: they are selected, and left out with "Exclude selected (NOT)", together. Up to plus.10 the filter takes only the first of them. Fixed after plus.10 *(in development; covered by the offline tests only)*.
 - From plus.8, the file can be saved as UTF-8 (with or without a byte-order mark) or UTF-16, which is what Notepad's "Unicode" option and Windows PowerShell write. In plus.7.4, save it as plain UTF-8 without a byte-order mark (in Notepad: "UTF-8", not "UTF-8 with BOM" or "Unicode"); other encodings do not work there.
 - Other `.json` files next to your detectors, such as the metadata some model managers write, are ignored.
 - Class names are looked up once per session: after they have been found for a detector (from this file or from the model), adding or changing this file needs a restart of the WebUI (from plus.9, click 🔄 next to the "ADetailer detector" menu instead, then choose another detector and back to update the CLASSES menu of a tab that shows it; from the stable release of plus.9, Settings → Reload UI works too).
@@ -2184,6 +2187,7 @@ Entries marked 🟢 "fixed in plus.8" still happen in plus.7.4 and in beta 1: th
 - In Extensions → Installed, check that `adetailer-ultimate` is listed and ticked.
 - Keep only one ADetailer (see [Coming from the original ADetailer?](#coming-from-the-original-adetailer)).
 - Up to plus.10, a folder in "Extra paths to scan adetailer models separated by vertical bars(|)" that the system does not let ADetailer read (inside another user's folder, on a locked drive, on a network drive that gives an error) stops the extension, and its settings page is missing too. Make the folder readable, or close the WebUI and take the folder out of `ad_extra_models_dir` in the WebUI's `config.json`. Fixed after plus.10 *(in development; covered by the offline tests only)*: the folder is skipped, and the console names it.
+- Up to plus.10, the same happens when `models/adetailer` is a link to a folder that was moved or renamed, as WebUI managers with shared model folders make it. Put the folder back, or make the link again. Fixed after plus.10 *(in development; covered by the offline tests only)*: ADetailer starts with the other detectors, and the console says that the folder cannot be used.
 - Read the console at startup: if ADetailer prints an error there, report it with the full log (see [Report a problem](#report-a-problem)).
 
 **The console says that the Python package 'rich' or 'ultralytics' cannot be imported (from plus.10)**
@@ -2616,7 +2620,8 @@ With [uv](https://docs.astral.sh/uv/), `uv run --all-extras pytest -m "not integ
 - Please answer follow-up questions: an issue with no activity is marked as stale after 17 days and closed 3 days later.
 - For a more useful log, turn on Settings → ADetailer → "Verbose diagnostic log" before you repeat the problem: the console then shows each tab's settings, what was detected and how long each pass took.
 - Before you post a log, a screenshot or an image, remove anything personal: your user name in folder paths (for example `C:\Users\your-name\...`, `/home/your-name/...` or `/Users/your-name/...`), folder and file names you do not want to show, any password, API key or token in the "Launching Web UI with arguments" line and in the "Commandline" row of the "System info" table that ADetailer prints with an error, any public link to your WebUI (a `gradio.live`, ngrok or similar address after "Running on public URL"), and prompts you do not want to share. The Verbose diagnostic log also prints the prompt of every region. The same goes for the file of the WebUI's Settings → Sysinfo: it holds the text of the last errors and, with `webui-user.bat`, your launch arguments with their passwords. An image made by the WebUI keeps its prompt and settings inside the file: post a screenshot instead if you do not want to share them.
-- After plus.10 *(in development)*, the "Commandline" row shows `<hidden>` in place of the value of `--gradio-auth`, `--api-auth`, `--ngrok` and `--ngrok-options`; other launch arguments are shown as they are.
+- After plus.10 *(in development)*, the "Commandline" row shows `<hidden>` in place of the value of `--gradio-auth`, `--api-auth`, `--ngrok` and `--ngrok-options`; other launch arguments are shown as they are. The lines "MediaPipe could not be loaded" and "Failed to load model" show file names without their folders. Other lines of the console can still hold full paths.
+- Up to plus.10, the error that ADetailer prints for a Python `KeyError` is one very long line with `\n` written in it: post it as it is. After plus.10 *(in development; covered by the offline tests only)* it is the usual panel.
 - If the same problem happens with the original ADetailer, it may belong in [its issue tracker](https://github.com/Bing-su/adetailer/issues).
 
 ### Contribute

@@ -17,6 +17,25 @@ Changes made after v26.2.0+plus.10 on the way to plus.11. They are not on the Re
 **Fixed: detectors**
 
 - **A detector folder that cannot be read no longer makes ADetailer disappear.** A folder in Settings → ADetailer → "Extra paths to scan adetailer models" that the system does not let ADetailer read (inside another user's folder, on a locked drive, on a network drive that gives an error) stopped the extension while the WebUI started: no panel in txt2img and img2img, and no settings page to correct the path. That folder is now skipped, as a missing one always was, and the console names it (its name only, not the whole path) with the reason; the detectors of the other folders are listed. One file that cannot be read is skipped the same way. The 🔄 button now reads the other folders too, and leaves out the detectors of the folder it cannot read, instead of keeping the old list. Covered by the offline tests only.
+- **A `models/adetailer` folder that is a broken link no longer makes ADetailer disappear.** WebUI managers often make that folder a link (a junction or symbolic link) to a shared one. With the shared folder moved or renamed, ADetailer tried to create the folder again, Windows answered that it already exists, and the extension stopped while the WebUI started. Now the console says that the folder cannot be used, and ADetailer starts with the other detectors: the built-in ones, the MediaPipe ones and those of "Extra paths to scan adetailer models". The same goes for a folder that cannot be created for lack of permission. The link is left as it is. Covered by the offline tests only.
+- **"Mask only the top k" by Confidence keeps the first detections when the scores are equal.** `mediapipe_face_mesh`, `mediapipe_face_mesh_eyes_only` and `mediapipe_face_features` give every detection the same score. The last ones were kept instead, in reverse order, also with a number high enough to keep them all: the `[SEP]` parts went to the wrong regions, and `mediapipe_face_features` redrew the whole face first instead of last. The detector's order now stays, as with "More sort orders"; by Area too, for two detections of exactly the same size. Covered by the offline tests only.
+
+**Fixed: detector classes**
+
+- **A `<model>.names.json` that leaves a class number out no longer makes the filter pick another class.** With `{"0": "face", "2": "hand"}` the names were packed one after the other, so `hand` detected class 1, another part, without a message. Such a file, or one with a place without a name (`null`) or numbered from 1, is now not used: the console says so once, and the names come from the detector itself. If a filter used names that only that file has, it finds no such class and every class is detected, as with any unknown name: complete the file. Covered by the offline tests only.
+- **Classes with the same name are selected together.** With `left hand` and `right hand` both renamed `hand` in the `<model>.names.json`, the filter `hand` detected only the first of the two, also in sequential mode, while "Exclude selected (NOT)" left out both; `Hand` matched neither, and every class was detected. Covered by the offline tests only.
+
+**Fixed: masks**
+
+- **In img2img inpainting with "Inpaint area" on "Whole picture", "Mask merge mode" on Merge joins only the detections that touch the painted area.** All of them were joined first, so painting one face of two also redrew the other one, or, with the WebUI's "Overlay original for inpaint" setting (on Forge Neo: "For inpainting, overlay the resulting image back onto the original image") on, the default, only gave the painted face a larger crop and fewer pixels; a region that mixed classes this way also lost its class. Merge and Invert is unchanged: the background is still what no detection covers. Covered by the offline tests only.
+
+**Fixed: prompts**
+
+- **Comments in the per-class prompt lines are removed before the lines are read.** With the WebUI's prompt comments on, a line such as `hand: five fingers # old: six | blurry` took the commented `blurry` as its negative prompt; `hand: # to do` used the main prompt instead of the tab's; and on Forge Neo a `/* ... */` around a `|` was cut in two and reached the model, while one around a whole line did not switch the line off. The image parameters keep the lines as you wrote them. A comment runs to the end of its line, as in the WebUI, so write it after the negative prompt. Covered by the offline tests only.
+
+**Fixed: console messages**
+
+- **The error panel is readable for a `KeyError` too.** Python shows the text of that error in quotes, so ADetailer's panel came out as one line of thousands of characters with `\n` written in it, for example with a `.pt` file that is not a detector on an Ultralytics that fails that way. Covered by the offline tests only.
 
 **Fixed: remembered settings**
 
@@ -25,6 +44,7 @@ Changes made after v26.2.0+plus.10 on the way to plus.11. They are not on the Re
 **Fixed: privacy**
 
 - **The error panel no longer shows the passwords and tokens given at launch.** When a pass fails, the "Commandline" row of ADetailer's panel now shows `<hidden>` in place of the value of `--gradio-auth`, `--api-auth`, `--ngrok` and `--ngrok-options`. The WebUI also writes that panel in the "Exceptions" of the file of Settings → Sysinfo, where it hides the first two itself, so a file attached to a bug report could still hold them. The other launch arguments are shown as before. The bug report form and the README now say to check that file as well: the WebUI writes in it, as they are, the arguments set in `COMMANDLINE_ARGS` (`webui-user.bat`). Covered by the offline tests only.
+- **Two more console lines leave the folders out.** "MediaPipe could not be loaded" and "Failed to load model" can quote an error of the system with a full path in it, which holds your user name when the WebUI or the file is in your own folder. They now show the file name only. Covered by the offline tests only.
 
 ## v26.2.0+plus.10 — the plus.10 feature update, 2026-11-30
 

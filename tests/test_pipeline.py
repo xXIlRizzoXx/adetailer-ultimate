@@ -597,6 +597,9 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     # API request through this helper: load it with them.
     if {"process", "postprocess_image", "is_ad_enabled", "get_args"} & set(methods):
         methods = {*methods, "_drop_api_default_tab"}
+    # And the Auto class-guard, which reads the per-class lines without comments.
+    if "_apply_auto_class_guard" in methods:
+        functions = {*functions, "_strip_host_comments"}
     # And those that set host options for a pass skip the frozen ones.
     if "get_override_settings" in methods or "_crop_upscaler_usable" in functions:
         functions = {*functions, "_setting_frozen"}
@@ -3082,7 +3085,7 @@ _HAND_BOX = (300, 300, 400, 400)
 _CLASS_PROMPT = "detailed, [CLASS=face]smile[/CLASS], [CLASS=hand]five fingers[/CLASS]"
 
 
-def _class_prompt_script(opts_data=None):
+def _class_prompt_script(opts_data=None, **host):
     from adetailer.args import BBOX_SORTBY, BBOX_SORTBY_MORE
     from adetailer.classes import _has_token, build_class_guard
     from adetailer.mask import (
@@ -3090,14 +3093,17 @@ def _class_prompt_script(opts_data=None):
         filter_by_ratio,
         filter_k_by,
         filter_overlapping,
+        has_intersection,
         mask_preprocess,
         parse_indices,
         sort_bboxes,
     )
 
+    host.setdefault("is_img2img_inpaint", lambda _p: False)
+    host.setdefault("is_inpaint_only_masked", lambda _p: True)
     runtime = _load_script(
         methods={
-            "pred_preprocessing", "_reindex_pred", "sort_bboxes",
+            "pred_preprocessing", "_reindex_pred", "sort_bboxes", "inpaint_mask_filter",
             "_apply_auto_class_guard", "_apply_inline_class_prompts",
         },
         functions={
@@ -3114,11 +3120,12 @@ def _class_prompt_script(opts_data=None):
         mask_preprocess=mask_preprocess,
         parse_indices=parse_indices,
         sort_bboxes=sort_bboxes,
-        is_img2img_inpaint=lambda _p: False,
-        is_inpaint_only_masked=lambda _p: True,
+        has_intersection=has_intersection,
+        Image=Image,
         get_model_class_names=lambda _path: ["face", "hand"],
         build_class_guard=build_class_guard,
         _has_token=_has_token,
+        **host,
     )
     script = runtime.AfterDetailerScript()
     script.get_ad_model = lambda name: name
@@ -3214,6 +3221,104 @@ def test_inpaint_indices_accept_preview_labels_and_warn_when_unreadable(
     assert ("has no usable number" in out) is warned
     assert ("matched none" in out) is (kept == [])
     assert out.isascii()
+
+
+_BOTH_FACES = (0, 0, 512, 200)
+_ONE_FACE = (20, 20, 60, 60)
+
+
+@pytest.mark.parametrize(
+    ("painted", "mode", "found", "regions", "classes"),
+    [
+        # Only the painted face: the masks were merged before the painted area
+        # was looked at, so the other face was inpainted too.
+        (_ONE_FACE, "Merge", ["face", "face"], [_FACE_BOXES[0]], ["face"]),
+        # And the region lost its class with a hand somewhere else.
+        (_ONE_FACE, "Merge", ["face", "hand"], [_FACE_BOXES[0]], ["face"]),
+        # Merged as before: the detections that touch the painted area.
+        (_BOTH_FACES, "Merge", ["face", "face"], [(10, 10, 250, 110)], ["face"]),
+        (_BOTH_FACES, "Merge", ["face", "face", "hand"], [(10, 10, 250, 110)], ["face"]),
+        ((0, 0, 512, 512), "Merge", ["face", "hand"], [(10, 10, 400, 400)], [""]),
+        # Nothing painted on a detection, or nothing detected.
+        ((450, 450, 500, 500), "Merge", ["face", "face"], [], []),
+        (_ONE_FACE, "Merge", [], [], []),
+        # Unchanged: each mask on its own.
+        (_ONE_FACE, "None", ["face", "hand"], [_FACE_BOXES[0]], ["face"]),
+    ],
+)
+def test_merge_takes_only_the_detections_in_the_painted_area(
+    painted, mode, found, regions, classes
+):
+    from aaaaaa.p_method import is_img2img_inpaint, is_inpaint_only_masked
+    from adetailer.args import ADetailerArgs
+
+    script = _class_prompt_script(
+        is_img2img_inpaint=is_img2img_inpaint,
+        is_inpaint_only_masked=is_inpaint_only_masked,
+    )
+    drawn = Image.new("L", (512, 512), 0)
+    drawn.paste(255, painted)
+    script.get_image_mask = lambda p: p.image_mask
+    p = SimpleNamespace(image_mask=drawn, inpaint_full_res=False)
+    pred = _detections(found)
+    args = ADetailerArgs(
+        ad_model="faces.pt", ad_mask_merge_invert=mode, ad_dilate_erode=0
+    )
+
+    masks = script.pred_preprocessing(p, pred, args)
+
+    assert len(masks) == len(regions)
+    assert [m.getbbox() for m in masks] == regions
+    assert [tuple(b) for b in pred.bboxes] == regions
+    assert pred.class_names == classes
+    assert len(pred.confidences) == len(regions)
+
+    # "Only masked" of the WebUI: every detection, as before.
+    p.inpaint_full_res = True
+    pred = _detections(found)
+    assert len(script.pred_preprocessing(p, pred, args)) == (
+        min(len(found), 1) if mode == "Merge" else len(found)
+    )
+
+
+def test_merge_looks_at_the_painted_area_after_the_offset():
+    from adetailer.args import ADetailerArgs
+
+    script = _class_prompt_script(
+        is_img2img_inpaint=lambda _p: True, is_inpaint_only_masked=lambda _p: False
+    )
+    drawn = Image.new("L", (512, 512), 0)
+    drawn.paste(255, (120, 20, 145, 60))  # between the two faces
+    script.get_image_mask = lambda _p: drawn
+    pred = _detections(["face", "face"])
+    args = ADetailerArgs(
+        ad_model="faces.pt", ad_mask_merge_invert="Merge", ad_x_offset=100, ad_dilate_erode=0
+    )
+
+    masks = script.pred_preprocessing(SimpleNamespace(), pred, args)
+
+    assert [m.getbbox() for m in masks] == [(110, 10, 210, 110)]
+    assert pred.bboxes == [list(_FACE_BOXES[0])]
+
+
+def test_merge_and_invert_leaves_out_every_face_also_an_unpainted_one():
+    # The background is what no detection covers: here the masks are not
+    # filtered first, or the unpainted face would be repainted with it.
+    from adetailer.args import ADetailerArgs
+
+    script = _class_prompt_script(
+        is_img2img_inpaint=lambda _p: True, is_inpaint_only_masked=lambda _p: False
+    )
+    drawn = Image.new("L", (512, 512), 0)
+    drawn.paste(255, (0, 0, 130, 130))
+    script.get_image_mask = lambda _p: drawn
+    args = ADetailerArgs(ad_model="faces.pt", ad_mask_merge_invert="Merge and Invert")
+
+    (mask,) = script.pred_preprocessing(
+        SimpleNamespace(), _detections(["face", "face"]), args
+    )
+
+    assert [mask.getpixel(xy) for xy in ((5, 5), (50, 50), (200, 50))] == [255, 0, 0]
 
 
 def _twice_found_face():
@@ -9516,6 +9621,96 @@ def test_a_sequential_class_id_uses_the_line_of_its_class_name(
     assert passes == expected
 
 
+_COMMENTED_CLASS_LINES = [
+    # What follows the "|" of a comment became the negative prompt.
+    ("#", "face: a\nhand: five fingers # old: six | blurry", ("five fingers", "lowres")),
+    ("//", "face: a\nhand: five fingers // old: six | blurry", ("five fingers", "lowres")),
+    # A half with only a comment is empty: the tab's own prompt, not the main one.
+    ("#", "hand: # to do\nface: a", ("nice hand", "lowres")),
+    ("//", "hand: // to do\nface: a", ("nice hand", "lowres")),
+    ("#", "hand: five fingers | # to do\nface: a", ("five fingers", "lowres")),
+    # A comment line of its own, before, between and after the lines.
+    ("#", "# mine\nface: a\n# hand: x\nhand: five | six\n# end", ("five", "six")),
+    # Forge Neo's /* */, across the "|" and across lines.
+    ("/*", "face: a\nhand: five /* six | seven */ fingers", ("five  fingers", "lowres")),
+    ("/*", "face: a\n/*\nhand: old idea | old\n*/", ("nice hand", "lowres")),
+    # Without comments nothing changes, "|" inside brackets included.
+    ("", "face: a\nhand: [five|5] fingers | blurry", ("[five|5] fingers", "blurry")),
+]
+
+
+@pytest.mark.parametrize(
+    ("strip", "mark", "lines", "hand"),
+    [
+        (strip, *case)
+        for strip, marks in (
+            ("_a1111_strip_comments", ("", "#")),
+            ("_neo_strip_comments", ("", "#", "//", "/*")),
+        )
+        for case in _COMMENTED_CLASS_LINES
+        if case[0] in marks
+    ],
+)
+def test_the_comments_of_the_class_lines_are_removed_before_they_are_split(
+    strip, mark, lines, hand
+):
+    from adetailer.args import ADetailerArgs
+
+    host = {
+        "opts": SimpleNamespace(data={}),
+        "scripts": _comments_script(globals()[strip]),
+    }
+
+    def passes_of(**given):
+        runtime = _load_runtime(
+            state=SimpleNamespace(interrupted=False, skipped=False),
+            copy=copy, parse_csv=lambda text: text.split(","),
+            is_skip_img2img=lambda _p: False,
+            disable_safe_unpickle=nullcontext,
+            get_model_class_names=lambda _model: [],
+            **given,
+        )
+        script = runtime.AfterDetailerScript()
+        script.save_image = lambda *_args, **_kwargs: None
+        script.get_ad_model = lambda name: name
+        passes = {}
+
+        def class_pass(_p, _pp, sub_args, **_kwargs):
+            passes[sub_args.ad_model_classes] = sub_args
+            return True
+
+        script._postprocess_image_inner = class_pass  # each class's own pass
+        args = ADetailerArgs(
+            ad_model="multi.pt", ad_prompt="nice hand", ad_negative_prompt="lowres",
+            ad_model_classes="face,hand", ad_classes_sequential=True,
+            ad_class_guard=True, ad_class_prompts=lines,
+        )
+        assert runtime.AfterDetailerScript._postprocess_image_inner(
+            script, SimpleNamespace(), SimpleNamespace(image=Image.new("RGB", (8, 8))), args
+        )
+        # The parameters keep the field as it was typed.
+        assert args.ad_class_prompts == lines
+        return passes
+
+    passes = passes_of(**host)
+    assert (passes["hand"].ad_prompt, passes["hand"].ad_negative_prompt) == hand
+    assert (passes["face"].ad_prompt, passes["face"].ad_negative_prompt) == ("a", "lowres")
+
+    # The Auto class-guard reads the same lines: one inside /* */ is none.
+    guard = _class_prompt_script(scripts=host["scripts"])
+    p2 = SimpleNamespace(prompt="nice", negative_prompt="")
+    guard._apply_auto_class_guard(
+        p2, passes["hand"], SimpleNamespace(class_names=["hand"]), 0, 1, True
+    )
+    commented_out = "/*\nhand" in lines
+    assert p2.prompt == ("hand, nice" if commented_out else "nice")
+
+    # With the WebUI's prompt comments off the text is the user's.
+    host["opts"] = SimpleNamespace(data={"enable_prompt_comments": False})
+    if mark == "#" and lines.startswith("hand: # to do"):
+        assert passes_of(**host)["hand"].ad_prompt == "# to do"
+
+
 def test_blank_prompts_stay_out_of_the_infotext():
     # A value of only spaces is written unquoted, and AUTOMATIC1111's parser
     # then reads an empty value and prints "Error parsing" on every paste.
@@ -11469,12 +11664,16 @@ def _neo_strip_comments(text):
     return re.sub(r"[^\S\n]*(\#|\/\/).*", "", text)
 
 
-def _comments_runtime(db, strip, data=None):
+def _comments_script(strip):
     # The Comments script as the host loads it: a module named "comments.py".
     comments = SimpleNamespace(
         script_class=type("ScriptStripComments", (), {"__module__": "comments.py"}),
         module=SimpleNamespace(strip_comments=strip),
     )
+    return SimpleNamespace(scripts_data=[comments] if strip else [])
+
+
+def _comments_runtime(db, strip, data=None):
     return _load_script(
         methods=_INLINE_PROMPT_METHODS,
         functions=_INLINE_PROMPT_FUNCTIONS | {"_strip_host_comments"},
@@ -11482,7 +11681,7 @@ def _comments_runtime(db, strip, data=None):
         get_i=lambda _p: 0,
         shared=SimpleNamespace(prompt_styles=db),
         opts=SimpleNamespace(data=data or {}),
-        scripts=SimpleNamespace(scripts_data=[comments] if strip else []),
+        scripts=_comments_script(strip),
     )
 
 

@@ -646,3 +646,110 @@ def test_ui_still_loads_the_pt_where_the_webui_allows_it(tmp_path, monkeypatch):
 
     assert get_model_class_names(str(pt)) == ["face", "hand"]
     assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "sidecar",
+    [
+        # Only the classes one needs, with their own numbers.
+        b'{"names": {"0": "face", "2": "hand"}}',
+        b'{"0": "face", "2": "hand"}',
+        # A place without a name moved the names after it one down.
+        b'{"names": {"0": "face", "1": null, "2": "hand"}}',
+        b'{"names": ["face", null, "hand"]}',
+        b'["face", null, "hand"]',
+        # Numbered from 1, and a number that is not a class.
+        b'{"names": {"1": "face", "2": "hand"}}',
+        b'{"1": "face", "2": "hand"}',
+        b'{"-1": "face", "0": "hand"}',
+        b'{"0": "face", "1000000000": "hand"}',
+    ],
+)
+def test_a_sidecar_with_missing_classes_is_not_used(
+    tmp_path, monkeypatch, capsys, sidecar
+):
+    # The names were packed one after the other: "hand" (class 2) selected
+    # class 1, another part, without a word.
+    pt = tmp_path / "parts.pt"
+    pt.write_bytes(b"x")
+    (tmp_path / "parts.names.json").write_bytes(sidecar)
+    names = {0: "face", 1: "eyes", 2: "hand"}
+    _fake_ultralytics(monkeypatch, lambda path: names)
+
+    assert get_model_class_names(str(pt)) == ["face", "eyes", "hand"]
+    assert resolve_class_ids(str(pt), ["hand"]) == [2]
+    assert resolve_class_ids(str(pt), ["2"]) == [2]
+    out = capsys.readouterr().out
+    assert out.count("parts.names.json is not used") == 1
+    assert out.isascii()
+    assert str(tmp_path) not in out
+
+
+def test_a_sidecar_with_missing_classes_is_named_once(tmp_path, monkeypatch, capsys):
+    # Names that were not found are looked up again each time: one line until
+    # the refresh button, which reads the file again.
+    pt = tmp_path / "parts.pt"
+    pt.write_bytes(b"x")
+    (tmp_path / "parts.names.json").write_bytes(b'{"0": "face", "2": "hand"}')
+    _fake_ultralytics(monkeypatch, _unreadable)
+
+    for _ in range(3):
+        assert get_model_class_names(str(pt)) == []
+    assert capsys.readouterr().out.count("is not used") == 1
+    get_model_class_names.cache_clear()
+    assert get_model_class_names(str(pt)) == []
+    assert capsys.readouterr().out.count("is not used") == 1
+
+
+def test_the_older_json_with_missing_classes_is_skipped_without_a_message(
+    tmp_path, monkeypatch, capsys
+):
+    # <model>.json is often another program's file.
+    pt = tmp_path / "parts.pt"
+    pt.write_bytes(b"x")
+    (tmp_path / "parts.json").write_bytes(b'{"2024": "a note", "2025": "another"}')
+    _fake_ultralytics(monkeypatch, lambda path: {0: "face"})
+
+    assert get_model_class_names(str(pt)) == ["face"]
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "sidecar",
+    [
+        b'{"names": {"2": "hand", "0": "face", "1": "eyes"}}',
+        b'{"2": "hand", "0": "face", "1": "eyes"}',
+        b'{"names": ["face", "eyes", "hand"]}',
+        b'["face", "eyes", "hand"]',
+    ],
+)
+def test_a_sidecar_with_every_class_is_read_in_any_order(
+    tmp_path, monkeypatch, capsys, sidecar
+):
+    pt = tmp_path / "parts.pt"
+    pt.write_bytes(b"x")
+    (tmp_path / "parts.names.json").write_bytes(sidecar)
+    _fake_ultralytics(monkeypatch, _unreadable)
+
+    assert get_model_class_names(str(pt)) == ["face", "eyes", "hand"]
+    assert resolve_class_ids(str(pt), ["hand"]) == [2]
+    assert capsys.readouterr().out == ""
+
+
+def test_classes_with_the_same_name_are_selected_together(tmp_path, monkeypatch, capsys):
+    # "left hand" and "right hand" both renamed "hand": the filter took the
+    # first one only, and "Hand" none, so every class was inpainted.
+    pt = tmp_path / "x.pt"
+    pt.write_bytes(b"x")
+    (tmp_path / "x.names.json").write_bytes(b'["hand","face","hand","Eye","eye"]')
+    _fake_ultralytics(monkeypatch, _unreadable)
+
+    assert resolve_class_ids(str(pt), ["hand"]) == [0, 2]
+    assert resolve_class_ids(str(pt), ["Hand"]) == [0, 2]
+    assert resolve_class_ids(str(pt), ["hand", "face"]) == [0, 2, 1]
+    # A number is still that class alone.
+    assert resolve_class_ids(str(pt), ["2"]) == [2]
+    assert capsys.readouterr().out == ""
+    # Names that differ stay ambiguous.
+    assert resolve_class_ids(str(pt), ["EYE"]) == []
+    assert "ignored: EYE" in capsys.readouterr().out

@@ -1490,3 +1490,69 @@ def test_mediapipe_failed_download_is_told_again_after_the_file_was_there(
     captured = capsys.readouterr()
     assert "trying to download" in captured.out
     assert "couldn't obtain MediaPipe model" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        # Windows names the whole path of a library that does not load.
+        (
+            FileNotFoundError(
+                "Could not find module 'C:\\Users\\some one\\webui\\venv\\Lib\\"
+                "site-packages\\mediapipe\\libmediapipe.dll' (or one of its"
+                " dependencies). Try using the full path."
+            ),
+            "(FileNotFoundError: Could not find module 'libmediapipe.dll' (or one of"
+            " its dependencies). Try using the full path.)",
+        ),
+        (
+            ImportError(
+                "cannot import name 'vision' from 'mediapipe'"
+                " (/home/someone/webui/mediapipe/__init__.py)"
+            ),
+            "(ImportError: cannot import name 'vision' from 'mediapipe' (__init__.py))",
+        ),
+        # Every line of the text, not only the first.
+        (
+            OSError("cannot load\nC:\\Users\\someone\\a.dll"),
+            "(OSError: cannot load\na.dll)",
+        ),
+        # A text without a path stays as it is.
+        (
+            ModuleNotFoundError("No module named 'mediapipe'"),
+            "(ModuleNotFoundError: No module named 'mediapipe')",
+        ),
+    ],
+)
+def test_the_mediapipe_load_error_names_files_without_their_folders(
+    monkeypatch, capsys, error, said
+):
+    import adetailer.ultralytics as module
+
+    monkeypatch.setattr(module, "_known_folders", lambda _p: ["C:\\Users\\some one"])
+    monkeypatch.setattr(detector, "_UNAVAILABLE_REPORTED", False)
+
+    detector._report_mediapipe_unavailable(error)
+
+    err = capsys.readouterr().err
+    assert f"MediaPipe could not be loaded {said}, so the" in err
+    assert "some" not in err
+    assert "Users" not in err
+
+
+def test_the_mediapipe_load_error_is_said_without_its_text_when_it_cannot_be_cleaned(
+    monkeypatch, capsys
+):
+    import adetailer.ultralytics as module
+
+    def broken(*_args):
+        raise RuntimeError
+
+    monkeypatch.setattr(module, "_file_names_only", broken)
+    monkeypatch.setattr(detector, "_UNAVAILABLE_REPORTED", False)
+
+    detector._report_mediapipe_unavailable(OSError("C:\\Users\\someone\\a.dll"))
+
+    err = capsys.readouterr().err
+    assert "MediaPipe could not be loaded (OSError), so the" in err
+    assert "someone" not in err

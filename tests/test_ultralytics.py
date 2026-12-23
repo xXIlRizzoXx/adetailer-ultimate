@@ -281,6 +281,41 @@ def test_class_filter_names_match_regardless_of_case(tmp_path, monkeypatch, caps
     assert "hands" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("name", ["hand", "Hand"])
+def test_class_filter_takes_every_class_of_the_same_name(tmp_path, monkeypatch, name):
+    # Two classes renamed "hand": the filter detected only the first one,
+    # while NOT mode left out both.
+    model = tmp_path / "multi.pt"
+    model.write_bytes(b"x")
+    (tmp_path / "multi.names.json").write_text('["hand", "face", "hand"]', encoding="utf-8")
+    calls = []
+    module = ModuleType("ultralytics")
+
+    class YOLO:
+        def __init__(self, path):
+            self.names = {0: "left hand", 1: "face", 2: "right hand"}
+
+        def __call__(self, image, **kwargs):
+            calls.append(kwargs)
+            wanted = kwargs.get("classes")
+            cls = [float(c) for c in (0, 1, 2) if wanted is None or c in wanted]
+            return [_FakeResult(self.names, cls)]
+
+    module.YOLO = YOLO
+    monkeypatch.setitem(sys.modules, "ultralytics", module)
+    image = Image.new("RGB", (4, 4))
+    get_model_class_names.cache_clear()
+    try:
+        include = ultralytics_predict(str(model), image, classes=name)
+        exclude = ultralytics_predict(str(model), image, exclude_classes=name)
+    finally:
+        get_model_class_names.cache_clear()
+
+    assert calls[0]["classes"] == [0, 2]
+    assert include.class_names == ["hand", "hand"]
+    assert exclude.class_names == ["face"]
+
+
 @pytest.mark.parametrize(
     "token", ["²", "①", "1" * 5000], ids=["superscript", "circled", "bad-number"]
 )
