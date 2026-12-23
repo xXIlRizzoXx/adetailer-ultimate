@@ -3304,6 +3304,40 @@ def test_merge_takes_only_the_detections_in_the_painted_area(
     )
 
 
+@pytest.mark.parametrize("scale", [0.5, 1, 2])
+@pytest.mark.parametrize("mode", ["None", "Merge"])
+def test_whole_picture_inpaint_redraws_only_the_painted_detection(mode, scale):
+    # The last detection is the painted one, so its box, score and class have
+    # to follow it. The mask may have another size than the picture.
+    from aaaaaa.p_method import is_img2img_inpaint, is_inpaint_only_masked
+    from adetailer.args import ADetailerArgs
+
+    script = _class_prompt_script(
+        is_img2img_inpaint=is_img2img_inpaint,
+        is_inpaint_only_masked=is_inpaint_only_masked,
+    )
+    script.get_image_mask = lambda p: p.image_mask
+    drawn = Image.new("L", (int(512 * scale),) * 2, 0)
+    drawn.paste(255, tuple(int(v * scale) for v in (320, 320, 360, 360)))
+    p = SimpleNamespace(image_mask=drawn, inpaint_full_res=False)
+    args = ADetailerArgs(ad_model="faces.pt", ad_mask_merge_invert=mode, ad_dilate_erode=0)
+    found = ["face", "face", "hand"]
+    pred = _detections(found)
+    pred.confidences = [0.9, 0.8, 0.5]
+
+    masks = script.pred_preprocessing(p, pred, args)
+
+    assert [m.getbbox() for m in masks] == [_HAND_BOX]
+    assert [tuple(b) for b in pred.bboxes] == [_HAND_BOX]
+    assert (pred.confidences, pred.class_names) == ([0.5], ["hand"])
+
+    # "Only masked" of the WebUI: every detection.
+    p.inpaint_full_res = True
+    pred = _detections(found)
+    masks = script.pred_preprocessing(p, pred, args)
+    assert len(masks) == (1 if mode == "Merge" else 3)
+
+
 def test_merge_looks_at_the_painted_area_after_the_offset():
     from adetailer.args import ADetailerArgs
 
@@ -5351,11 +5385,11 @@ def _i2i_script(host=_A1111I2I, methods=(), **host_globals):
 
     host_globals.setdefault("is_skip_img2img", is_skip_img2img)
     host_globals.setdefault("opts", SimpleNamespace())  # a host's own options
+    host_globals.setdefault("controlnet_type", "forge")
     runtime = _load_script(
         methods={"get_i2i_p", "get_width_height", *methods},
         StableDiffusionProcessingImg2Img=host,
         schedulers=None,
-        controlnet_type="forge",
         copy_extra_params=dict,
         **host_globals,
     )
@@ -5377,6 +5411,67 @@ def _txt2img_p(**extra):
         subseed_strength=0.0, seed_resize_from_h=0, seed_resize_from_w=0,
         tiling=False, extra_generation_params={}, width=512, height=768, **extra,
     )
+
+
+class _FakeControlNetUnit:
+    """A unit of sd-webui-controlnet, as the script arguments hold it."""
+
+    def __init__(self):
+        self.enabled = True
+        self.input_mode = SimpleNamespace(SIMPLE="simple", value="batch")
+
+
+@pytest.mark.parametrize(
+    ("controlnet", "model", "enabled"),
+    [
+        # The main picture's units control the whole image: on the crop of a
+        # region they are switched off, with no ControlNet in the tab and
+        # with the tab's own.
+        ("standard", "None", False),
+        ("standard", "control_v11p_sd15_inpaint", False),
+        # "Passthrough" keeps them on purpose.
+        ("standard", "Passthrough", True),
+        # Forge's own ControlNet is not driven by these arguments.
+        ("forge", "None", True),
+    ],
+)
+def test_the_main_pictures_controlnet_units_are_off_in_the_pass(controlnet, model, enabled):
+    from collections.abc import Sequence
+    from typing import Any
+
+    from adetailer.args import ADetailerArgs
+
+    script = _i2i_script(
+        methods={"disable_controlnet_units"}, controlnet_type=controlnet,
+        copy=copy, Sequence=Sequence, Any=Any,
+    )
+    unit, other = _FakeControlNetUnit(), object()
+    api_unit = {"module": "canny", "enabled": True}
+    settings = {"enabled": True}  # another script's dict, not a unit
+    main_args = [other, unit, api_unit, settings, 7]
+    script.script_filter = lambda *_args: (None, list(main_args))
+    seen = []
+    script.update_controlnet_args = lambda i2i, _args: seen.append(list(i2i.script_args))
+
+    i2i = script.get_i2i_p(
+        _txt2img_p(), ADetailerArgs(ad_model="face_yolov8n.pt", ad_controlnet_model=model),
+        Image.new("RGB", (64, 64)),
+    )
+
+    # Off before the tab's own ControlNet model is set up.
+    assert len(seen) == (model == "control_v11p_sd15_inpaint")
+    for args in (i2i.script_args, *seen):
+        assert (args[1].enabled, args[2]["enabled"]) == (enabled, enabled)
+        assert len(args) == 5
+        assert args[0] is other
+        assert args[3] is settings
+        assert args[4] == 7
+    if not enabled:
+        assert i2i.script_args[1].input_mode == "simple"
+    # The user's own units stay as they are, for the next image.
+    assert (unit.enabled, api_unit) == (True, {"module": "canny", "enabled": True})
+    assert unit.input_mode.value == "batch"
+    assert settings == {"enabled": True}
 
 
 @pytest.mark.parametrize(
@@ -5630,11 +5725,72 @@ def test_an_error_in_a_tab_still_restarts_the_scripts_and_keeps_params_txt(
     assert hooks == ["postprocess", "before_process", "process"]
 
 
-def _soft_inpaint_postprocess_script(tmp_path, inner):
+class _HiresImg2Img(SimpleNamespace):
+    """The host's img2img class, which has no hires fix."""
+
+
+@pytest.mark.parametrize(
+    ("ticked", "p", "skipped"),
+    [
+        (False, SimpleNamespace(enable_hr=False), False),
+        (True, SimpleNamespace(enable_hr=True), False),
+        # The host sets is_hr_pass back to False before ADetailer runs.
+        (True, SimpleNamespace(enable_hr=True, is_hr_pass=False), False),
+        (True, SimpleNamespace(enable_hr=False), True),
+        (True, SimpleNamespace(), True),  # a WebUI without the attribute
+        (True, _HiresImg2Img(), False),
+        (True, _HiresImg2Img(enable_hr=False), False),
+    ],
+)
+def test_apply_only_on_hires_fix_skips_only_txt2img_without_it(ticked, p, skipped):
+    from adetailer.args import ADetailerArgs
+
+    runtime = _load_script(
+        functions={"_should_skip_for_hires_only"},
+        StableDiffusionProcessingImg2Img=_HiresImg2Img,
+    )
+    args = ADetailerArgs(ad_model="face_yolov8n.pt", ad_apply_on_hires_only=ticked)
+
+    assert runtime._should_skip_for_hires_only(p, args) is skipped
+
+
+@pytest.mark.parametrize(("hires", "ran"), [(False, [1]), (True, [0, 1])])
+def test_a_tab_on_hires_fix_only_is_left_out_without_it(tmp_path, hires, ran):
+    from adetailer.args import ADetailerArgs
+
+    tabs = []
+    script = _soft_inpaint_postprocess_script(
+        tmp_path, lambda _p, _pp, _args, n=0: tabs.append(n) or True, hires_only=True
+    )
+    script.get_args = lambda *_args: [
+        ADetailerArgs(ad_model="face_yolov8n.pt", ad_apply_on_hires_only=True),
+        ADetailerArgs(ad_model="hand_yolov8n.pt"),
+    ]
+    runner = SimpleNamespace(
+        alwayson_scripts=[], postprocess=lambda *_args: None,
+        before_process=lambda *_args: None, process=lambda *_args: None,
+    )
+    p = SimpleNamespace(
+        batch_index=0, batch_size=1, seed=1, scripts=runner,
+        extra_generation_params={}, enable_hr=hires,
+    )
+
+    script.postprocess_image(p, SimpleNamespace(image=Image.new("RGB", (8, 8))), True)
+
+    assert tabs == ran
+
+
+def _soft_inpaint_postprocess_script(tmp_path, inner, hires_only=False):
+    """`hires_only`: with the real _should_skip_for_hires_only."""
     from aaaaaa.p_method import need_call_postprocess, need_call_process
 
     script = _load_script(
         methods={"postprocess_image", "read_params_txt", "write_params_txt"},
+        functions={"_should_skip_for_hires_only"} if hires_only else (),
+        **(
+            {"StableDiffusionProcessingImg2Img": _HiresImg2Img} if hires_only
+            else {"_should_skip_for_hires_only": lambda _p, _args: False}
+        ),
         paths=SimpleNamespace(data_path=str(tmp_path)),
         PARAMS_TXT="params.txt",
         opts=SimpleNamespace(data={}),
@@ -5648,7 +5804,6 @@ def _soft_inpaint_postprocess_script(tmp_path, inner):
         CNHijackRestore=nullcontext,
         pause_total_tqdm=nullcontext,
         cn_allow_script_control=nullcontext,
-        _should_skip_for_hires_only=lambda _p, _args: False,
         is_skip_img2img=lambda _p: False,
     ).AfterDetailerScript()
     tab = SimpleNamespace(need_skip=lambda: False)
@@ -15265,8 +15420,22 @@ _API_DEFAULT_TABS = {
         ),
         # The short form sending exactly the default tab: still one pass.
         ([{"ad_model": "face_yolov8n.pt", "ad_tab_enable": True}], ["face_yolov8n.pt"]),
+        # The older form without the "Skip img2img" value: it ran the default
+        # 1st tab too.
+        ([True, {"ad_model": "hand_yolov8n.pt"}], ["hand_yolov8n.pt"]),
+        ([True, {"ad_model": "face_yolov8n.pt", "ad_tab_enable": True}], ["face_yolov8n.pt"]),
+        (
+            [True, {"ad_model": "hand_yolov8n.pt"}, {"ad_model": "eyes.pt"}],
+            ["hand_yolov8n.pt", "eyes.pt"],
+        ),
+        ([False, {"ad_model": "hand_yolov8n.pt"}], []),
         # The documented form, unchanged.
         ([True, False, {"ad_model": "hand_yolov8n.pt"}], ["hand_yolov8n.pt"]),
+        # Also when its 2nd tab is the same as the default 1st one.
+        (
+            [True, False, {"ad_model": "None"}, {"ad_model": "face_yolov8n.pt", "ad_tab_enable": True}],
+            ["face_yolov8n.pt"],
+        ),
         # No tab sent: a fresh setup's 1st tab, unchanged.
         ([True], ["face_yolov8n.pt"]),
         # The panel's own default is off: nothing runs, unchanged.
@@ -15293,6 +15462,137 @@ def test_an_api_request_runs_one_pass_per_tab_it_sends(build, request_args, pass
     if script.is_ad_enabled(*args):
         ran = [a.ad_model for a in script.get_args(SimpleNamespace(), *args) if not a.need_skip()]
     assert ran == passes
+
+
+def test_an_enable_axis_cell_keeps_a_2nd_tab_set_like_the_default_1st_one():
+    # The cell's own switch takes the place of the checkbox. The tabs come
+    # from the panel: none of them is a default the host's API added.
+    from adetailer.args import ADetailerArgs
+
+    class Reached(Exception):
+        pass
+
+    def reach(*_args):
+        raise Reached
+
+    script = _load_script(
+        methods={"process", "postprocess_image", "is_ad_enabled", "set_skip_img2img"},
+        opts=SimpleNamespace(data={}), ADetailerArgs=ADetailerArgs,
+        is_img2img_inpaint=lambda _p: False,
+    ).AfterDetailerScript()
+    first, _second = _API_DEFAULT_TABS["fresh"]
+    script._ad_api_default_tab = first
+    script.get_args = script.get_i2i_init_image = reach
+    p = SimpleNamespace(init_images=None, extra_generation_params={}, _ad_xyz_enable=True)
+    tabs = (False, False, {"ad_model": "None"}, dict(first))
+
+    with pytest.raises(Reached):
+        script.process(p, *tabs)
+    with pytest.raises(Reached):
+        script.postprocess_image(p, SimpleNamespace(image=None), *tabs)
+
+
+_WRONG_API_TABS = {
+    "a list": {"ad_model": "face_yolov8n.pt", "ad_model_classes": ["face"]},
+    "unknown key": {"ad_model": "face_yolov8n.pt", "ad_typo": 1},
+    "misspelled model": {"ad_modle": "face_yolov8n.pt"},
+    "null": {"ad_model": "face_yolov8n.pt", "ad_negative_prompt": None},
+    "out of range": {"ad_model": "face_yolov8n.pt", "ad_denoising_strength": 3},
+}
+
+
+@pytest.mark.parametrize(
+    ("enable", "xyz_enable", "others", "lines"),
+    [
+        # The host gives the places the request left out a tab on "None".
+        (True, None, [{"ad_model": "None"}], ["1st"]),
+        (True, None, [], ["1st"]),
+        # Switched off, by the request or by an X/Y/Z "Enable" cell.
+        (False, None, [{"ad_model": "None"}], []),
+        (True, False, [{"ad_model": "None"}], []),
+        (False, True, [{"ad_model": "None"}], ["1st"]),
+        # A wrong tab the request switched off anyway.
+        (True, None, [{"ad_model": "None", "ad_typo": 1}], ["1st"]),
+        (True, None, [{"ad_model": "x.pt", "ad_tab_enable": False, "ad_typo": 1}], ["1st"]),
+    ],
+)
+@pytest.mark.parametrize("wrong", sorted(_WRONG_API_TABS))
+def test_a_request_with_only_a_wrong_tab_says_why_nothing_was_detailed(
+    wrong, enable, xyz_enable, others, lines, capsys
+):
+    # Without another valid tab ADetailer switched itself off before get_args,
+    # the only place with the message: the image came back as it was, with
+    # nothing in the console.
+    from adetailer.args import ADetailerArgs, SkipImg2ImgOrig
+
+    script = _load_script(
+        methods={"process", "is_ad_enabled", "set_skip_img2img", "get_args"},
+        opts=SimpleNamespace(data={}), ADetailerArgs=ADetailerArgs,
+        SkipImg2ImgOrig=SkipImg2ImgOrig, is_img2img_inpaint=lambda _p: False,
+        ordinal=_ui_ordinal(), sys=sys,
+    ).AfterDetailerScript()
+    p = SimpleNamespace(
+        init_images=[Image.new("RGB", (8, 8))], extra_generation_params={},
+        steps=30, sampler_name="DPM++ 2M", width=1024, height=768,
+    )
+    if xyz_enable is not None:
+        p._ad_xyz_enable = xyz_enable
+    tab = _WRONG_API_TABS[wrong]
+
+    # The img2img Batch tab and Loopback give the same p again.
+    for _ in range(2):
+        script.process(p, enable, True, tab, *others)
+
+    assert p._ad_disabled
+    assert (p.steps, p.width, p.height) == (30, 1024, 768)
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert re.findall(r"ValidationError when validating (\w+) arguments:", err) == lines
+    assert (str(tab) in err) == bool(lines)
+
+
+@pytest.mark.parametrize(
+    "tabs",
+    [
+        [{"ad_model": "None"}, {"ad_model": "None"}],
+        [{"ad_model": ""}],
+        [{"ad_model": "face_yolov8n.pt", "ad_tab_enable": False}],
+        [],
+    ],
+)
+def test_a_request_with_every_tab_off_stays_silent(tabs, capsys):
+    from adetailer.args import ADetailerArgs
+
+    script = _load_script(
+        methods={"process", "is_ad_enabled"}, opts=SimpleNamespace(data={}),
+        ADetailerArgs=ADetailerArgs, is_img2img_inpaint=lambda _p: False,
+        ordinal=_ui_ordinal(), sys=sys,
+    ).AfterDetailerScript()
+    p = SimpleNamespace(init_images=None, extra_generation_params={})
+
+    script.process(p, True, False, *tabs)
+
+    assert p._ad_disabled
+    assert capsys.readouterr() == ("", "")
+
+
+def test_a_wrong_tab_next_to_a_valid_one_is_reported_once(capsys):
+    from adetailer.args import ADetailerArgs
+
+    script = _load_script(
+        methods={"process", "is_ad_enabled", "set_skip_img2img", "get_args", "extra_params"},
+        opts=SimpleNamespace(data={}), ADetailerArgs=ADetailerArgs,
+        is_img2img_inpaint=lambda _p: False, ordinal=_ui_ordinal(), sys=sys,
+        suffix=_ui_suffix(), __version__="test", model_mapping={},
+    ).AfterDetailerScript()
+    p = SimpleNamespace(
+        init_images=None, extra_generation_params={}, prompt="", negative_prompt="",
+    )
+
+    script.process(p, True, False, _WRONG_API_TABS["a list"], {"ad_model": "hand_yolov8n.pt"})
+
+    assert not getattr(p, "_ad_disabled", False)
+    assert capsys.readouterr().err.count("ValidationError when validating 1st arguments:") == 1
 
 
 def test_adui_records_the_api_default_of_the_first_tab():

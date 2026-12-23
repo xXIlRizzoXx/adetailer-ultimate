@@ -863,3 +863,35 @@ def test_top_k_still_ranks_different_scores_and_areas():
         assert _kept(pred) == kept
     # A tie among the best ones only.
     assert _kept(filter_k_by(_scored([0.9, 0.5, 0.9]), k=2, by="Confidence")) == [1, 3]
+
+
+@pytest.mark.parametrize(
+    ("by", "k", "kept"),
+    [
+        ("Confidence", 1, [2]),
+        ("Confidence", 2, [2, 1]),
+        ("Confidence", 9, [2, 1, 3]),
+        ("Area", 1, [3]),
+        ("Area", 2, [3, 1]),
+        # Zero keeps every detection, in the detector's order.
+        ("Confidence", 0, [1, 2, 3]),
+        ("Area", 0, [1, 2, 3]),
+    ],
+)
+def test_top_k_by_confidence_and_by_area_pick_their_own_detections(by, k, kept):
+    # The surest detection is the smallest one, the largest the least sure.
+    scores, sizes = [0.5, 0.9, 0.3], [12, 4, 20]
+    pred = filter_k_by(_scored(scores, sizes=sizes), k=k, by=by)
+    assert _kept(pred) == kept
+    assert pred.confidences == [scores[i - 1] for i in kept]
+
+
+def test_top_k_by_confidence_without_scores_keeps_every_detection():
+    pred = _scored([0.5, 0.9, 0.3])
+    pred.confidences = []
+    assert _kept(filter_k_by(pred, k=1, by="Confidence")) == [1, 2, 3]
+
+
+def test_top_k_refuses_an_unknown_method():
+    with pytest.raises(RuntimeError):
+        filter_k_by(_scored([0.5, 0.9]), k=1, by="Size")

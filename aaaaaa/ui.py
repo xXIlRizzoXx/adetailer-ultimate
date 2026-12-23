@@ -108,6 +108,34 @@ def _apply_exif_orientation(im):
     return im
 
 
+def _gray16_to_8bit(im):
+    """Scale a 16-bit grayscale picture (a scan) down to 8 bits.
+
+    Pillow's convert cuts every value over 255 instead, so such a picture
+    became almost white. Its 16-bit PNG has the mode "I" in Pillow 9.5
+    (AUTOMATIC1111) and "I;16" in later ones. Every other picture, one whose
+    values do not go over 255 included, is returned unchanged."""
+    try:
+        if im.mode != "I" and not im.mode.startswith("I;16"):
+            return im
+        import numpy as np
+        from PIL import Image as _PImg
+
+        values = np.asarray(im).astype("int64")
+        if not 255 < values.max() <= 65535:
+            return im
+        gray = _PImg.fromarray(((values.clip(0) + 128) // 257).astype("uint8"))
+        # The PNG's transparent colour, if any, is one of the 16-bit values.
+        clear = im.info.get("transparency")
+        if isinstance(clear, int):
+            gray.putalpha(_PImg.fromarray(((values != clear) * 255).astype("uint8")))
+        # The saved prompt and the other notes, as convert keeps them.
+        gray.info = {k: v for k, v in im.info.items() if k != "transparency"}
+        return gray
+    except Exception:  # noqa: BLE001 -- as before
+        return im
+
+
 class Widgets(SimpleNamespace):
     def tolist(self):
         return [getattr(self, attr) for attr in ALL_ARGS.attrs]
@@ -419,6 +447,12 @@ def _md_safe(text: str) -> str:
     return text.replace("<", "&lt;").replace(">", "&gt;").replace("![", "!\\[")
 
 
+_PREVIEW_TEXTS = {
+    "ad_model", "ad_model_classes", "ad_model_classes_excluded",
+    "ad_prompt", "ad_negative_prompt", "ad_class_prompts",
+}
+
+
 def _format_preset_preview(name: str | None):
     """Build a compact markdown summary of a preset's contents for the
     live preview area below the preset dropdown.
@@ -447,6 +481,12 @@ def _format_preset_preview(name: str | None):
         return gr.update(
             value=f"_(preset '{_md_safe(name)}' not found on disk)_", visible=True
         )
+    # A file written by hand can hold a null, a list or a number for a text.
+    data = {
+        k: v if isinstance(v, str) or k not in _PREVIEW_TEXTS
+        else "" if v is None else str(v)
+        for k, v in data.items()
+    }
 
     def _trunc(s: str, n: int = 140) -> str:
         s = (s or "").strip()
@@ -1103,8 +1143,9 @@ def adui(
     _MAIN_ACCORDIONS["img2img" if is_img2img else "txt2img"] = ad_enable
 
     # What the host's API gives the 1st tab when a request leaves it out. A
-    # request in the short form [{...}] (no enable / skip values) moves it to
-    # the 3rd place, where is_ad_enabled / get_args find and drop it.
+    # request in the short form [{...}] (no enable / skip values), or [true,
+    # {...}] (no skip value), leaves it in the 3rd place, where is_ad_enabled /
+    # get_args find and drop it.
     if script is not None and states:
         try:
             script._ad_api_default_tab = states[0].value
@@ -1941,7 +1982,7 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                         # Opened straight from disk (not via Gradio), so honour
                         # the EXIF orientation ourselves or a rotated photo won't
                         # be detected.
-                        im = _apply_exif_orientation(_im)
+                        im = _gray16_to_8bit(_apply_exif_orientation(_im))
                         # Keep transparency: the pass fills it with the WebUI's
                         # img2img background colour (a plain RGB convert
                         # turned it black).
@@ -3083,6 +3124,13 @@ def _wire_presets(
         if a in ADetailerArgs.__fields__
     }
 
+    # What Load checks on its own: the detector and the lists that depend on
+    # this WebUI.
+    _CHECKED_BELOW = {
+        "ad_model", "ad_checkpoint", "ad_vae", "ad_text_encoder", "ad_sampler",
+        "ad_scheduler", "ad_controlnet_model",
+    }
+
     def _refresh_dropdowns_update(
         current: list,
         idx: int | None = None,
@@ -3185,6 +3233,29 @@ def _wire_presets(
                 # that does not split into two choices takes the first sampler
                 # below.
                 state = {**filled, **preset}
+                # A file written by hand can hold values the pass refuses (a
+                # list for a text, a percentage for 0-1): Generate would skip
+                # the tab. Each of them counts as missing and the status names
+                # it; a null is a missing value too. The detector and the
+                # lists checked against this WebUI's choices have their own
+                # rules below.
+                _wrong = []
+                for attr in attrs:
+                    if attr not in preset or attr in _CHECKED_BELOW:
+                        continue
+                    _value, _error = preset[attr], None
+                    if _value is not None:
+                        _value, _error = ADetailerArgs.__fields__[attr].validate(
+                            _value, {}, loc=attr
+                        )
+                    if _error:
+                        _wrong.append(attr)
+                    if not _error and _value is not None:
+                        state[attr] = _value
+                    elif attr in filled:
+                        state[attr] = filled[attr]
+                    else:
+                        state.pop(attr)
                 for attr, same in (
                     ("ad_checkpoint", "Use same checkpoint"),
                     ("ad_vae", "Use same VAE"),
@@ -3300,6 +3371,23 @@ def _wire_presets(
                         if status.startswith("⚠️")
                         else f"⚠️ Loaded '{selected}', but this WebUI {_note}"
                     )
+                # A tab that keeps its own class filter loses nothing of it.
+                if "ad_model" not in state:
+                    _wrong = [a for a in _wrong if a not in _CLASS_FILTER_DEFAULTS]
+                if _wrong:
+                    _note = f"values that are not valid: {', '.join(_wrong)}."
+                    status = (
+                        f"{status} It also left out the preset's {_note}"
+                        if status.startswith("⚠️")
+                        else f"⚠️ Loaded '{selected}', but left out its {_note}"
+                    )
+                    _filter = (
+                        "ad_model_classes_excluded"
+                        if state.get("ad_model_classes_exclude")
+                        else "ad_model_classes"
+                    )
+                    if _filter in _wrong:
+                        status += " Without its class filter, the tab details every class."
                 updates = _restored_tab_updates(state, attrs, model_mapping)
                 if _names is not None:
                     # Its menu lists the detectors read now, as after 🔄 (on

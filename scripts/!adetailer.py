@@ -2518,11 +2518,16 @@ class AfterDetailerScript(scripts.Script):
             )
 
     def _drop_api_default_tab(self, args: tuple) -> tuple:
-        # An API request in the short form [{...}] (no enable / skip values)
-        # moves the host's default 1st tab to the 3rd place: not a tab it
-        # sent, and it ran one pass more (#485).
+        # An API request in the short form [{...}] (no enable / skip values), or
+        # in the older one [true, {...}] (no skip value), leaves the host's
+        # default 1st tab in the 3rd place: not a tab it sent, and it ran one
+        # pass more (#485).
         default = getattr(self, "_ad_api_default_tab", None)
-        if len(args) > 2 and isinstance(args[0], dict) and default is not None:
+        if (
+            len(args) > 2
+            and (isinstance(args[0], dict) or isinstance(args[1], dict))
+            and default is not None
+        ):
             try:
                 if args[2] == default:
                     return (*args[:2], *args[3:])
@@ -4777,8 +4782,9 @@ class AfterDetailerScript(scripts.Script):
             for n, values in getattr(p, "_ad_xyz_tabs", {}).items()
             if n < len(tabs)
         ]
-        # An "[ADetailer] Enable" axis replaces the checkbox for this cell.
-        enable = (p._ad_xyz_enable, *tabs) if hasattr(p, "_ad_xyz_enable") else args_
+        # An "[ADetailer] Enable" axis replaces the checkbox for this cell. False is
+        # the skip value: without it the tabs look like a short API form.
+        enable = (p._ad_xyz_enable, False, *tabs) if hasattr(p, "_ad_xyz_enable") else args_
         xyz_cell = any(
             hasattr(p, name) for name in ("_ad_xyz", "_ad_xyz_tabs", "_ad_xyz_enable")
         )
@@ -4826,6 +4832,16 @@ class AfterDetailerScript(scripts.Script):
 
         if not self.is_ad_enabled(*enable, *xyz_tab):
             p._ad_disabled = True
+            # An API request whose only tab has a wrong value or key: get_args,
+            # which says so, is never reached. Not for a tab that is off anyway.
+            for n, tab in enumerate(tabs if enable[:1] != (False,) else [], 1):
+                if tab.get("ad_model") == "None" or tab.get("ad_tab_enable") is False:
+                    continue
+                try:
+                    ADetailerArgs(**tab)
+                except ValueError:
+                    msg = f"[-] ADetailer: ValidationError when validating {ordinal(n)} arguments:"
+                    print(msg, tab, file=sys.stderr)
             if xyz_cell:
                 # The earlier cells, sharing this dict, may have run: drop what
                 # they wrote, as in manual mode above.
@@ -5847,7 +5863,7 @@ class AfterDetailerScript(scripts.Script):
             for n, values in getattr(p, "_ad_xyz_tabs", {}).items()
             if n < len(tabs)
         ]
-        enable = (p._ad_xyz_enable, *tabs) if hasattr(p, "_ad_xyz_enable") else args_
+        enable = (p._ad_xyz_enable, False, *tabs) if hasattr(p, "_ad_xyz_enable") else args_
         if (
             getattr(p, "_ad_disabled", False)
             or getattr(p, "_ad_no_mask", False)

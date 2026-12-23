@@ -6,14 +6,17 @@ import ast
 import io
 import json
 import sys
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from threading import Event, Lock
 from types import ModuleType, SimpleNamespace
 
+import numpy as np
 import pytest
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 from aaaaaa.jobs import wrap_adetailer_detection, wrap_adetailer_job
 
@@ -305,13 +308,16 @@ def test_the_listener_count_leaves_out_the_plain_methods_of_the_same_name(source
 
 def _wired_apply(monkeypatch, script, upright=False):
     """Execute the actual callback wiring, omitting only WebUI import side effects.
-    `upright`: with the real _apply_exif_orientation, not one that does nothing."""
+    `upright`: with the real _apply_exif_orientation and _gray16_to_8bit, not
+    two that do nothing."""
     args_module = ModuleType("adetailer.args")
     args_module.ADetailerArgs = SimpleNamespace
     monkeypatch.setitem(sys.modules, "adetailer.args", args_module)
     tree = ast.parse(_UI_PATH.read_text(encoding="utf-8"))
     body = ast.parse("from __future__ import annotations").body
-    names = {"_wire_detection_previews"} | ({"_apply_exif_orientation"} if upright else set())
+    names = {"_wire_detection_previews"}
+    if upright:
+        names |= {"_apply_exif_orientation", "_gray16_to_8bit"}
     body.extend(
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name in names
@@ -319,6 +325,7 @@ def _wired_apply(monkeypatch, script, upright=False):
     namespace = {
         "ALL_ARGS": SimpleNamespace(attrs=("ad_model",)),
         "_apply_exif_orientation": lambda image: image,
+        "_gray16_to_8bit": lambda image: image,
         "wrap_adetailer_job": wrap_adetailer_job,
         "wrap_adetailer_detection": wrap_adetailer_detection,
     }
@@ -2213,6 +2220,69 @@ def test_wired_folder_details_tif_images(host, monkeypatch, tmp_path, same_folde
             assert result.format == "TIFF"
 
 
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_wired_folder_reads_a_16_bit_grayscale_scan(host, monkeypatch, tmp_path, same_folder):
+    # Pillow's convert cuts every value over 255: such a scan reached the
+    # detector almost white, and its copy was saved like that.
+    ramp = np.tile(np.arange(256, dtype="uint8"), (8, 1))
+    wide = ramp.astype("uint16") * 257
+    Image.fromarray(ramp).save(tmp_path / "a8.png")
+    text = PngInfo()
+    text.add_text("parameters", "a face")
+    Image.fromarray(wide).save(tmp_path / "b16.png", pnginfo=text)
+    Image.fromarray(wide).save(tmp_path / "c16.tif")
+    # What Pillow 9.5 (AUTOMATIC1111) makes of a 16-bit PNG: mode "I".
+    Image.fromarray(wide.astype("int32")).save(tmp_path / "d32.tif")
+    # Values up to 255 only: already right, and black if scaled.
+    Image.fromarray(ramp.astype("uint16")).save(tmp_path / "e16.png")
+    seen = []
+
+    def detail(image, _args, save, tab=0):
+        assert image.mode == "RGB"
+        seen.append((np.asarray(image)[..., 0], image.info.get("parameters")))
+        return image, "✅ ADetailer pass complete."
+
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail), True)
+    _gallery, status = callback(
+        None, str(tmp_path), same_folder, True, "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert status.startswith("✅ Batch done — 5 image(s): 5 detailed")
+    assert len(seen) == 5
+    for pixels, _parameters in seen:
+        assert (pixels == ramp).all()
+    # The prompt saved in the picture is still read.
+    assert [parameters for _pixels, parameters in seen] == [None, "a face", None, None, None]
+    if same_folder:
+        for name in ("b16-ad.png", "c16-ad.tif"):
+            with Image.open(tmp_path / name) as copy:
+                assert (np.asarray(copy.convert("L")) == ramp).all()
+
+
+def test_a_16_bit_scan_keeps_its_transparent_colour(host, monkeypatch, tmp_path):
+    wide = np.full((8, 8), 30000, dtype="uint16")
+    wide[:, 4:] = 65535
+    buffer = io.BytesIO()
+    Image.fromarray(wide).save(buffer, "PNG")
+    # The PNG chunk with the transparent colour, after the 33 bytes of the
+    # header (Pillow 9.5 does not write it for a 16-bit picture).
+    data, body = buffer.getvalue(), b"tRNS" + (65535).to_bytes(2, "big")
+    chunk = (2).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
+    (tmp_path / "a.png").write_bytes(data[:33] + chunk + data[33:])
+    seen = []
+
+    def detail(image, _args, save, tab=0):
+        seen.append(image)
+        return image, "✅ ADetailer pass complete."
+
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail), True)
+    callback(None, str(tmp_path), False, True, "face.pt", "", "", False, 0.3, "face.pt")
+
+    assert [image.mode for image in seen] == ["RGBA"]
+    assert seen[0].getpixel((0, 0)) == (117, 117, 117, 255)
+    assert seen[0].getpixel((7, 0))[3] == 0
+
+
 def test_wired_same_folder_counts_files_skipped_as_earlier_results(
     host, monkeypatch, tmp_path
 ):
@@ -3546,6 +3616,7 @@ def test_wired_run_names_its_tab(host, monkeypatch, tmp_path):
     namespace = {
         "ALL_ARGS": SimpleNamespace(attrs=("ad_model",)),
         "_apply_exif_orientation": lambda image: image,
+        "_gray16_to_8bit": lambda image: image,
         "wrap_adetailer_job": wrap_adetailer_job,
         "wrap_adetailer_detection": wrap_adetailer_detection,
     }

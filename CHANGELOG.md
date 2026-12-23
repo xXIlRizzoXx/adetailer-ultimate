@@ -58,6 +58,19 @@ Changes made after v26.2.0+plus.10 on the way to plus.11. They are not on the Re
 
 - **A tab's own checkpoint picked before its first load is remembered after a restart.** The WebUI adds the hash to a checkpoint's name the first time it loads the file (`detail` becomes `detail [abc1234567]`), so after a restart or Reload UI the remembered name was not in the list: the tab went back to "Use same checkpoint" without a message, with "Use separate checkpoint" still ticked, and was detailed with the main checkpoint. The name is now found with or without its hash, as Load already does for a preset; with two files that fit, or a name with another hash, it goes back to "Use same checkpoint" as before. Covered by the offline tests only.
 
+**Fixed: API requests**
+
+- **A request in the form `[true, {...}]`, without the "Skip img2img" value, runs one pass per tab it sends.** The WebUI puts its default 1st tab in the place the request leaves out, so a request for the hands redrew the face too. Only the form with just the tabs, `[{...}]`, was handled. Covered by the offline tests only.
+- **A request whose only tab has a wrong value or key says so in the console.** With a list in place of a text, a `null` or a misspelled key, ADetailer switched itself off without a word: the image came back as it was, also in place of the "Skip img2img" result. The line "ValidationError when validating 1st arguments", with the tab as it was sent, now comes out in this case too, as it did next to a valid tab. Nothing is detailed, as before. Covered by the offline tests only.
+
+**Fixed: presets**
+
+- **A preset with a value that is not valid loads without it, and the status names it.** In a preset file written by hand, a list in place of a text (`"ad_model_classes": ["face"]`) stopped the preview and Load without a message, a `null` prompt stopped the preview, and a number out of range (`"ad_confidence": 50`) loaded with "✅ Loaded" while Generate skipped the tab. Load now treats such a value as a missing one, which takes its default, and answers for example "⚠️ Loaded 'faces', but left out its values that are not valid: ad_confidence." Covered by the offline tests only.
+
+**Fixed: Run ADetailer on an image**
+
+- **A folder batch reads 16-bit grayscale pictures as they look.** Pillow cuts every value over 255 when it converts such a PNG or TIFF, usually a scan, so the detector got an almost white picture: the summary said "nothing to inpaint", or the copy saved next to the source was white. The picture is now scaled to 8 bits, and so is its copy; the source file is not touched. A picture dropped into "Input" is converted by the WebUI before ADetailer gets it, so it still comes out white there. Covered by the offline tests only.
+
 **Fixed: privacy**
 
 - **The error panel no longer shows the passwords and tokens given at launch.** When a pass fails, the "Commandline" row of ADetailer's panel now shows `<hidden>` in place of the value of `--gradio-auth`, `--api-auth`, `--ngrok` and `--ngrok-options`. The WebUI also writes that panel in the "Exceptions" of the file of Settings → Sysinfo, where it hides the first two itself, so a file attached to a bug report could still hold them. The other launch arguments are shown as before. The bug report form and the README now say to check that file as well: the WebUI writes in it, as they are, the arguments set in `COMMANDLINE_ARGS` (`webui-user.bat`). Covered by the offline tests only.

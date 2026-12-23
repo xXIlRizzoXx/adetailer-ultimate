@@ -51,6 +51,7 @@ def callbacks():
             and any(
                 getattr(t, "id", "") in {
                     "_CLASS_FILTER_DEFAULTS", "_PRESET_DROPDOWNS", "_MODEL_DROPDOWNS",
+                    "_PREVIEW_TEXTS",
                 }
                 for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
             )
@@ -2346,6 +2347,118 @@ def test_load_keeps_an_override_this_webui_has(callbacks, attr, saved, lists, ex
     assert restored["ad_controlnet_module"]["value"] == "inpaint_only"
 
 
+_CLASSES_NOTE = " Without its class filter, the tab details every class."
+
+
+@pytest.mark.parametrize(
+    ("wrong", "named", "expected"),
+    [
+        ({"ad_confidence": 50}, "ad_confidence", {"ad_confidence": 0.3}),
+        (
+            {"ad_steps": 0, "ad_mask_merge_invert": "Join"},
+            "ad_mask_merge_invert, ad_steps", {"ad_steps": 28, "ad_mask_merge_invert": "None"},
+        ),
+        ({"ad_prompt": ["smile"]}, "ad_prompt", {"ad_prompt": ""}),
+        ({"ad_use_steps": "maybe"}, "ad_use_steps", {"ad_use_steps": False}),
+        # The class filter: the menu next to it is emptied too.
+        ({"ad_model_classes": ["face"]}, "ad_model_classes", {"ad_model_classes": ""}),
+        (
+            {"ad_model_classes_exclude": True, "ad_model_classes_excluded": {"a": 1}},
+            "ad_model_classes_excluded", {"ad_model_classes_excluded": ""},
+        ),
+    ],
+)
+def test_load_leaves_out_the_values_that_are_not_valid(callbacks, wrong, named, expected):
+    # A preset file written by hand: Load stopped with an error, or said
+    # "Loaded" and Generate skipped the tab.
+    from adetailer.args import ADetailerArgs
+
+    status, restored = _load_with_lists(
+        callbacks, {"ad_model": "faces.pt", "ad_negative_prompt": "blurry", **wrong}
+    )
+
+    assert status == (
+        f"⚠️ Loaded 'saved', but left out its values that are not valid: {named}."
+        + (_CLASSES_NOTE if "classes" in named else "")
+    )
+    values = {attr: update["value"] for attr, update in restored.items() if "value" in update}
+    assert {attr: values[attr] for attr in expected} == expected
+    assert values["ad_negative_prompt"] == "blurry"
+    # Generate runs the tab: the browser gives the override lists' own texts.
+    assert ADetailerArgs(**values).ad_model == "faces.pt"
+
+
+def test_load_leaves_enable_this_tab_as_it_is_when_its_value_is_wrong(callbacks):
+    status, restored = _load_with_lists(
+        callbacks, {"ad_model": "faces.pt", "ad_tab_enable": "maybe"}
+    )
+    assert status.endswith("left out its values that are not valid: ad_tab_enable.")
+    assert "value" not in restored["ad_tab_enable"]
+
+
+def test_load_takes_an_empty_value_as_a_missing_one(callbacks):
+    status, restored = _load_with_lists(
+        callbacks,
+        {"ad_model": "faces.pt", "ad_prompt": None, "ad_steps": None,
+         "ad_controlnet_module": None, "ad_tab_enable": None},
+    )
+    assert status == "✅ Loaded 'saved'."
+    assert restored["ad_prompt"]["value"] == ""
+    assert restored["ad_steps"]["value"] == 28
+    assert restored["ad_controlnet_module"]["value"] == "None"
+    assert "value" not in restored["ad_tab_enable"]
+
+
+def test_load_reads_a_value_as_generate_does(callbacks):
+    # Accepted by the pass, but not of the control's own type.
+    status, restored = _load_with_lists(
+        callbacks,
+        {"ad_model": "faces.pt", "ad_model_classes": 0, "ad_confidence": "0.5",
+         "ad_model_classes_exclude": "no", "ad_inpaint_masked_content": "Fill",
+         "a_key_of_a_later_version": [1]},
+    )
+    assert status == "✅ Loaded 'saved'."
+    assert restored["ad_model_classes"]["value"] == "0"
+    assert restored["ad_model_classes_exclude"]["value"] is False
+    assert restored["ad_confidence"]["value"] == 0.5
+    assert restored["ad_inpaint_masked_content"]["value"] == "fill"
+
+
+def test_load_names_wrong_values_after_what_this_webui_does_not_have(callbacks):
+    wrong = {"ad_confidence": 50, "ad_model_classes": ["face"]}
+    status, restored = _load_with_lists(
+        callbacks, {"ad_model": "faces.pt", "ad_vae": "gone.pt", **wrong}
+    )
+    assert status.startswith("⚠️ Loaded 'saved', but this WebUI does not have its VAE 'gone.pt'")
+    assert status.endswith(
+        " It also left out the preset's values that are not valid: "
+        "ad_model_classes, ad_confidence." + _CLASSES_NOTE
+    )
+    # A detector that is not installed: the tab keeps its own class filter.
+    status, restored = _load_with_lists(callbacks, {"ad_model": "gone.pt", **wrong})
+    assert "'gone.pt' is not installed" in status
+    assert status.endswith(" the preset's values that are not valid: ad_confidence.")
+    assert "value" not in restored["ad_model_classes"]
+
+
+@pytest.mark.parametrize(
+    ("preset", "shown"),
+    [
+        ({"ad_prompt": None, "ad_negative_prompt": "blurry [SEP]"}, "blurry `[SEP]`"),
+        ({"ad_prompt": "smile", "ad_model_classes": ["face"]}, "smile"),
+        ({"ad_prompt": 5, "ad_class_prompts": {"face": "smile"}}, "**Prompt:** 5"),
+        ({"ad_model": ["faces.pt"], "ad_model_classes_excluded": 7}, "**Classes (exclude):** 7"),
+    ],
+)
+def test_the_preview_shows_a_preset_with_values_of_another_type(
+    callbacks, monkeypatch, preset, shown
+):
+    monkeypatch.setattr("adetailer.presets.get_preset", lambda _name: dict(preset))
+    preview = callbacks["_format_preset_preview"]("saved")
+    assert preview["visible"] is True
+    assert shown in preview["value"]
+
+
 def test_load_does_not_take_another_file_of_the_same_name(callbacks):
     # Two different hashes are two different files: the WebUI would not run
     # the one the preset names either.
@@ -2695,10 +2808,12 @@ def test_import_replacing_the_selected_preset_refreshes_its_preview(
         "value": "", "visible": False,
     }
     assert callbacks["_do_import"](str(tmp_path / "missing.json"), True, "faces")[2] == {}
-    # A selected preset the preview cannot show (edited by hand) does not
-    # cost the import its status.
-    disk["hands"] = {"ad_prompt": None, "ad_negative_prompt": None}
-    _choices, status, preview = callbacks["_do_import"](str(uploaded), True, "hands")
+    # A preview that fails does not cost the import its status.
+    def broken(_name):
+        raise TypeError
+
+    monkeypatch.setitem(callbacks, "_format_preset_preview", broken)
+    _choices, status, preview = callbacks["_do_import"](str(uploaded), True, "faces")
     assert "replaced" in status
     assert preview == {}
     # The upload reads the tab's dropdown and updates its preview.
