@@ -1833,6 +1833,35 @@ def _megapixel_match_on() -> bool:
         return False
 
 
+def _pass_is_sdxl(p2) -> bool:
+    """Whether the pass runs an SDXL model. The WebUI loads the checkpoint of
+    the pass only inside process_images: before that the model loaded can be
+    another one (the main one before a tab's own checkpoint, that one before
+    the next tab). Then the family comes from the header of the checkpoint's
+    file; when that does not tell it, from the model loaded."""
+    loaded = bool(getattr(shared.sd_model, "is_sdxl", False))
+    try:
+        sd_models = modules.sd_models
+        aliases = sd_models.checkpoint_aliases
+        overrides = getattr(p2, "override_settings", None) or {}
+        # The host drops a checkpoint it cannot find: then the main one runs.
+        info = aliases.get(overrides.get("sd_model_checkpoint"))
+        if info is None:
+            data = getattr(sd_models, "model_data", None)
+            params = getattr(data, "forge_loading_parameters", None)
+            if isinstance(params, dict):
+                info = params.get("checkpoint_info")
+            else:
+                info = aliases.get(shared.opts.sd_model_checkpoint)
+        current = getattr(shared.sd_model, "sd_checkpoint_info", None)
+        if info is None or info.filename == getattr(current, "filename", None):
+            return loaded
+        facts = _model_file_facts(info.filename)
+        return facts[0] == "sdxl" if facts and facts[0] else loaded
+    except Exception:  # noqa: BLE001
+        return loaded
+
+
 def _cap_inpaint_size(width: int, height: int, max_side: int) -> tuple[int, int]:
     """Shrink width x height, keeping the shape, so the longer side is at most
     max_side; multiples of 8, at least 64. Unchanged when max_side is 0 or the
@@ -2018,6 +2047,112 @@ def _drop_waiting_crop(before) -> None:
         if waiting is not None and waiting is not before:
             model.ini_latent = None
     except Exception:  # noqa: BLE001
+        pass
+
+
+def _image_stitch():
+    """Forge Neo's built-in Image Stitch script (its class), or None."""
+    try:
+        for script in getattr(scripts, "scripts_data", None) or []:
+            cls = script.script_class
+            if cls.__name__ == "ImageStitch" and hasattr(cls, "cached_parameters"):
+                return cls
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _save_stitched_references(p, model) -> None:
+    """Forge Neo: Image Stitch encodes its reference pictures into the model
+    loaded, once, and again only when its own list of choices changes. A pass
+    that loads another model (a tab's own checkpoint, VAE or text encoder)
+    makes the WebUI load the main one again without them, and Image Stitch
+    does not notice. Kept on `p` for _restore_stitched_references, with what
+    Image Stitch remembers. Not on the other WebUIs."""
+    try:
+        latents = getattr(model, "ref_latents", None)
+        p._ad_stitched = None
+        if isinstance(latents, list) and latents:
+            remembered = getattr(_image_stitch(), "cached_parameters", None)
+            p._ad_stitched = (list(latents), remembered)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _restore_stitched_references(p) -> None:
+    """The next batch of the job, whose main model was loaded again."""
+    try:
+        saved = getattr(p, "_ad_stitched", None)
+        model = _pass_model()
+        if not saved or not isinstance(getattr(model, "ref_latents", None), list):
+            return
+        model.ref_latents = list(saved[0])
+        stitch = _image_stitch()
+        if stitch is not None:
+            stitch.cached_parameters = saved[1]
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _forget_stitched_references() -> None:
+    """Make Image Stitch encode its pictures again at the next generation.
+    Not None, which it reads as "without pictures, as the last time": with
+    them taken out meanwhile it must still drop the prompts in cache."""
+    stitch = _image_stitch()
+    if stitch is not None and stitch.cached_parameters is not None:
+        stitch.cached_parameters = ()
+
+
+def _token_merging_again(p) -> None:
+    """AUTOMATIC1111 applies "Token merging ratio" once, before the first
+    batch, and takes it off the model at the end of every process_images(),
+    a detailer pass included: the next batches ran without it. Not on Forge
+    and reForge (`forge_objects`), which apply it at each sampling."""
+    try:
+        apply = getattr(sys.modules.get("modules.sd_models"), "apply_token_merging", None)
+        model = p.sd_model
+        if apply is None or model is None or hasattr(model, "forge_objects"):
+            return
+        apply(model, p.get_token_merging_ratio())
+    except Exception:  # noqa: BLE001 — without it, as before
+        pass
+
+
+_DISTILLED_CFG_KEY = "Distilled CFG Scale"
+
+
+def _drop_distilled_cfg(script, params) -> None:
+    """Take out what _keep_distilled_cfg wrote: the next images, batches and
+    X/Y/Z cells share the dict."""
+    if params is not None and getattr(script, "_ad_distilled_params", None) is params:
+        params.pop(_DISTILLED_CFG_KEY, None)
+        script._ad_distilled_params = None
+
+
+def _keep_distilled_cfg(script, p) -> None:
+    """Forge / Forge Neo write "Distilled CFG Scale" in the image's parameters
+    when the model loaded at that moment uses it, and after a tab with its own
+    checkpoint that is still the tab's. When the two models differ, the
+    main generation's value (or none) goes in the extra parameters, which win
+    over the WebUI's own. With hires fix classic Forge remembers the first
+    pass by itself."""
+    try:
+        params = p.extra_generation_params
+        _drop_distilled_cfg(script, params)
+        main = getattr(p, "_ad_main_distilled", None)
+        loaded = getattr(_pass_model(), "use_distilled_cfg_scale", None)
+        if (
+            main is None
+            or loaded is None
+            or bool(main) == bool(loaded)
+            or _DISTILLED_CFG_KEY in params
+            or getattr(p, "_ad_standalone", False)
+            or hasattr(p, "firstpass_use_distilled_cfg_scale")
+        ):
+            return
+        params[_DISTILLED_CFG_KEY] = p.distilled_cfg_scale if main else None
+        script._ad_distilled_params = params
+    except Exception:  # noqa: BLE001 — the WebUI's own line, as before
         pass
 
 
@@ -2727,6 +2862,10 @@ class AfterDetailerScript(scripts.Script):
             for pair in replacements:
                 if not getattr(pair, "main", False):
                     prompts[n] = prompts[n].replace(pair.s, pair.r)
+            # A part the S/R turned into [SKIP] is the control token too.
+            if replacements and re.match(r"^\s*\[SKIP\]\s*$", prompts[n]):
+                prompts[n] = "[SKIP]"
+                continue
 
             # Apply the always-appended suffix AFTER substitution so the
             # text the user typed there is literal — not subject to
@@ -3324,9 +3463,18 @@ class AfterDetailerScript(scripts.Script):
             and _own_checkpoint(args) is None
             and "sd_model_checkpoint" in override_settings
         ):
-            # The hires fix checkpoint (Settings > ADetailer): the value the
-            # user gave its hires pass, made for that model.
+            # The hires fix checkpoint (Settings > ADetailer): the values the
+            # user gave its hires pass, made for that model. The tab's own CFG
+            # scale wins.
             i2i.distilled_cfg_scale = p.hr_distilled_cfg
+            hr_cfg = getattr(p, "hr_cfg", None)
+            if (
+                not args.ad_use_cfg_scale
+                and isinstance(hr_cfg, (int, float))
+                and not isinstance(hr_cfg, bool)
+                and hr_cfg > 0
+            ):
+                i2i.cfg_scale = hr_cfg
 
         i2i.cached_c = [None, None]
         i2i.cached_uc = [None, None]
@@ -4248,7 +4396,7 @@ class AfterDetailerScript(scripts.Script):
 
     @staticmethod
     def get_optimal_crop_image_size(
-        inpaint_width: int, inpaint_height: int, bbox: Sequence[Any]
+        inpaint_width: int, inpaint_height: int, bbox: Sequence[Any], p2=None
     ) -> tuple[int, int]:
         calculate_optimal_crop = opts.data.get(
             "ad_match_inpaint_bbox_size", InpaintBBoxMatchMode.OFF.value
@@ -4262,7 +4410,7 @@ class AfterDetailerScript(scripts.Script):
 
         # Strict (SDXL only)
         if calculate_optimal_crop == InpaintBBoxMatchMode.STRICT.value:
-            if not getattr(shared.sd_model, "is_sdxl", False):
+            if not _pass_is_sdxl(p2):
                 msg = "[-] ADetailer: strict inpaint bounding box size matching is only available for SDXL. Use Free mode instead."
                 print(msg)
                 return (inpaint_width, inpaint_height)
@@ -4407,7 +4555,8 @@ class AfterDetailerScript(scripts.Script):
                     )
             # No block matches this region and there is no text outside the
             # blocks (or [PROMPT] sits only in another class's block): decided
-            # on the prompt as typed, before the append text and LoRAs.
+            # on the prompt as typed, with an X/Y/Z S/R applied as the pass
+            # applies it, before the append text and LoRAs.
             if args is None:
                 return
             blank = None
@@ -4420,10 +4569,21 @@ class AfterDetailerScript(scripts.Script):
                     r"\s*\[SEP\]\s*", _strip_host_comments(getattr(args, field))
                 )
                 raw = raw[min(j, len(raw) - 1)]
+                # Around the [PROMPT] and [PROMPT=words] tokens, as the pass.
+                bits = re.split(r"(\[PROMPT(?:=[^\]]*)?\])", raw)
+                for pair in getattr(p, "_ad_xyz_prompt_sr", None) or []:
+                    bits[0::2] = [b.replace(pair.s, pair.r) for b in bits[0::2]]
+                raw = "".join(bits)
                 if "[class=" not in raw.lower():
                     continue
                 own = _resolve_inline_class_prompt(raw, cls)
-                if re.sub(r"\[SKIP\]|[\s,]", "", own, flags=re.IGNORECASE):
+                left = re.sub(r"\[SKIP\]|[\s,]", "", own, flags=re.IGNORECASE)
+                # A weight or group whose only content was a dropped block,
+                # "(:1.2)" or "()", is not text either.
+                left = _drop_empty_tokens(
+                    re.sub(r"(?<=[(\[{])(?=[:)\]}])", "\x00", left)
+                )
+                if left:
                     if k == 0:
                         typed_own = own
                     continue
@@ -4574,7 +4734,7 @@ class AfterDetailerScript(scripts.Script):
             p2.height = (scaled_h // 8) * 8 or 64
         else:
             p2.width, p2.height = self.get_optimal_crop_image_size(
-                p2.width, p2.height, size_bbox
+                p2.width, p2.height, size_bbox, p2
             )
         # Settings > ADetailer "Max inpaint size": the sizes worked out above
         # (2 and 3) are capped, so a large detection scaled up does not run
@@ -4601,6 +4761,7 @@ class AfterDetailerScript(scripts.Script):
             getattr(p, "extra_generation_params", None),
             getattr(self, "_ad_network_hashes", None),
         )
+        _drop_distilled_cfg(self, getattr(p, "extra_generation_params", None))
         if getattr(p, "_ad_disabled", False):
             return
 
@@ -5424,6 +5585,11 @@ class AfterDetailerScript(scripts.Script):
             anima_reference = _anima_reference_off(p2)
             references = _save_references(p)
             waiting = getattr(pass_model, "ini_latent", None)
+            if not getattr(p, "_ad_model_changed", False):
+                _save_stitched_references(p, pass_model)
+            # The model that drew the picture: the first one of the batch.
+            if getattr(p, "_ad_main_distilled", None) is None:
+                p._ad_main_distilled = getattr(pass_model, "use_distilled_cfg_scale", None)
             # For before_process_batch().
             p._ad_pass_ran = True
             try:
@@ -5433,6 +5599,11 @@ class AfterDetailerScript(scripts.Script):
                     _anima_reference_restore(anima_reference)
                     _restore_references(references)
                     _drop_waiting_crop(waiting)
+                    if _pass_model() is not pass_model:
+                        p._ad_model_changed = True
+                        if getattr(p, "_ad_standalone", False):
+                            _forget_stitched_references()
+                    _keep_distilled_cfg(self, p)
             except NansException as e:
                 msg = f"[-] ADetailer: 'NansException' occurred with {ordinal(n + 1)} settings.\n{e}"
                 print(msg, file=sys.stderr)
@@ -5641,14 +5812,22 @@ class AfterDetailerScript(scripts.Script):
         # WebUI that never calls this hook loses nothing: postprocess_image()
         # takes them out for the image itself.
         start_resolved_prompts(p)
+        _drop_distilled_cfg(self, getattr(p, "extra_generation_params", None))
+        if getattr(p, "_ad_main_distilled", None) is not None:
+            p._ad_main_distilled = None
         # The passes of the batch before may have changed what the WebUI keeps
         # for the whole job, or made it load the main model again just now.
         # Not for the first batch: the Batch tab of img2img uses `p` again.
         if getattr(p, "_ad_pass_ran", False):
             p._ad_pass_ran = False
+            model_changed = getattr(p, "_ad_model_changed", False)
+            p._ad_model_changed = False
             if kwargs.get("batch_number"):
                 _rebind_img2img_sampler(p)
+                _token_merging_again(p)
                 _restore_references(getattr(p, "_ad_references", None))
+                if model_changed:
+                    _restore_stitched_references(p)
 
     @rich_traceback
     def postprocess_image(self, p, pp: PPImage, *args_):
@@ -5782,6 +5961,9 @@ class AfterDetailerScript(scripts.Script):
                         copy_p.extra_result_images = []
                     p.scripts.before_process(copy_p)
                     p.scripts.process(copy_p)
+                # After Image Stitch's own process(), run just above.
+                if getattr(p, "_ad_model_changed", False):
+                    _forget_stitched_references()
 
             self.write_params_txt(params_txt_content)
 

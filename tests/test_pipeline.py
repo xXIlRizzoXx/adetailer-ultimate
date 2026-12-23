@@ -75,6 +75,14 @@ _FAMILY_WARNING_ASSIGNS = {
 }
 
 
+# What a pass that loads another model leaves behind: Forge Neo's Image Stitch
+# pictures and the "Distilled CFG Scale" of the image's parameters.
+_MODEL_CHANGE_FUNCTIONS = {
+    "_image_stitch", "_save_stitched_references", "_restore_stitched_references",
+    "_forget_stitched_references", "_drop_distilled_cfg", "_keep_distilled_cfg",
+}
+
+
 def _load_runtime(**host_globals):
     tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"))
     selected = ast.parse("from __future__ import annotations").body
@@ -85,7 +93,7 @@ def _load_runtime(**host_globals):
             "_repeated_lora_note", "_unapplied_lora_note", "_pass_model",
             "_anima_reference_off", "_anima_reference_restore",
             "_forge_other_model_pending", "_save_references", "_restore_references",
-            "_drop_waiting_crop",
+            "_drop_waiting_crop", *_MODEL_CHANGE_FUNCTIONS,
             *(_MAIN_WILDCARD_FUNCTIONS - set(host_globals)),
             *(_FAMILY_WARNING_FUNCTIONS - set(host_globals)),
         }:
@@ -94,7 +102,7 @@ def _load_runtime(**host_globals):
             getattr(target, "id", "")
             in ("_PROMPT_TOKEN_RE", "_WILDCARD_TOKEN_RE", "_DYNAMIC_PROMPTS_MARKS",
                 "_LORA_NAME_RE", "_MODEL_OVERRIDES", "_REFERENCE_STATE",
-                *_FAMILY_WARNING_ASSIGNS)
+                "_DISTILLED_CFG_KEY", *_FAMILY_WARNING_ASSIGNS)
             for target in node.targets
         ):
             selected.append(node)
@@ -618,6 +626,15 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
             *functions, "_vae_size_multiple", "_fit_vae_size", "_forge_other_model_pending",
         }
         assigns = {*assigns, "_MODEL_OVERRIDES", "_VAE_SIZE_REPORTED"}
+    # And the inpaint size of "Strict", which asks what model the pass runs.
+    if "get_optimal_crop_image_size" in methods:
+        functions = {
+            *functions, "_pass_is_sdxl", *({"_model_file_facts"} - set(host_globals)),
+        }
+        assigns = {*assigns, "_FILE_FACTS_SEEN", "_PREFIXED_VAES"}
+    # And the inline class blocks, whose empty weights are not text.
+    if "_apply_inline_class_prompts" in methods:
+        functions = {*functions, "_drop_empty_tokens"}
     # And the parameters line of the "1 megapixel" bbox size matching.
     if "extra_params" in methods:
         from adetailer.args import InpaintBBoxMatchMode
@@ -651,9 +668,15 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
             *functions, "_save_references", "_restore_references", "_drop_waiting_crop",
         }
         assigns = {*assigns, "_REFERENCE_STATE"}
+    if {"process", "_postprocess_image_inner", "postprocess_image", "before_process_batch"} & set(methods):
+        functions = {*functions, *_MODEL_CHANGE_FUNCTIONS}
+        assigns = {*assigns, "_DISTILLED_CFG_KEY"}
     # And the hook of the next batch, which looks at what the passes changed.
     if "before_process_batch" in methods:
-        functions = {*functions, "_restore_references", "_rebind_img2img_sampler"}
+        functions = {
+            *functions, "_restore_references", "_rebind_img2img_sampler",
+            "_token_merging_again", "_pass_model",
+        }
         assigns = {*assigns, "_REFERENCE_STATE"}
     # And the hook that learns the main model's family when the generation starts.
     if "process" in methods:
@@ -4673,6 +4696,37 @@ _INLINE_PROMPT_ASSIGNS = {
             ("portrait, smiling", "blurry"), ("portrait, smiling, five fingers", "blurry"),
         ),
         ("detailed face", "", "", ("detailed face", "blurry"), ("detailed face", "blurry")),
+        # A weight or group around the block is not text of the other
+        # classes: "(:1.2)" is an empty prompt for the WebUI.
+        (
+            "([CLASS=hand]five fingers[/CLASS]:1.2)",
+            "([CLASS=hand]extra fingers[/CLASS]:1.3)", "",
+            ("portrait, smiling", "blurry"), ("(five fingers:1.2)", "(extra fingers:1.3)"),
+        ),
+        (
+            "(([CLASS=hand] five fingers [/CLASS]:1.2), [CLASS=eyes] iris [/CLASS]), []", "",
+            "detailed",
+            ("portrait, smiling, detailed", "blurry"),
+            ("(( five fingers :1.2), ), [], detailed", "blurry"),
+        ),
+        (
+            "([CLASS=hand] [SKIP] [/CLASS]:1.2)", "", "",
+            ("portrait, smiling", "blurry"), ("[SKIP]", "blurry"),
+        ),
+        # Unchanged: with other text, or brackets that are text.
+        (
+            "detailed, ([CLASS=hand]five fingers[/CLASS]:1.2)", "", "",
+            ("detailed, (:1.2)", "blurry"), ("detailed, (five fingers:1.2)", "blurry"),
+        ),
+        (
+            "\\(\\), [CLASS=hand]five fingers[/CLASS]", "", "",
+            ("\\(\\)", "blurry"), ("\\(\\), five fingers", "blurry"),
+        ),
+        (
+            "([CLASS=hand]five fingers[/CLASS] <lora:detail:1>:1.2)", "", "",
+            ("( <lora:detail:1>:1.2)", "blurry"),
+            ("(five fingers <lora:detail:1>:1.2)", "blurry"),
+        ),
     ],
 )
 def test_a_prompt_of_only_class_blocks_keeps_the_main_prompt(
@@ -7639,6 +7693,162 @@ def test_an_xyz_prompt_search_replace_cell_pastes_back_the_same_prompts(
         }
     )
     assert script.get_prompt(photo(), pasted) == script.get_prompt(p, ADetailerArgs(**tab))
+
+
+def _sr_cell(tab, sr, *, main_too, main="a girl, beach <lora:style (ink wash):0.8>", classes=()):
+    """An X/Y/Z "[ADetailer] Prompt S/R" cell: the prompts of its pass and
+    those of the parameters it saves, pasted back without the axis. With
+    ``classes``, (prompt, negative) of each region; else the [SEP] parts."""
+    from aaaaaa.p_method import get_i
+    from adetailer.args import ADetailerArgs
+
+    runtime = _load_script(
+        methods=_INLINE_PROMPT_METHODS | {"process", "extra_params", "_record_xyz_prompt_sr"},
+        functions=_INLINE_PROMPT_FUNCTIONS,
+        assigns=_INLINE_PROMPT_ASSIGNS,
+        opts=SimpleNamespace(data={}),
+        is_img2img_inpaint=lambda _p: False,
+        get_i=get_i,
+        suffix=_ui_suffix(),
+        __version__="test",
+    )
+    script = runtime.AfterDetailerScript()
+    script.is_ad_enabled = lambda *_args: True
+    script.set_skip_img2img = lambda *_args: None
+    tab = {"ad_model": "face_yolov8n.pt", **tab}
+    script.get_args = lambda *_args: [ADetailerArgs(**tab)]
+
+    def photo(**extra):
+        return SimpleNamespace(
+            iteration=0, batch_size=1, prompt=main, negative_prompt="blurry",
+            all_prompts=[main], all_negative_prompts=["blurry"],
+            extra_generation_params={}, **extra,
+        )
+
+    def used(p, args):
+        prompts, negatives = script.get_prompt(p, args)
+        if not classes:
+            return prompts, negatives
+        pred = SimpleNamespace(class_names=list(classes))
+        regions = []
+        for j in range(len(classes)):
+            p2 = SimpleNamespace()
+            script.i2i_prompts_replace(p2, prompts, negatives, j)
+            script._apply_inline_class_prompts(
+                p2, pred, j, len(classes), False, p, args
+            )
+            regions.append((p2.prompt, p2.negative_prompt))
+        return regions
+
+    p = photo(_ad_xyz_prompt_sr=[SimpleNamespace(s=sr[0], r=sr[1], main=main_too)])
+    script.process(p, True, False, {})
+    params = p.extra_generation_params
+    pasted = ADetailerArgs(
+        **{
+            **tab,
+            "ad_prompt": params.get("ADetailer prompt", ""),
+            "ad_negative_prompt": params.get("ADetailer negative prompt", ""),
+        }
+    )
+    return used(p, ADetailerArgs(**tab)), used(photo(), pasted)
+
+
+@pytest.mark.parametrize("main_too", [False, True])
+@pytest.mark.parametrize(
+    ("tab", "sr", "classes", "expected"),
+    [
+        # The S/R changes the class the block is for.
+        (
+            {"ad_prompt": "[CLASS=face] smiling face [/CLASS]"}, ("face", "person"),
+            ("face", "person"), [("a girl, beach", "blurry"), ("smiling person", "blurry")],
+        ),
+        (
+            {"ad_prompt": "sharp", "ad_negative_prompt": "[CLASS=face] bad face [/CLASS]"},
+            ("face", "person"),
+            ("face", "person"), [("sharp", "blurry"), ("sharp", "bad person")],
+        ),
+        # And empties it.
+        (
+            {"ad_prompt": "[CLASS=hand] five fingers [/CLASS]"}, ("five fingers", ""),
+            ("hand",), [("a girl, beach", "blurry")],
+        ),
+        # The words of a [PROMPT=...] token are never rewritten.
+        (
+            {"ad_prompt": "[CLASS=face] [PROMPT=girl, iris], smile [/CLASS]"}, ("iris", "beach"),
+            ("face", "hand"), [("a girl, smile", "blurry"), ("a girl, beach", "blurry")],
+        ),
+        # Unchanged: a text the S/R does not empty, and one outside the block.
+        (
+            {"ad_prompt": "[CLASS=face] smiling face [/CLASS]"}, ("smiling", "angry"),
+            ("face", "hand"), [("angry face", "blurry"), ("a girl, beach", "blurry")],
+        ),
+        (
+            {"ad_prompt": "detailed, [CLASS=face] smile [/CLASS]"}, ("face", "person"),
+            ("face", "person"), [("detailed", "blurry"), ("detailed, smile", "blurry")],
+        ),
+    ],
+)
+def test_an_xyz_prompt_search_replace_on_a_class_block_gives_each_region_its_prompt(
+    tab, sr, classes, expected, main_too
+):
+    # Whether a region has text of its own was read from the prompt before
+    # the S/R: "person" got the main prompt instead of "smiling person" and
+    # "face" an empty one, the opposite of the parameters saved.
+    cell, pasted = _sr_cell(
+        tab, sr, main_too=main_too, main="a girl, beach", classes=classes
+    )
+
+    assert cell == expected
+    assert pasted == expected
+
+
+def test_an_xyz_replacement_that_writes_sep_keeps_the_regions_parts():
+    # One part in the cell (a documented limit of the pasted parameters): the
+    # second region still uses the last part typed.
+    cell, _pasted = _sr_cell(
+        {"ad_prompt": "[CLASS=hand] smile [/CLASS] [SEP] sharp"},
+        ("smile", "smile [SEP] iris"), main_too=False, main="a girl, beach",
+        classes=("face", "face"),
+    )
+
+    assert cell == [("a girl, beach", "blurry"), ("sharp", "blurry")]
+
+
+@pytest.mark.parametrize("main_too", [False, True])
+@pytest.mark.parametrize(
+    ("fields", "added"),
+    [
+        ({}, ""),
+        ({"ad_prompt_append": "sharp"}, ", sharp"),
+        ({"ad_use_main_loras": True}, " <lora:style (ink wash):0.8>"),
+        (
+            {"ad_use_main_loras": True, "ad_use_lora_triggers": True},
+            " <lora:style (ink wash):0.8>, ink wash",
+        ),
+    ],
+)
+def test_an_xyz_prompt_search_replace_that_writes_skip_skips_the_region(
+    fields, added, main_too
+):
+    # "face detail, [SKIP]" compares with and without the detail: the append
+    # text or the LoRAs made it "[SKIP], sharp", so the region was inpainted
+    # with that prompt, while the parameters saved "[SKIP]".
+    cell, pasted = _sr_cell(
+        {"ad_prompt": "face detail [SEP] eyes", **fields},
+        ("face detail", "[SKIP]"), main_too=main_too,
+    )
+
+    assert cell[0] == ["[SKIP]", "eyes" + added]
+    assert pasted == cell
+
+
+def test_an_xyz_prompt_search_replace_leaves_a_typed_skip_alone():
+    cell, _pasted = _sr_cell(
+        {"ad_prompt": "[SKIP] [SEP] smile", "ad_prompt_append": "sharp"},
+        ("[SKIP]", "eyes"), main_too=False,
+    )
+
+    assert cell[0] == ["[SKIP]", "smile, sharp"]
 
 
 def test_a_file_with_an_empty_mask_is_not_saved_with_the_previous_files_parameters():
@@ -18713,6 +18923,69 @@ def test_hires_checkpoint_pass_takes_the_hires_distilled_cfg(on, tab, expected):
     assert i2i.distilled_cfg_scale == expected
 
 
+@pytest.mark.parametrize(
+    ("on", "tab", "hires", "cfg", "expected"),
+    [
+        # SDXL then Flux, and the other way round: the CFG of the hires pass.
+        (True, {}, {"hr_cfg": 1.0}, 7.0, 1.0),
+        (True, {}, {"hr_cfg": 6}, 1.0, 6),
+        # Unchanged: off, the same checkpoint, the tab's own checkpoint or CFG
+        # scale, and a WebUI without the field or with no number in it.
+        (False, {}, {"hr_cfg": 1.0}, 7.0, 7.0),
+        (True, {}, {"hr_cfg": 1.0, "title": None}, 7.0, 7.0),
+        (
+            True, {"ad_use_checkpoint": True, "ad_checkpoint": "own.safetensors"},
+            {"hr_cfg": 1.0}, 7.0, 7.0,
+        ),
+        (True, {"ad_use_cfg_scale": True, "ad_cfg_scale": 3.0}, {"hr_cfg": 1.0}, 7.0, 3.0),
+        (True, {}, {}, 7.0, 7.0),
+        (True, {}, {"hr_cfg": None}, 7.0, 7.0),
+        (True, {}, {"hr_cfg": 0}, 7.0, 7.0),
+    ],
+)
+def test_hires_checkpoint_pass_takes_the_hires_cfg_scale(on, tab, hires, cfg, expected):
+    # A Flux hires checkpoint detailed the face with the CFG 7 of the SDXL
+    # first pass, although its own hires pass ran with CFG 1.
+    from adetailer.args import ADetailerArgs
+
+    script = _i2i_script(
+        _ForgeI2I,
+        methods={"get_override_settings", "get_cfg_scale"},
+        opts=SimpleNamespace(data={"ad_hires_checkpoint": on}),
+        shared=SimpleNamespace(cmd_opts=SimpleNamespace()),
+        _is_forge_modules=lambda: True,
+        _forge_wanted_modules=lambda _args, _base=None: None,
+    )
+    del script.get_cfg_scale  # the real one, not _i2i_script's
+    p = _hires_p(
+        distilled_cfg_scale=9.0, hr_distilled_cfg=3.5, cfg_scale=cfg, **hires
+    )
+
+    i2i = script.get_i2i_p(p, ADetailerArgs(ad_model="face_yolov8n.pt", **tab), None)
+
+    assert i2i.cfg_scale == expected
+
+
+def test_the_main_checkpoint_of_frozen_settings_keeps_the_main_cfg_scale():
+    from adetailer.args import ADetailerArgs
+
+    script = _i2i_script(
+        _ForgeI2I,
+        methods={"get_override_settings", "get_cfg_scale"},
+        opts=SimpleNamespace(data={"ad_hires_checkpoint": True}, data_labels={}),
+        shared=SimpleNamespace(cmd_opts=SimpleNamespace(freeze_settings=True)),
+        _is_forge_modules=lambda: True,
+        _forge_wanted_modules=lambda _args, _base=None: None,
+    )
+    del script.get_cfg_scale
+    p = _hires_p(distilled_cfg_scale=9.0, hr_distilled_cfg=3.5, cfg_scale=7.0, hr_cfg=1.0)
+
+    i2i = script.get_i2i_p(p, ADetailerArgs(ad_model="face_yolov8n.pt"), None)
+
+    assert i2i.override_settings == {}
+    assert (i2i.cfg_scale, i2i.distilled_cfg_scale) == (7.0, 9.0)
+
+
 def test_hires_checkpoint_is_a_settings_checkbox_off_by_default():
     tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"))
     settings = next(
@@ -23670,3 +23943,101 @@ def test_fix_p2_fits_the_scaled_size_under_the_max_inpaint_size_to_16():
     assert p2.width % 16 == 0
     assert p2.height % 16 == 0
     assert max(p2.width, p2.height) <= 1000
+
+
+# "Try to match inpainting size..." on "Strict (SDXL only)": the model that
+# counts is the one the pass runs, which the WebUI loads only inside it.
+
+
+def _strict_sizes(tmp_path, *, main, tabs, forge, regions=2, known=True):
+    """The inpaint size of each region of each tab, on a WebUI that loads the
+    checkpoint of a pass in process_images and only puts the option back
+    after it. ``tabs``: the checkpoint of each, or None for the main one."""
+    from adetailer.args import ADetailerArgs, InpaintBBoxMatchMode
+    from adetailer.opts import dynamic_denoise_strength, optimal_crop_size
+
+    infos = {}
+    for name, keys in (("sd15", _SD15_KEYS), ("sdxl", _SDXL_KEYS)):
+        file = tmp_path / f"{name}.safetensors"
+        _header_file(file, keys)
+        infos[name] = SimpleNamespace(filename=str(file))
+    # Its header says nothing: another format.
+    infos["old-sdxl"] = SimpleNamespace(filename=str(tmp_path / "old.ckpt"))
+
+    def load(name):
+        shared.sd_model = SimpleNamespace(
+            is_sdxl="sdxl" in name, sd_checkpoint_info=infos[name]
+        )
+
+    data = {} if not forge else {"forge_loading_parameters": {"checkpoint_info": infos[main]}}
+    sd_models = SimpleNamespace(checkpoint_aliases=infos, model_data=SimpleNamespace(**data))
+    host = {"modules": SimpleNamespace(sd_models=sd_models)} if known else {}
+    shared = SimpleNamespace(
+        # On Forge Neo the option is not what decides the model loaded.
+        opts=SimpleNamespace(data={}, sd_model_checkpoint="unknown" if forge else main),
+    )
+    load(main)
+    runtime = _load_script(
+        methods={
+            "fix_p2", "get_dynamic_denoise_strength", "get_optimal_crop_image_size",
+            "get_seed", "get_each_tab_seed",
+        },
+        opts=SimpleNamespace(
+            data={"ad_match_inpaint_bbox_size": InpaintBBoxMatchMode.STRICT.value}
+        ),
+        shared=shared,
+        get_i=lambda _p: 0,
+        InpaintBBoxMatchMode=InpaintBBoxMatchMode,
+        dynamic_denoise_strength=dynamic_denoise_strength,
+        optimal_crop_size=optimal_crop_size,
+        **host,
+    )
+    script = runtime.AfterDetailerScript()
+    outer = SimpleNamespace(seed=1, subseed=1, all_seeds=[1], all_subseeds=[1])
+    pp = SimpleNamespace(image=Image.new("RGB", (1000, 1000)))
+    pred = SimpleNamespace(bboxes=[[0, 0, 300, 300]] * regions)
+    sizes = []
+    for checkpoint in tabs:
+        for j in range(regions):
+            override = {} if checkpoint is None else {"sd_model_checkpoint": checkpoint}
+            p2 = SimpleNamespace(
+                width=512, height=512, denoising_strength=0.4, override_settings=override
+            )
+            script.fix_p2(outer, p2, pp, ADetailerArgs(ad_model="face_yolov8n.pt"), pred, j)
+            sizes.append(p2.width)
+            assert p2.width == p2.height
+            load(checkpoint if checkpoint in infos else main)
+    return sizes
+
+
+@pytest.mark.parametrize("forge", [False, True])
+@pytest.mark.parametrize(
+    ("main", "tabs", "sizes"),
+    [
+        # SD 1.5, a tab with an SDXL checkpoint, then one without its own.
+        ("sd15", ["sdxl", None], [1024, 1024, 512, 512]),
+        ("sdxl", ["sd15", None], [512, 512, 1024, 1024]),
+        # Unchanged: one model for everything, and a checkpoint the WebUI does
+        # not find, which it drops.
+        ("sdxl", [None], [1024, 1024]),
+        ("sd15", [None, "sd15"], [512] * 4),
+        ("sd15", ["gone"], [512, 512]),
+    ],
+)
+def test_strict_bbox_size_follows_the_model_of_the_pass(
+    tmp_path, capsys, main, tabs, sizes, forge
+):
+    # The first face of a tab was sized for the model loaded before its pass,
+    # and the second one for the tab's own.
+    assert _strict_sizes(tmp_path, main=main, tabs=tabs, forge=forge) == sizes
+
+    said = capsys.readouterr().out.count("only available for SDXL")
+    assert said == sizes.count(512)
+
+
+def test_strict_bbox_size_with_a_checkpoint_it_cannot_read_looks_at_the_model_loaded(tmp_path):
+    # As before: the first region of the tab goes by the main model.
+    run = {"main": "sd15", "tabs": ["old-sdxl"], "forge": False}
+    assert _strict_sizes(tmp_path, **run) == [512, 1024]
+    # A WebUI without the list of checkpoints: never an error.
+    assert _strict_sizes(tmp_path, **{**run, "tabs": ["sdxl"]}, known=False) == [512, 1024]

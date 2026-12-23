@@ -9,11 +9,12 @@ AUTOMATIC1111 and Forge Neo have it. No WebUI, no model.
 from __future__ import annotations
 
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
-from tests.test_saved_parameters import _Host, _host_before_process_batch, _tab
+from tests.test_saved_parameters import _Host, _host_before_process_batch, _host_line, _tab
 
 _PHOTO, _CROP = object(), object()
 
@@ -317,3 +318,315 @@ def test_a_sampler_that_cannot_be_made_again_never_stops_the_batch(monkeypatch, 
     assert job.p.sampler is own
     # The rest of the hook ran.
     assert "ADetailer resolved prompt" not in job.p.extra_generation_params
+
+
+# ── Forge Neo: the pictures of Image Stitch ─────────────────────────────────
+
+
+class _NeoWithImageStitch:
+    """Forge Neo with an edit model, as far as its references go: the loaded
+    model holds the pictures Image Stitch encoded, a prompt that is encoded
+    copies them where the sampling reads them, and a prompt found in the
+    cache does not. ``tab``: the loading parameters of the tab's pass, and
+    whether its model takes references."""
+
+    def __init__(self, monkeypatch, tab):
+        self.tab = tab
+        self.dynamic = _forge_neo(monkeypatch)
+        self.data = SimpleNamespace(sd_model=None)
+        monkeypatch.setitem(
+            sys.modules, "modules.sd_models", SimpleNamespace(model_data=self.data)
+        )
+        self.wanted, self.loaded = ("main", True), None
+        self.cache = {}  # the class's own, shared by the generations
+        self.stitched = 0  # pictures encoded
+        self.encoded = []  # main prompts encoded
+        neo = self
+
+        class ImageStitch:  # the host's own process()
+            cached_parameters = None
+
+            @staticmethod
+            def process(p):
+                pictures = neo.pictures if neo.loaded[1] else []
+                key = (neo.wanted, tuple(map(id, pictures))) if pictures else None
+                if ImageStitch.cached_parameters == key:
+                    return
+                p.cache = neo.cache = {}
+                neo.data.sd_model.ref_latents.clear()
+                ImageStitch.cached_parameters = key
+                neo.data.sd_model.ref_latents.extend(pictures)
+                neo.stitched += len(pictures)
+
+        self.stitch = ImageStitch
+
+    def reload(self):
+        if self.loaded != self.wanted:
+            self.dynamic.reset()
+            self.data.sd_model = SimpleNamespace(ref_latents=[], ini_latent=None)
+            self.loaded = self.wanted
+
+    def encode(self, prompt, cache):
+        if cache.get("key") != (prompt, self.wanted):
+            cache["key"] = (prompt, self.wanted)
+            self.dynamic.ref_latents = list(self.data.sd_model.ref_latents)
+            return True
+        return False
+
+    def on_pass(self):
+        main, self.wanted = self.wanted, self.tab or self.wanted
+        self.reload()
+        self.encode("face", {})
+        self.wanted = main
+
+    def job(self, **host):
+        job = _Host([_tab()], on_pass=self.on_pass, **host)
+        host_globals = job.script.postprocess_image.__globals__
+        host_globals["scripts"].scripts_data.append(SimpleNamespace(script_class=self.stitch))
+        host_globals["preserve_prompts"] = lambda _p: nullcontext()
+        host_globals["Processed"] = lambda *_args: SimpleNamespace()
+        return job
+
+    def generate(self, prompts, pictures):
+        """The references each image of the job was drawn with."""
+        self.pictures = pictures
+        job = self.job()
+        job.p.seed = 1
+        job.p.cache = self.cache
+        job.p.scripts = SimpleNamespace(
+            before_process=lambda _p: None, postprocess=lambda _p, _processed: None,
+            process=self.stitch.process,
+        )
+        self.reload()
+        job.start()
+        self.stitch.process(job.p)
+        seen = []
+        for n, prompt in enumerate(prompts):
+            self.reload()
+            _host_before_process_batch(job, n)
+            if self.encode(prompt, job.p.cache):
+                self.encoded.append(prompt)
+            seen.append(list(self.dynamic.ref_latents))
+            job.image_parameters()
+        assert len(job.passes) == 2 * len(prompts)
+        return seen
+
+
+# A tab's own VAE or text encoder, its own SDXL checkpoint, and none.
+_TAB_MODELS = [("main + own VAE", True), ("SDXL", False), None]
+
+
+@pytest.mark.parametrize("tab", _TAB_MODELS)
+def test_the_image_stitch_pictures_stay_for_the_next_images(monkeypatch, tab):
+    # Image Stitch did not notice that the main model was loaded again: the
+    # next images were drawn without its pictures, until they were changed.
+    neo = _NeoWithImageStitch(monkeypatch, tab)
+    photo = [_PHOTO]
+
+    assert neo.generate(["a girl", "a girl", "a cat"], photo) == [photo] * 3
+    assert neo.generate(["a cat"], photo) == [photo]
+    assert neo.generate(["a dog", "a girl"], photo) == [photo] * 2
+    if tab is None:
+        # Nothing was loaded again, and nothing is encoded again.
+        assert neo.stitched == 1
+
+
+@pytest.mark.parametrize("tab", _TAB_MODELS)
+def test_pictures_taken_out_of_image_stitch_leave_the_next_generation(monkeypatch, tab):
+    # The prompt in cache was encoded with the picture: Image Stitch must
+    # still see that its pictures changed, and drop it.
+    neo = _NeoWithImageStitch(monkeypatch, tab)
+    assert neo.generate(["a girl"], [_PHOTO]) == [[_PHOTO]]
+    assert neo.generate(["a girl"], []) == [[]]
+    assert neo.encoded == ["a girl", "a girl"]
+    # And without pictures nothing is dropped, generation after generation.
+    neo.generate(["a girl"], [])
+    assert neo.stitch.cached_parameters is None
+
+
+def test_run_adetailer_on_an_image_leaves_the_image_stitch_pictures(monkeypatch):
+    neo = _NeoWithImageStitch(monkeypatch, _TAB_MODELS[0])
+    assert neo.generate(["a girl"], [_PHOTO]) == [[_PHOTO]]
+    neo.generate(["a girl"], [_PHOTO])
+    job = neo.job(standalone=True)
+    args = job.script.get_args(job.p, True, False, *job.tabs)[0]
+    neo.reload()
+    job.script._postprocess_image_inner(job.p, SimpleNamespace(image=job.image), args)
+
+    assert neo.generate(["a girl"], [_PHOTO]) == [[_PHOTO]]
+
+
+# ── AUTOMATIC1111: Token merging ────────────────────────────────────────────
+
+
+def _a1111_token_merging(monkeypatch, *, ratio=0.5, new_model=False, **attributes):
+    """A main job whose model process_images() gave the Token merging ratio,
+    before its first batch; each pass is a process_images() of its own."""
+    calls = []
+
+    def apply_token_merging(model, value):
+        # The host's, without tomesd: nothing when the ratio is already that.
+        calls.append(value)
+        if getattr(model, "applied_token_merged_ratio", 0) != value:
+            model.applied_token_merged_ratio = value
+
+    monkeypatch.setitem(
+        sys.modules, "modules.sd_models",
+        SimpleNamespace(apply_token_merging=apply_token_merging),
+    )
+
+    def on_pass():
+        apply_token_merging(job.p.sd_model, ratio)
+        apply_token_merging(job.p.sd_model, 0)
+        if new_model:
+            # A tab's checkpoint of another type: the main one comes back as
+            # a new object at the next batch.
+            job.p.sd_model = _Model(**attributes)
+
+    job = _Host([_tab()], on_pass=on_pass)
+    job.start()
+    job.p.sd_model = _Model(**attributes)
+    job.p.get_token_merging_ratio = lambda: ratio
+    apply_token_merging(job.p.sd_model, ratio)
+    return job, calls
+
+
+@pytest.mark.parametrize("new_model", [False, True])
+@pytest.mark.parametrize("ratio", [0.5, 0])
+def test_token_merging_stays_on_for_the_next_batches(monkeypatch, ratio, new_model):
+    # The end of the pass took it off the model, and the WebUI does not put
+    # it back: the second image was drawn without, and saved as if with it.
+    job, _calls = _a1111_token_merging(monkeypatch, ratio=ratio, new_model=new_model)
+    seen = []
+    for batch in range(3):
+        _host_before_process_batch(job, batch)
+        seen.append(getattr(job.p.sd_model, "applied_token_merged_ratio", 0))
+        job.image_parameters()
+    assert seen == [ratio] * 3
+
+
+@pytest.mark.parametrize("case", ["Forge", "no function", "no ratio", "no pass"])
+def test_token_merging_is_left_to_a_webui_that_does_it_itself(monkeypatch, case):
+    # Forge and reForge apply it at each sampling: one more call would patch
+    # the model twice.
+    attributes = {"forge_objects": object()} if case == "Forge" else {}
+    job, calls = _a1111_token_merging(monkeypatch, **attributes)
+    if case == "no function":
+        monkeypatch.setitem(sys.modules, "modules.sd_models", SimpleNamespace())
+    if case == "no ratio":
+        del job.p.get_token_merging_ratio
+    if case != "no pass":
+        job.p._ad_pass_ran = True
+    job.p.extra_generation_params["ADetailer resolved prompt"] = "green eyes"
+    calls.clear()
+
+    _host_before_process_batch(job, 1)
+
+    assert calls == []
+    # The rest of the hook ran.
+    assert "ADetailer resolved prompt" not in job.p.extra_generation_params
+
+
+# ── Forge, Forge Neo: "Distilled CFG Scale" in the parameters ───────────────
+
+
+_KEY = "Distilled CFG Scale"
+
+
+class _DistilledHost:
+    """A job on Forge Neo, whose parameters line names the Distilled CFG when
+    the model loaded at that moment uses it. ``tabs``: whether the model of
+    each tab uses it, None for a tab without a checkpoint of its own."""
+
+    def __init__(self, monkeypatch, main, tabs, **p):
+        self.data = SimpleNamespace(sd_model=None)
+        monkeypatch.setitem(
+            sys.modules, "modules.sd_models", SimpleNamespace(model_data=self.data)
+        )
+        self.main = main
+        self.steps = []  # the parameters of each "-ad-step" image
+        passes = [main if tab is None else tab for tab in tabs for _face in range(2)]
+        self.job = _Host(
+            [_tab() for _ in tabs],
+            on_pass=lambda: self.load(passes[(len(self.job.passes) - 1) % len(passes)]),
+        )
+        self.job.p.distilled_cfg_scale = 4.5
+        vars(self.job.p).update(p)
+        self.job.script.save_image = (
+            lambda *_args, suffix="", **_kwargs: suffix.startswith("-ad-step")
+            and self.steps.append(self.line())
+        )
+
+    def load(self, uses):
+        if self.data.sd_model is None or self.data.sd_model.use_distilled_cfg_scale != uses:
+            self.data.sd_model = SimpleNamespace(use_distilled_cfg_scale=uses)
+
+    def line(self):
+        params = {"CFG scale": 1}
+        if self.data.sd_model.use_distilled_cfg_scale:
+            params[_KEY] = self.job.p.distilled_cfg_scale
+        return _host_line({**params, **self.job.p.extra_generation_params})
+
+    def batch(self, n, images=1):
+        self.load(self.main)
+        _host_before_process_batch(self.job, n)
+        before = self.line()
+        after = []
+        for i in range(images):
+            self.job.image_parameters(i)
+            after.append(self.line())
+        return before, after
+
+
+@pytest.mark.parametrize("main", [True, False])
+@pytest.mark.parametrize("tabs", [[True], [False], [None, True], [False, None], [True, False]])
+def test_the_distilled_cfg_saved_is_the_one_of_the_main_model(monkeypatch, main, tabs):
+    # After a tab with its own SDXL checkpoint the Distilled CFG of the Flux
+    # image was not in its parameters; the other way round, an SDXL image
+    # said one it never used.
+    host = _DistilledHost(monkeypatch, main, tabs)
+    host.load(main)
+    own = host.job.start()
+    for n in range(2):
+        before, after = host.batch(n, images=2)
+        assert (f"{_KEY}: 4.5" in before) is main
+        for line in [*after, *host.steps]:
+            assert line.count(f"{_KEY}: 4.5") == main
+            assert _KEY in line or not main
+        # Nothing is added when the two models agree.
+        if host.data.sd_model.use_distilled_cfg_scale == main:
+            assert host.job.p.extra_generation_params == own
+    # The next X/Y/Z cell, or file of an img2img Batch, shares the dict.
+    host.load(main)
+    host.job.start()
+    assert _KEY not in host.job.p.extra_generation_params
+
+
+@pytest.mark.parametrize("case", ["another script", "classic Forge hires", "standalone", "no field"])
+def test_a_distilled_cfg_adetailer_did_not_write_is_left_alone(monkeypatch, case):
+    extra = {"firstpass_use_distilled_cfg_scale": True} if case == "classic Forge hires" else {}
+    if case == "standalone":
+        extra["_ad_standalone"] = True
+    host = _DistilledHost(monkeypatch, True, [False], **extra)
+    host.load(True)
+    if case == "no field":
+        del host.job.p.distilled_cfg_scale
+    if case == "another script":
+        host.job.p.extra_generation_params[_KEY] = 2
+    own = host.job.start()
+    _host_before_process_batch(host.job, 0)
+
+    assert host.job.image_parameters() == own
+    host.load(True)
+    _host_before_process_batch(host.job, 1)
+    assert host.job.p.extra_generation_params == own
+
+
+def test_a_webui_without_distilled_cfg_saves_the_same_parameters(monkeypatch):
+    model = SimpleNamespace()
+    data = SimpleNamespace(sd_model=model)
+    monkeypatch.setitem(sys.modules, "modules.sd_models", SimpleNamespace(model_data=data))
+    job = _Host([_tab()], on_pass=lambda: setattr(data, "sd_model", SimpleNamespace()))
+    own = job.start()
+
+    assert job.image_parameters() == own
