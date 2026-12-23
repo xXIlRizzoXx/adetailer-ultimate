@@ -365,6 +365,7 @@ class _NeoWithImageStitch:
             self.dynamic.reset()
             self.data.sd_model = SimpleNamespace(ref_latents=[], ini_latent=None)
             self.loaded = self.wanted
+            self.data.forge_hash = str(self.wanted)
 
     def encode(self, prompt, cache):
         if cache.get("key") != (prompt, self.wanted):
@@ -454,6 +455,155 @@ def test_run_adetailer_on_an_image_leaves_the_image_stitch_pictures(monkeypatch)
     job.script._postprocess_image_inner(job.p, SimpleNamespace(image=job.image), args)
 
     assert neo.generate(["a girl"], [_PHOTO]) == [[_PHOTO]]
+
+
+class _NeoTabs(_NeoWithImageStitch):
+    """The same with one model per tab, None for the main one, and the pass's
+    own setup_conds(), which the host calls once the model is loaded."""
+
+    def __init__(self, monkeypatch, tabs, *, fails=(), own_hook=False):
+        super().__init__(monkeypatch, None)
+        self.tabs, self.fails, self.own_hook = tabs, fails, own_hook
+        self.passes = []  # (tab, the references its region was redrawn with)
+        self.p2, self.p2s, self.hooked = None, [], 0
+
+    def on_pass(self):
+        region = len(self.passes)
+        n = region // 2 % len(self.tabs)
+        main, self.wanted = self.wanted, self.tabs[n] or self.wanted
+        try:
+            self.reload()
+            if region in self.fails:
+                self.passes.append((n, "failed"))
+                raise RuntimeError("out of memory")
+            self.p2.setup_conds()
+            self.passes.append((n, list(self.dynamic.ref_latents)))
+        finally:
+            self.wanted = main
+
+    def job(self, **host):
+        neo = self
+
+        class Pass(SimpleNamespace):
+            def setup_conds(self):
+                neo.encode("face", {})
+
+        job = _Host([_tab() for _ in self.tabs], on_pass=self.on_pass, **host)
+        host_globals = job.script.postprocess_image.__globals__
+        host_globals["scripts"].scripts_data.append(SimpleNamespace(script_class=self.stitch))
+        host_globals["preserve_prompts"] = lambda _p: nullcontext()
+        host_globals["Processed"] = lambda *_args: SimpleNamespace()
+        get_i2i_p = job.script.get_i2i_p
+
+        def get_pass(*args):
+            i2i = Pass(**vars(get_i2i_p(*args)))
+            if neo.own_hook:  # another extension's, on the pass itself
+                def hook():
+                    neo.hooked += 1
+                    Pass.setup_conds(i2i)
+
+                i2i.setup_conds = hook
+            return i2i
+
+        def process_images(p2):
+            neo.p2 = p2
+            neo.p2s.append(p2)
+            return job.process_images(p2)
+
+        job.script.get_i2i_p = get_pass
+        host_globals["process_images"] = process_images
+        return job
+
+    def run(self, pictures, *, images=1, batches=1):
+        self.pictures, self.passes = pictures, []
+        job = self.job()
+        job.p.seed = 1
+        job.p.scripts = SimpleNamespace(
+            before_process=lambda _p: None, postprocess=lambda _p, _processed: None,
+            process=self.stitch.process,
+        )
+        self.reload()
+        job.start()
+        self.stitch.process(job.p)
+        for n in range(batches):
+            self.reload()
+            _host_before_process_batch(job, n)
+            self.encode("a girl", {})
+            for i in range(images):
+                job.image_parameters(i)
+        assert len(self.passes) == 2 * len(self.tabs) * images * batches
+        return self.passes
+
+
+_VAE_TAB, _SDXL_TAB, _ = _TAB_MODELS
+
+
+@pytest.mark.parametrize("own_hook", [False, True])
+@pytest.mark.parametrize(
+    "tabs",
+    [
+        [_VAE_TAB, None],
+        [_SDXL_TAB, None],
+        [None, _VAE_TAB],
+        [None, _SDXL_TAB, None],
+        [_VAE_TAB, None, _SDXL_TAB, None],
+        [None, None],
+        # Its own checkpoint is the main one: the WebUI loads nothing again.
+        [_VAE_TAB, ("main", True)],
+    ],
+)
+def test_the_image_stitch_pictures_reach_every_tab_on_the_main_model(
+    monkeypatch, tabs, own_hook
+):
+    # The tab after one with its own VAE, text encoder or checkpoint made the
+    # WebUI load the main model again inside its pass, without the pictures;
+    # so did the tabs of the second picture of Batch size.
+    neo = _NeoTabs(monkeypatch, tabs, own_hook=own_hook)
+    main = [tab is None or tab == ("main", True) for tab in tabs]
+
+    passes = neo.run([_PHOTO], images=2, batches=2)
+
+    assert [refs for n, refs in passes if main[n]] == [[_PHOTO]] * 8 * sum(main)
+    # Encoded for the main model: a tab on another one never gets them.
+    assert [refs for n, refs in passes if not main[n]] == [[]] * 8 * (len(tabs) - sum(main))
+    # Nothing of it stays on the pass.
+    assert all(("setup_conds" in vars(p2)) is own_hook for p2 in neo.p2s)
+    assert neo.hooked == (len(passes) if own_hook else 0)
+    # And the next generation still has them, once.
+    assert neo.run([_PHOTO])[2 * main.index(True)][1] == [_PHOTO]
+
+
+def test_a_later_tab_gets_no_picture_that_is_not_there(monkeypatch):
+    neo = _NeoTabs(monkeypatch, [_VAE_TAB, None])
+
+    assert [refs for _n, refs in neo.run([], images=2)] == [[]] * 8
+
+
+def test_a_failed_region_does_not_keep_the_pictures_from_the_next_ones(monkeypatch):
+    neo = _NeoTabs(monkeypatch, [_VAE_TAB, None], fails=(1, 2))
+
+    assert neo.run([_PHOTO]) == [(0, []), (0, "failed"), (1, "failed"), (1, [_PHOTO])]
+    assert all("setup_conds" not in vars(p2) for p2 in neo.p2s)
+
+
+@pytest.mark.parametrize("case", ["no forge_hash", "no setup_conds"])
+def test_a_webui_without_what_the_pictures_need_runs_the_pass_as_before(monkeypatch, case):
+    neo = _NeoTabs(monkeypatch, [_VAE_TAB, None])
+    if case == "no forge_hash":
+        reload = neo.reload
+
+        def without():
+            reload()
+            vars(neo.data).pop("forge_hash", None)
+
+        neo.reload = without
+        assert neo.run([_PHOTO]) == [(0, []), (0, []), (1, []), (1, [])]
+        return
+    job = neo.job()
+    given = job.script._postprocess_image_inner.__globals__["_stitched_references_in_pass"]
+    p2 = SimpleNamespace()
+    assert given(SimpleNamespace(_ad_model_changed=True, _ad_stitched=([1], (), "x")), p2) is None
+    assert vars(p2) == {}
 
 
 # ── AUTOMATIC1111: Token merging ────────────────────────────────────────────
@@ -600,6 +750,23 @@ def test_the_distilled_cfg_saved_is_the_one_of_the_main_model(monkeypatch, main,
     host.load(main)
     host.job.start()
     assert _KEY not in host.job.p.extra_generation_params
+
+
+@pytest.mark.parametrize("main", [True, False])
+@pytest.mark.parametrize("tab", [None, True, False])
+def test_a_hires_checkpoint_of_another_type_is_not_the_main_model(monkeypatch, main, tab):
+    # On Forge Neo the checkpoint of the hires fix is still loaded when the
+    # image is handed to ADetailer: its type was taken for the main one's.
+    host = _DistilledHost(monkeypatch, main, [tab])
+    host.load(main)
+    host.job.start()
+    for n in range(2):
+        host.load(main)
+        _host_before_process_batch(host.job, n)
+        host.load(not main)  # the hires fix
+        for i in range(2):
+            host.job.image_parameters(i)
+            assert host.line().count(f"{_KEY}: 4.5") == main
 
 
 @pytest.mark.parametrize("case", ["another script", "classic Forge hires", "standalone", "no field"])

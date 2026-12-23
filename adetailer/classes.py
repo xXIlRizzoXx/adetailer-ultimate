@@ -347,8 +347,9 @@ def resolve_class_ids(model_path: str, requested: list[str]) -> list[int]:
     out: list[int] = []
     unknown: list[str] = []
     for token in requested:
+        # A class can be named with a number, and the menu gives that name.
         # Not isdigit(): it is also true for "²" or "①", which int() rejects.
-        if token.isdecimal():
+        if token.isdecimal() and token not in names:
             try:
                 i = int(token)
             except ValueError:  # not a usable number

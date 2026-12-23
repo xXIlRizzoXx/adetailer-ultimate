@@ -242,11 +242,13 @@ def hf_download(
         # (on Windows and macOS also `Face_yolov8n.pt` or `.PT`, which the
         # model list does not take for the built-in one): Hugging Face would
         # replace that file of the user's. The model goes to the cache then.
-        save_in = (
-            _model_folder(local_dir)
-            if announce and not (local_dir and Path(local_dir, file).exists())
-            else {}
-        )
+        # Nor when the system does not say whether it has one (no permission,
+        # a locked drive): an error here would cost the whole extension.
+        try:
+            taken = bool(local_dir) and Path(local_dir, file).exists()
+        except OSError:
+            taken = True
+        save_in = _model_folder(local_dir) if announce and not taken else {}
         try:
             path = _hub_fetch(repo_id, file, save_in, etag_timeout=1, **no_token)
             if announce:
@@ -351,6 +353,8 @@ def scan_model_dir(path: Path) -> list[Path]:
     try:
         if not path.is_dir():
             return found
+        # rglob() drops by itself the error of a folder it cannot list.
+        os.scandir(path).close()
         for p in path.rglob("*"):
             if p.suffix != ".pt":
                 continue

@@ -80,6 +80,7 @@ _FAMILY_WARNING_ASSIGNS = {
 _MODEL_CHANGE_FUNCTIONS = {
     "_image_stitch", "_save_stitched_references", "_restore_stitched_references",
     "_forget_stitched_references", "_drop_distilled_cfg", "_keep_distilled_cfg",
+    "_loaded_model_key", "_stitched_references_in_pass",
 }
 
 
@@ -3460,6 +3461,47 @@ def test_drop_overlapping_detections_runs_after_the_preview_numbers():
 
     assert pred.bboxes == [[12, 10, 112, 110]]
     assert len(masks) == 1
+
+
+@pytest.mark.parametrize(
+    ("boxes", "limits", "kept"),
+    [
+        # 36% and 25% of the picture: the surer copy is over the limit.
+        ([(200, 200, 800, 800), (230, 230, 730, 730)], {"ad_mask_max_ratio": 0.3}, 1),
+        # 0.81% and 1.21%: the surer copy is under the limit.
+        ([(100, 100, 190, 190), (90, 90, 200, 200)], {"ad_mask_min_ratio": 0.01}, 1),
+        # Unchanged: both within the limits, the surer copy stays.
+        ([(200, 200, 800, 800), (230, 230, 730, 730)], {}, 0),
+        ([(200, 200, 800, 800), (230, 230, 730, 730)], {"ad_mask_max_ratio": 0.5}, 0),
+        # Both outside: nothing, and no word about an overlap.
+        ([(200, 200, 800, 800), (230, 230, 730, 730)], {"ad_mask_max_ratio": 0.1}, None),
+    ],
+)
+def test_a_detection_outside_the_area_limits_drops_no_other(boxes, limits, kept, capsys):
+    # A face found twice: the copy outside the area limits dropped the good
+    # one and was then taken out itself, so the face was not inpainted.
+    from adetailer.args import ADetailerArgs
+    from adetailer.common import PredictOutput
+
+    script = _class_prompt_script({"ad_drop_overlapping_detections": 0.5})
+    masks = []
+    for box in boxes:
+        mask = Image.new("L", (1000, 1000), 0)
+        mask.paste(255, box)
+        masks.append(mask)
+    pred = PredictOutput(
+        bboxes=[list(box) for box in boxes], masks=masks, confidences=[0.9, 0.8],
+        preview=Image.new("RGB", (1000, 1000)), class_names=["face", "face"],
+    )
+
+    result = script.pred_preprocessing(SimpleNamespace(), pred, ADetailerArgs(**limits))
+
+    left = [] if kept is None else [kept]
+    assert pred.bboxes == [list(boxes[i]) for i in left]
+    assert pred.confidences == [[0.9, 0.8][i] for i in left]
+    assert pred.class_names == ["face"] * len(left)
+    assert len(result) == len(left)
+    assert ("dropped 1 overlapping" in capsys.readouterr().out) is (kept == 0)
 
 
 def test_drop_overlapping_detections_is_an_option_off_by_default():
@@ -10115,6 +10157,61 @@ def test_a_sequential_class_id_uses_the_line_of_its_class_name(
     assert passes == expected
 
 
+@pytest.mark.parametrize(
+    ("classes", "class_prompts", "expected"),
+    [
+        # The line of the class "2" went to the pass of the class "1".
+        ("1,2,3", "2: five fingers\n3: green eyes",
+         [("1", "main"), ("2", "five fingers"), ("3", "green eyes")]),
+        # No class is named "0": still a class number, the one of "1".
+        ("0", "1: detailed skin\n2: five fingers", [("0", "detailed skin")]),
+    ],
+)
+def test_a_sequential_class_named_with_a_number_uses_its_own_line(
+    classes, class_prompts, expected, tmp_path, capsys
+):
+    from adetailer.args import ADetailerArgs
+    from adetailer.classes import get_model_class_names, resolve_class_ids
+
+    model = tmp_path / "num.pt"
+    model.write_bytes(b"x")
+    (tmp_path / "num.names.json").write_bytes(b'["1","2","3"]')
+    runtime = _load_runtime(
+        state=SimpleNamespace(interrupted=False, skipped=False),
+        copy=copy, re=re,
+        parse_csv=lambda text: text.split(","),
+        is_skip_img2img=lambda _p: False,
+        disable_safe_unpickle=nullcontext,
+        get_model_class_names=get_model_class_names,
+        resolve_class_ids=resolve_class_ids,
+    )
+    script = runtime.AfterDetailerScript()
+    script.save_image = lambda *_args, **_kwargs: None
+    script.get_ad_model = lambda _name: model
+    passes = []
+
+    def class_pass(_p, _pp, sub_args, **_kwargs):
+        passes.append((sub_args.ad_model_classes, sub_args.ad_prompt))
+        return True
+
+    script._postprocess_image_inner = class_pass  # each class's own pass
+    args = ADetailerArgs(
+        ad_model="num.pt", ad_prompt="main", ad_model_classes=classes,
+        ad_classes_sequential="," in classes, ad_class_prompts=class_prompts,
+    )
+    if "," not in classes:
+        # One class alone runs in a single pass: a second, unknown one makes
+        # the run sequential.
+        args = args.copy(update={
+            "ad_model_classes": f"{classes},nothing", "ad_classes_sequential": True,
+        })
+
+    assert runtime.AfterDetailerScript._postprocess_image_inner(
+        script, SimpleNamespace(), SimpleNamespace(image=Image.new("RGB", (8, 8))), args
+    )
+    assert passes == expected
+
+
 _COMMENTED_CLASS_LINES = [
     # What follows the "|" of a comment became the negative prompt.
     ("#", "face: a\nhand: five fingers # old: six | blurry", ("five fingers", "lowres")),
@@ -12848,6 +12945,48 @@ def test_a_detector_added_while_the_webui_runs_is_found(tmp_path, capsys):
     assert calls == [False]
     with pytest.raises(ValueError, match="not found"):
         runtime.AfterDetailerScript().get_ad_model("typo.pt")
+
+
+_EXTRA_FOLDERS = [
+    ("x|y", ("x", "y")),
+    ("x | y", ("x", "y")),
+    (" x |y ", ("x", "y")),
+    (" x\t", ("x",)),
+    # A space inside a name stays, and an empty entry is left to get_models.
+    ("my models | y | ", ("my models", "y", "")),
+    ("", ("",)),
+]
+
+
+@pytest.mark.parametrize(("setting", "folders"), _EXTRA_FOLDERS)
+def test_spaces_around_the_extra_folders_are_ignored(tmp_path, setting, folders):
+    # "D:/faces | E:/hands": neither folder was read, without a word.
+    get_models, _calls = _detector_folders([])
+    host = {
+        "get_models": get_models, "adetailer_dir": tmp_path,
+        "shared": SimpleNamespace(
+            opts=SimpleNamespace(data={"ad_extra_models_dir": setting})
+        ),
+    }
+    # At startup: the script's own lines.
+    names = ("extra_models_dirs", "model_mapping")
+    lines = [
+        node for node in ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in names
+    ]
+    assert len(lines) == 2
+    exec(
+        compile(ast.Module(body=lines, type_ignores=[]), str(_SCRIPT_PATH), "exec"),
+        {**host, "no_huggingface": True},
+    )
+    # And the 🔄.
+    runtime = _load_script(
+        functions={"refresh_model_mapping"}, assigns={"_XYZ_MODEL_LIST"},
+        model_mapping=OrderedDict(), get_model_class_names=lambda _path: [], **host,
+    )
+    runtime.refresh_model_mapping()
+
+    assert get_models.dirs == [(tmp_path, *folders)] * 2
 
 
 def test_a_detector_removed_while_the_webui_runs_leaves_the_list(tmp_path):

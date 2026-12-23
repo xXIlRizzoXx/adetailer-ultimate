@@ -1,3 +1,4 @@
+import json
 import re
 import sys
 from types import ModuleType, SimpleNamespace
@@ -315,6 +316,50 @@ def test_class_filter_takes_every_class_of_the_same_name(tmp_path, monkeypatch, 
     assert calls[0]["classes"] == [0, 2]
     assert include.class_names == ["hand", "hand"]
     assert exclude.class_names == ["face"]
+
+
+@pytest.mark.parametrize(
+    ("names", "picked", "found"),
+    [
+        (["1", "2", "3"], "1", "1"),
+        (["1", "2", "3"], "3", "3"),
+        (["0", "1", "10", "2"], "2", "2"),
+        (["0", "1", "10", "2"], "10", "10"),
+        # Unchanged: the class number of a detector with other names.
+        (["face", "hand", "eye"], "1", "hand"),
+    ],
+)
+def test_class_filter_of_a_detector_whose_classes_are_numbers(
+    tmp_path, monkeypatch, names, picked, found
+):
+    # "1" detected the class number 1, named "2" here; "3" every class; and
+    # the NOT filter left out both "1" and the class number 1.
+    model = tmp_path / "num.pt"
+    model.write_bytes(b"x")
+    (tmp_path / "num.names.json").write_text(json.dumps(names), encoding="utf-8")
+    module = ModuleType("ultralytics")
+
+    class YOLO:
+        def __init__(self, path):
+            self.names = dict(enumerate(names))
+
+        def __call__(self, image, **kwargs):
+            wanted = kwargs.get("classes")
+            cls = [float(c) for c in self.names if wanted is None or c in wanted]
+            return [_FakeResult(self.names, cls)]
+
+    module.YOLO = YOLO
+    monkeypatch.setitem(sys.modules, "ultralytics", module)
+    image = Image.new("RGB", (4, 4))
+    get_model_class_names.cache_clear()
+    try:
+        include = ultralytics_predict(str(model), image, classes=picked)
+        exclude = ultralytics_predict(str(model), image, exclude_classes=picked)
+    finally:
+        get_model_class_names.cache_clear()
+
+    assert include.class_names == [found]
+    assert exclude.class_names == [name for name in names if name != found]
 
 
 @pytest.mark.parametrize(

@@ -736,6 +736,31 @@ def test_a_sidecar_with_every_class_is_read_in_any_order(
     assert capsys.readouterr().out == ""
 
 
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        ('["1","2","3"]', {"1": [0], "2": [1], "3": [2], "0": [0]}),
+        # Digits in A-Z order, as a dataset's folders are listed.
+        ('["0","1","10","2"]', {"0": [0], "1": [1], "10": [2], "2": [3], "3": [3]}),
+        # Unchanged: names that are no numbers, or are their own number.
+        ('["face","hand","eye"]', {"1": [1], "2": [2]}),
+        ('["0","1","2"]', {"0": [0], "1": [1], "2": [2]}),
+    ],
+)
+def test_a_class_named_with_a_number_is_found_by_its_name(
+    tmp_path, monkeypatch, capsys, names, expected
+):
+    # The class "1" picked in the menu was read as the class number 1, which
+    # is another class of such a detector.
+    pt = tmp_path / "x.pt"
+    pt.write_bytes(b"x")
+    (tmp_path / "x.names.json").write_text(names, encoding="utf-8")
+    _fake_ultralytics(monkeypatch, _unreadable)
+
+    assert {t: resolve_class_ids(str(pt), [t]) for t in expected} == expected
+    assert capsys.readouterr().out == ""
+
+
 def test_classes_with_the_same_name_are_selected_together(tmp_path, monkeypatch, capsys):
     # "left hand" and "right hand" both renamed "hand": the filter took the
     # first one only, and "Hand" none, so every class was inpainted.

@@ -524,7 +524,6 @@ def ultralytics_predict(
                 i
                 for i, cid in enumerate(cls_ids)
                 if (names[cid] if 0 <= cid < len(names) else str(cid)) not in excluded
-                and str(cid) not in excluded
                 and cid not in excluded_ids
             ]
             if not keep:

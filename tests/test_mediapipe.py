@@ -346,6 +346,110 @@ def test_corrupt_model_asset_is_still_discarded_and_not_reported(
     assert "could not be loaded" not in capsys.readouterr().err
 
 
+def _broken_asset(monkeypatch, tmp_path, which):
+    """A saved model file large enough but damaged, read by the real
+    _ensure_model, without a connection: (file, one detection)."""
+    model_dir = tmp_path / "some user" / "adetailer" / "adetailer" / "_mediapipe_models"
+    model_dir.mkdir(parents=True)
+    _native_library_api(
+        monkeypatch, lambda signatures=(): object(), ValueError("corrupt model")
+    )
+    monkeypatch.setattr(detector, "_MODEL_DIR", model_dir)
+    monkeypatch.setattr(detector, "_DOWNLOAD_FAILED", set())
+    monkeypatch.setattr(detector, "_MISSING_SAID", {})
+    monkeypatch.setattr(detector, "_STUCK_SAID", set())
+    monkeypatch.setattr(detector, "_BROKEN_SAID", set(), raising=False)
+    asked = _fake_requests(monkeypatch, error=OSError("unreachable"))
+    asset, model = {
+        "detector": (detector._FACE_DETECTOR_ASSET, "mediapipe_face_short"),
+        "landmarker": (detector._FACE_LANDMARKER_ASSET, "mediapipe_face_mesh"),
+    }[which]
+    placed = model_dir / asset[0]
+    placed.write_bytes(b"x" * asset[2])
+    image = Image.new("RGB", (64, 64))
+
+    def detect():
+        assert mediapipe_predict(model, image).bboxes == []
+
+    return placed, detect, asked
+
+
+@pytest.mark.parametrize("which", ["detector", "landmarker"])
+def test_a_damaged_model_file_is_not_removed_in_silence(
+    monkeypatch, tmp_path, capsys, which
+):
+    # A file put by hand, damaged but as large as a real one: it was deleted
+    # without a line, and the image looked like one without a face.
+    placed, detect, asked = _broken_asset(monkeypatch, tmp_path, which)
+
+    detect()
+
+    captured = capsys.readouterr()
+    assert not placed.exists()
+    assert captured.err == (
+        f"[-] ADetailer: MediaPipe model file {placed.name!r} did not load"
+        " (damaged or incomplete), so it was removed. The next detection"
+        " downloads it again.\n"
+    )
+    assert captured.out == ""
+    assert asked == []
+    # The next one: the download, told as for any missing file.
+    detect()
+    captured = capsys.readouterr()
+    assert "trying to download MediaPipe model" in captured.out
+    assert "couldn't obtain MediaPipe model" in captured.err
+    assert "did not load" not in captured.err
+
+
+@pytest.mark.parametrize("which", ["detector", "landmarker"])
+def test_a_damaged_model_file_that_cannot_be_removed_is_told_once(
+    monkeypatch, tmp_path, capsys, which
+):
+    # Read-only or held by another program: every image looked like one
+    # without a face, for good, without a line.
+    placed, detect, asked = _broken_asset(monkeypatch, tmp_path, which)
+    state = _fake_webui_job(monkeypatch, "20260101100000")
+    locked = [True]
+    unlink = detector.Path.unlink
+
+    def no_unlink(self, *args, **kwargs):
+        if locked[0] and self.name == placed.name:
+            raise PermissionError(13, "Permission denied", str(self))
+        return unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(detector.Path, "unlink", no_unlink)
+    told = (
+        "[-] ADetailer: MediaPipe model file"
+        f" 'adetailer/adetailer/_mediapipe_models/{placed.name}' did not load"
+        " (damaged or incomplete) and could not be removed (read-only or in"
+        " use by another program). Remove or replace it manually to use this"
+        " detector.\n"
+    )
+
+    for n in range(3):
+        detect()
+        assert capsys.readouterr().err == (told if n == 0 else "")
+    # The next generation: the short reminder, once.
+    state.job_timestamp = "20260101100500"
+    for n in range(2):
+        detect()
+        err = capsys.readouterr().err
+        assert err.count("is still missing") == (1 if n == 0 else 0)
+        assert "did not load" not in err
+    assert placed.exists()
+    assert asked == []
+
+    # Taken out by hand, then another damaged copy: told anew.
+    locked[0] = False
+    placed.unlink()
+    detect()
+    capsys.readouterr()
+    placed.write_bytes(b"x" * 4_000_000)
+    locked[0] = True
+    detect()
+    assert capsys.readouterr().err == told
+
+
 class _ClampingFaceDetector:
     """A stub tasks FaceDetector for a 200x200 image and one face per entry of
     ``faces`` (true x, y, width, height, score). Like MediaPipe's, it clamps the

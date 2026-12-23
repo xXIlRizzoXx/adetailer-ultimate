@@ -191,6 +191,56 @@ def test_an_extra_folder_that_cannot_be_read_is_skipped(
     assert tmp_path.name not in err
 
 
+def _locked_scandir(monkeypatch, locked, error):
+    """os.scandir as the system answers it for a folder that may not be read."""
+    import os
+    from pathlib import Path
+
+    real = os.scandir
+
+    def scandir(path=".", *args):
+        if not isinstance(path, int) and Path(path) == locked:
+            raise type(error)(error.errno, error.strerror, str(path))
+        return real(path, *args)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+@pytest.mark.parametrize("locked_first", [False, True])
+@pytest.mark.parametrize(
+    "error",
+    [PermissionError(13, "Access is denied"), OSError(59, "Unexpected network error")],
+)
+def test_an_extra_folder_whose_content_cannot_be_listed_is_named(
+    tmp_path, monkeypatch, capsys, error, locked_first
+):
+    # No permission on the folder itself: is_dir() answers, and rglob() drops
+    # the error by itself, so its detectors were missing without a word.
+    good, locked = _two_detector_folders(tmp_path)
+    _locked_scandir(monkeypatch, locked, error)
+    dirs = (locked, good) if locked_first else (good, locked)
+
+    models = _model_list(monkeypatch, *dirs)
+
+    assert "good_detector.pt" in models
+    assert "locked_detector.pt" not in models
+    err = capsys.readouterr().err
+    assert err.count("[-] ADetailer:") == 1
+    assert f"the detector folder 'locked' cannot be read ({error.strerror})" in err
+    assert tmp_path.name not in err
+
+
+def test_a_subfolder_that_cannot_be_listed_keeps_the_other_detectors(
+    tmp_path, monkeypatch, capsys
+):
+    good, _locked = _two_detector_folders(tmp_path)
+    (good / "sub").mkdir()
+    _locked_scandir(monkeypatch, good / "sub", PermissionError(13, "Access is denied"))
+
+    assert "good_detector.pt" in _model_list(monkeypatch, good)
+    assert capsys.readouterr().err == ""
+
+
 def test_a_folder_that_fails_halfway_keeps_the_detectors_already_found(
     tmp_path, monkeypatch, capsys
 ):
@@ -2234,6 +2284,54 @@ def test_a_broken_link_to_the_models_folder_leaves_the_other_detectors(
     # The link is the user's: it is left as it was.
     assert link.is_symlink()
     assert not target.exists()
+
+
+@pytest.mark.parametrize("folder_too", [False, True])
+def test_a_models_folder_that_cannot_be_asked_does_not_stop_the_downloads(
+    tmp_path, monkeypatch, folder_too
+):
+    # models/adetailer of another user, or a link to a locked drive: whether
+    # it holds a file of the name to download cannot be told. The question
+    # raised, and ADetailer did not load. The model goes to the cache then.
+    from pathlib import Path
+
+    from adetailer import common
+
+    folder = tmp_path / "adetailer"
+    folder.mkdir()
+    asked = []
+
+    def download(_repo, file, **kwargs):
+        if kwargs.get("local_files_only"):
+            raise FileNotFoundError(file)
+        asked.append(kwargs)
+        return f"cache/{file}"
+
+    monkeypatch.setattr(common, "hf_hub_download", download)
+    monkeypatch.setattr(common, "_hub_offline", lambda: False)
+    monkeypatch.setattr(common, "describe_file", lambda *_: "1 MB")
+
+    def locked(name):
+        real = getattr(Path, name)
+
+        def ask(self, *args, **kwargs):
+            if folder in self.parents or (folder_too and self == folder):
+                raise PermissionError(13, "Access is denied", str(self))
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, name, ask)
+
+    for name in ("exists", "stat", "is_dir"):
+        locked(name)
+
+    common.safe_mkdir(folder)
+    models = common.get_models(folder, huggingface=True)
+
+    assert models["face_yolov8n.pt"] == "cache/face_yolov8n.pt"
+    assert len(models) == 11
+    assert len(asked) == 6
+    # Never saved over a file that cannot be seen.
+    assert not any("local_dir" in kwargs for kwargs in asked)
 
 
 def test_a_missing_models_folder_is_still_created_without_a_message(tmp_path, capsys):

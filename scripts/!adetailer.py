@@ -183,7 +183,7 @@ safe_mkdir(adetailer_dir)
 extra_models_dirs = shared.opts.data.get("ad_extra_models_dir", "")
 model_mapping = get_models(
     adetailer_dir,
-    *extra_models_dirs.split("|"),
+    *(d.strip() for d in extra_models_dirs.split("|")),
     huggingface=not no_huggingface,
 )
 # Reload UI runs this file again but keeps the adetailer package: drop the
@@ -221,7 +221,8 @@ def refresh_model_mapping() -> list[str]:
     """
     try:
         extra = shared.opts.data.get("ad_extra_models_dir", "")
-        fresh = get_models(adetailer_dir, *str(extra or "").split("|"), huggingface=False)
+        extra_dirs = (d.strip() for d in str(extra or "").split("|"))
+        fresh = get_models(adetailer_dir, *extra_dirs, huggingface=False)
     except Exception as e:  # noqa: BLE001 - never cost the caller its result
         print(f"[-] ADetailer: couldn't read the detector folders again ({e}).")
         return list(model_mapping)
@@ -2144,19 +2145,27 @@ def _image_stitch():
     return None
 
 
+def _loaded_model_key():
+    """What Forge Neo compares to tell whether the model loaded is the one
+    wanted, or None."""
+    data = getattr(sys.modules.get("modules.sd_models"), "model_data", None)
+    return getattr(data, "forge_hash", None)
+
+
 def _save_stitched_references(p, model) -> None:
     """Forge Neo: Image Stitch encodes its reference pictures into the model
     loaded, once, and again only when its own list of choices changes. A pass
     that loads another model (a tab's own checkpoint, VAE or text encoder)
     makes the WebUI load the main one again without them, and Image Stitch
-    does not notice. Kept on `p` for _restore_stitched_references, with what
-    Image Stitch remembers. Not on the other WebUIs."""
+    does not notice. Kept on `p` for _restore_stitched_references and
+    _stitched_references_in_pass, with what Image Stitch remembers and which
+    model they are for. Not on the other WebUIs."""
     try:
         latents = getattr(model, "ref_latents", None)
         p._ad_stitched = None
         if isinstance(latents, list) and latents:
             remembered = getattr(_image_stitch(), "cached_parameters", None)
-            p._ad_stitched = (list(latents), remembered)
+            p._ad_stitched = (list(latents), remembered, _loaded_model_key())
     except Exception:  # noqa: BLE001
         pass
 
@@ -2174,6 +2183,42 @@ def _restore_stitched_references(p) -> None:
             stitch.cached_parameters = saved[1]
     except Exception:  # noqa: BLE001
         pass
+
+
+def _stitched_references_in_pass(p, p2):
+    """The same for a later pass on the same image, or on the next one of
+    Batch size, by a tab without a model of its own: the main model is loaded
+    again inside process_images(p2), so its pictures go back between that and
+    the prompts, when the host calls p2.setup_conds(). Only into the model
+    they were encoded for. Returns what takes the hook off `p2`, which is used
+    again for the next region, or None when nothing was needed."""
+    try:
+        saved = getattr(p, "_ad_stitched", None)
+        if not saved or not saved[2] or not getattr(p, "_ad_model_changed", False):
+            return None
+        host = p2.setup_conds
+        own = vars(p2).get("setup_conds")  # another extension's
+
+        def setup_conds(*args, **kwargs):
+            try:
+                model = _pass_model()
+                latents = getattr(model, "ref_latents", None)
+                if latents == [] and _loaded_model_key() == saved[2]:
+                    model.ref_latents = list(saved[0])
+            except Exception:  # noqa: BLE001 — without them, as before
+                pass
+            return host(*args, **kwargs)
+
+        def undo():
+            if own is None:
+                vars(p2).pop("setup_conds", None)
+            else:
+                p2.setup_conds = own
+
+        p2.setup_conds = setup_conds
+        return undo
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _forget_stitched_references() -> None:
@@ -3753,9 +3798,14 @@ class AfterDetailerScript(scripts.Script):
                 f"{args.ad_inpaint_indices!a} has no usable number, so every "
                 f"detection is inpainted.\n"
             )
+        pred = filter_by_ratio(
+            pred, low=args.ad_mask_min_ratio, high=args.ad_mask_max_ratio
+        )
         # The same region found twice (e.g. one face reported by two
         # overlapping boxes) is inpainted once. After the index filter, so the
-        # numbers on the Detection preview still match; off (0) by default.
+        # numbers on the Detection preview still match, and after the area
+        # limits: a box they take out must not drop the good one first. Off
+        # (0) by default.
         try:
             max_overlap = float(opts.data.get("ad_drop_overlapping_detections", 0) or 0)
         except (TypeError, ValueError):
@@ -3767,9 +3817,6 @@ class AfterDetailerScript(scripts.Script):
                 f"[-] ADetailer: dropped {_n_kept - len(pred.bboxes)} "
                 f"overlapping detection(s) of the same region.\n"
             )
-        pred = filter_by_ratio(
-            pred, low=args.ad_mask_min_ratio, high=args.ad_mask_max_ratio
-        )
         pred = filter_k_by(pred, k=args.ad_mask_k, by=args.ad_mask_filter_method)
         pred = self.sort_bboxes(pred)
         # With the host's "Whole picture" only the detections in the painted area
@@ -5224,6 +5271,7 @@ class AfterDetailerScript(scripts.Script):
                         entry is None
                         and _names
                         and cls.isdecimal()
+                        and cls not in _names
                         and int(cls) < len(_names)
                     ):
                         # A class id (API, pasted parameters, a preset): its
@@ -5686,15 +5734,19 @@ class AfterDetailerScript(scripts.Script):
             waiting = getattr(pass_model, "ini_latent", None)
             if not getattr(p, "_ad_model_changed", False):
                 _save_stitched_references(p, pass_model)
-            # The model that drew the picture: the first one of the batch.
+            # Read by before_process_batch(); here for a pass outside a job
+            # or a WebUI that never calls it.
             if getattr(p, "_ad_main_distilled", None) is None:
                 p._ad_main_distilled = getattr(pass_model, "use_distilled_cfg_scale", None)
             # For before_process_batch().
             p._ad_pass_ran = True
+            stitched_undo = _stitched_references_in_pass(p, p2)
             try:
                 try:
                     processed = process_images(p2)
                 finally:
+                    if stitched_undo is not None:
+                        stitched_undo()
                     _anima_reference_restore(anima_reference)
                     _restore_references(references)
                     _drop_waiting_crop(waiting)
@@ -5916,8 +5968,10 @@ class AfterDetailerScript(scripts.Script):
         # takes them out for the image itself.
         start_resolved_prompts(p)
         _drop_distilled_cfg(self, getattr(p, "extra_generation_params", None))
-        if getattr(p, "_ad_main_distilled", None) is not None:
-            p._ad_main_distilled = None
+        # The main model, loaded just now: at the first pass the checkpoint of
+        # the hires fix can still be the one loaded.
+        if p is not None:
+            p._ad_main_distilled = getattr(_pass_model(), "use_distilled_cfg_scale", None)
         # The passes of the batch before may have changed what the WebUI keeps
         # for the whole job, or made it load the main model again just now.
         # Not for the first batch: the Batch tab of img2img uses `p` again.
