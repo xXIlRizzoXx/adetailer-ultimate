@@ -4486,6 +4486,119 @@ def test_cancelling_the_settings_reset_does_not_return_a_value():
     assert "location.reload()" in js
 
 
+class _ResetOpts:
+    """shared.opts as the settings reset uses it. Unlike the WebUI's, `set`
+    takes the "do_not_save" rows too, so that a missing skip shows."""
+
+    def __init__(self, options, *, broken=(), save_error=None):
+        self.data_labels = {
+            key: SimpleNamespace(section=section, default=default, **extra)
+            for key, (section, default, _, extra) in options.items()
+        }
+        self.data = {key: value for key, (_, _, value, _) in options.items()}
+        self.broken = broken
+        self.save_error = save_error
+        self.calls = []
+
+    def set(self, key, value, is_api=False, run_callbacks=True):
+        if key in self.broken:
+            raise RuntimeError("not allowed")
+        self.calls.append((key, value, run_callbacks))
+        self.data[key] = value
+        return True
+
+    def save(self, filename):
+        self.calls.append(("save", filename, dict(self.data)))
+        if self.save_error is not None:
+            raise self.save_error
+
+
+def _reset_options():
+    ours = ("ADetailer", "ADetailer")
+    # key: (section, default, value now, the rest of the OptionInfo)
+    return {
+        "ad_max_models": (ours, 4, 9, {}),
+        "ad_only_selected_scripts": (ours, True, True, {}),
+        "ad_bbox_sortby": (ours, "None", "Area (large to small)", {}),
+        "ad_reset_button": (ours, "", "pressed", {"do_not_save": True}),
+        # Options of the WebUI and of other extensions, all changed.
+        "sd_model_checkpoint": (("sd", "Stable Diffusion"), None, "a.safetensors", {}),
+        "outdir_samples": (("saving-paths", "Paths for saving"), "", "pictures", {}),
+        "other_extension": (("ADetailer2", "ADetailer"), 1, 2, {}),
+        "no_section": (None, 1, 2, {}),
+        "empty_section": ((None, None), 1, 2, {}),
+    }
+
+
+def _run_settings_reset(opts):
+    runtime = _load_script(
+        functions={"_reset_adetailer_settings"},
+        shared=SimpleNamespace(opts=opts, config_filename="config.json"),
+    )
+    return runtime._reset_adetailer_settings()
+
+
+def test_settings_reset_touches_only_the_adetailer_options():
+    # The reset cannot be undone and is saved at once: without the check of
+    # the section it would reset the whole WebUI.
+    options = _reset_options()
+    opts = _ResetOpts(options)
+
+    said = _run_settings_reset(opts)
+
+    after = {key: value for key, (_, _, value, _) in options.items()}
+    after.update(ad_max_models=4, ad_bbox_sortby="None")
+    assert opts.data == after
+    # The changed ones only, without their callbacks, then one save of all.
+    assert opts.calls == [
+        ("ad_max_models", 4, False),
+        ("ad_bbox_sortby", "None", False),
+        ("save", "config.json", after),
+    ]
+    assert said == "Reset 2 option(s) to defaults."
+
+
+def test_settings_reset_goes_on_after_an_option_that_cannot_be_set(capsys):
+    opts = _ResetOpts(_reset_options(), broken={"ad_max_models"})
+
+    assert _run_settings_reset(opts) == "Reset 1 option(s) to defaults."
+    assert [call[0] for call in opts.calls] == ["ad_bbox_sortby", "save"]
+    assert "skipped 'ad_max_models' (not allowed)" in capsys.readouterr().out
+
+
+def test_settings_reset_says_when_the_settings_file_is_not_saved(capsys):
+    opts = _ResetOpts(_reset_options(), save_error=OSError("disk full"))
+
+    said = _run_settings_reset(opts)
+
+    assert "save failed" in said
+    assert "disk full" in said
+    assert "save failed (disk full)" in capsys.readouterr().out
+
+
+def test_settings_reset_looks_for_the_section_of_the_settings_page():
+    # Renamed in one place only, the button would reset nothing.
+    tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"))
+    page = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "on_ui_settings"
+    )
+    section = next(
+        node.value for node in page.body
+        if isinstance(node, ast.Assign) and node.targets[0].id == "section"
+    )
+    assert ast.literal_eval(section.elts[0]) == "ADetailer"
+    options = [
+        node for node in ast.walk(page)
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "OptionInfo"
+    ]
+    assert options
+    for option in options:
+        used = {kw.arg: kw.value for kw in option.keywords}["section"]
+        assert isinstance(used, ast.Name)
+        assert used.id == "section"
+
+
 def test_readme_sequential_note_matches_mediapipe_face_features():
     from adetailer.args import ADetailerArgs
     from adetailer.classes import MEDIAPIPE_FACE_FEATURES_MODEL, parse_csv
@@ -24341,3 +24454,28 @@ def test_strict_bbox_size_with_a_checkpoint_it_cannot_read_looks_at_the_model_lo
     assert _strict_sizes(tmp_path, **run) == [512, 1024]
     # A WebUI without the list of checkpoints: never an error.
     assert _strict_sizes(tmp_path, **{**run, "tabs": ["sdxl"]}, known=False) == [512, 1024]
+
+
+def test_docs_say_where_the_folder_of_a_same_name_detector_shows():
+    # They promised that the console line never shows the name of the home
+    # folder: true of the paths, not of the menu name next to them, which is
+    # also saved in the pictures (tests/test_common.py,
+    # test_same_name_menu_entry_keeps_the_name_of_its_folder).
+    told = []
+    for name, text in _public_docs().items():
+        assert "never shows the name of your home folder" not in text, name
+        entries = [
+            line for line in text.splitlines()
+            if line.lstrip("-🟢 ").startswith(
+                "**Detectors with the same file name in different folders"
+            )
+        ]
+        assert len(entries) == 1, name
+        start = entries[0].index("In these paths your home folder")
+        told.append(entries[0][start : entries[0].index("The folders are read in")])
+    readme, changelog = told
+    assert readme == changelog
+    assert 'your home folder is written as "~"' in readme
+    assert "the name of the extra folder for a file at its top" in readme
+    assert "in the image parameters and in presets" in readme
+    assert "your user name can show there" in readme

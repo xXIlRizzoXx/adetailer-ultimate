@@ -1911,6 +1911,43 @@ def test_same_name_line_never_names_the_home_folder(tmp_path, monkeypatch, capsy
     assert str(tmp_path) not in err
 
 
+@pytest.mark.parametrize(
+    ("extra", "file", "label", "line"),
+    [
+        # The home folder itself, a folder above it, one with its name on
+        # another disk, and a subfolder with its name.
+        ("Users/some_user", "hand.pt", "some_user", "~/hand.pt"),
+        ("Users", "some_user/hand.pt", "some_user", "~/hand.pt"),
+        ("disk/some_user", "hand.pt", "some_user", "some_user/hand.pt"),
+        ("disk/det", "some_user/hand.pt", "some_user", "det/some_user/hand.pt"),
+        # The ways out that the README gives.
+        ("Users/some_user", "det/hand.pt", "det", "~/det/hand.pt"),
+        ("disk/some_user/det", "hand.pt", "det", "det/hand.pt"),
+    ],
+)
+def test_same_name_menu_entry_keeps_the_name_of_its_folder(
+    tmp_path, monkeypatch, capsys, extra, file, label, line
+):
+    # The menu entry is what presets, remembered settings, pictures and API
+    # requests hold: with another text in the brackets, also to hide the name
+    # of the home folder, they would not find the detector any more. The
+    # README and the CHANGELOG say where that name shows.
+    import adetailer.common as common
+    from adetailer.args import ADetailerArgs
+
+    monkeypatch.setattr(common, "_DUPLICATES_SAID", {}, raising=False)
+    _home_is(monkeypatch, tmp_path / "Users" / "some_user")
+    main = _put(tmp_path / "webui" / "models" / "adetailer" / "hand.pt")
+    other = _put(tmp_path / extra / file)
+
+    models = _model_dict(monkeypatch, main.parent, tmp_path / extra)
+
+    name = f"hand.pt ({label})"
+    assert models == {"hand.pt": str(main), name: str(other)}
+    assert f"; {line} is listed as '{name}'." in capsys.readouterr().err
+    assert ADetailerArgs(ad_model=name).extra_params("")["ADetailer model"] == name
+
+
 def test_short_paths_never_show_the_home_folder_or_what_is_above_it(
     tmp_path, monkeypatch
 ):
