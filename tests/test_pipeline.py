@@ -26010,3 +26010,161 @@ def test_the_readme_says_not_to_put_a_comma_in_a_class_name(tmp_path, capsys):
     assert picked(["eyes, open", "eyes, closed"], "eyes, closed") == []
     assert "class not found" in capsys.readouterr().out
     assert picked(["left hand", "right hand"], "left hand") == [0]
+
+
+# What only the WebUI calls: API routes, start option, X/Y/Z axes, text encoders.
+
+
+def test_the_script_registers_its_callbacks_with_the_webui():
+    # The tests below call the functions themselves: without these lines the
+    # WebUI never would.
+    tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"))
+    registered = [ast.unparse(node) for node in tree.body if isinstance(node, ast.Expr)]
+    assert registered.count("script_callbacks.on_app_started(add_api_endpoints)") == 1
+    assert registered.count("script_callbacks.on_before_ui(on_before_ui)") == 1
+
+
+def _old_schema():
+    raise AssertionError("deprecated in Pydantic 2")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        None,  # the real settings, with the Pydantic installed here
+        SimpleNamespace(schema=lambda: {"properties": {"ad_model": {}}}),
+        SimpleNamespace(
+            model_json_schema=lambda: {"properties": {"ad_model": {}}}, schema=_old_schema,
+        ),
+    ],
+    ids=["real", "pydantic1", "pydantic2"],
+)
+def test_the_api_routes_answer(args):
+    import asyncio
+
+    from adetailer.args import ADetailerArgs
+
+    routes = {}
+    # app.get(path) is a decorator: it gives the function back.
+    app = SimpleNamespace(get=lambda path: lambda func: routes.setdefault(path, func))
+    runtime = _load_script(
+        functions={"add_api_endpoints"}, __version__="1.2.3",
+        ADetailerArgs=args or ADetailerArgs,
+        model_mapping={"face.pt": "/models/face.pt", "hand.pt": "/models/hand.pt"},
+    )
+    runtime.add_api_endpoints(None, app)
+
+    answers = {path: asyncio.run(func()) for path, func in routes.items()}
+    assert "ad_model" in answers.pop("/adetailer/v1/schema")["properties"]
+    assert answers == {
+        "/adetailer/v1/version": {"version": "1.2.3"},
+        "/adetailer/v1/ad_model": {"ad_model": ["face.pt", "hand.pt"]},
+    }
+
+
+@pytest.mark.parametrize("neo", [True, False])
+def test_preload_adds_the_no_huggingface_option(monkeypatch, neo):
+    import argparse
+    import runpy
+
+    # Never the WebUI's own module: preload() takes an entry out of its table.
+    table = {"ADetailer": "https://example.com/other", "Other": "https://example.com"}
+    config = ModuleType("modules_forge.config")
+    config.prefer_official_extensions = table
+    monkeypatch.setitem(sys.modules, "modules_forge", ModuleType("modules_forge"))
+    # None makes the import fail, as on a WebUI without the module.
+    monkeypatch.setitem(sys.modules, "modules_forge.config", config if neo else None)
+
+    preload = runpy.run_path(str(_SCRIPT_PATH.parents[1] / "preload.py"))["preload"]
+    parser = argparse.ArgumentParser()
+    # Twice, as with another ADetailer installed next to this one (issue #1).
+    preload(parser)
+    preload(parser)
+    assert list(table) == (["Other"] if neo else ["ADetailer", "Other"])
+
+    # The WebUI stops at an option it does not know, and the script reads the
+    # value under the name that argparse gives it.
+    for argv, expected in ((["--ad-no-huggingface"], True), ([], False)):
+        runtime = _load_script(assigns={"no_huggingface"}, cmd_opts=parser.parse_args(argv))
+        assert runtime.no_huggingface is expected
+
+
+def test_before_ui_adds_the_xyz_axes(capsys):
+    calls = []
+    _load_script(
+        functions={"on_before_ui"}, make_axis_on_xyz_grid=lambda: calls.append("axes")
+    ).on_before_ui()
+    assert calls == ["axes"]
+    assert capsys.readouterr().err == ""
+
+
+def test_before_ui_goes_on_when_the_xyz_axes_fail(capsys):
+    import traceback
+
+    def broken():
+        raise RuntimeError("no grid here")
+
+    _load_script(
+        functions={"on_before_ui"}, make_axis_on_xyz_grid=broken, traceback=traceback
+    ).on_before_ui()
+    err = capsys.readouterr().err
+    assert "[-] ADetailer: xyz_grid error:" in err
+    assert "RuntimeError: no grid here" in err
+
+
+def _text_encoders(monkeypatch, tmp_path, module_list):
+    """What the menu lists. ``module_list``: Forge's, or None outside Forge."""
+    entry = None
+    if module_list is not None:
+        entry = ModuleType("modules_forge.main_entry")
+        entry.module_list = module_list
+    forge = ModuleType("modules_forge")
+    forge.main_entry = entry
+    monkeypatch.setitem(sys.modules, "modules_forge", forge)
+    monkeypatch.setitem(sys.modules, "modules_forge.main_entry", entry)
+    return _load_script(
+        functions={"_get_forge_text_encoders"},
+        paths=SimpleNamespace(models_path=str(tmp_path)),
+    )._get_forge_text_encoders()
+
+
+def test_text_encoders_come_from_the_module_list_of_forge(tmp_path, monkeypatch):
+    # The list has the VAEs too. The folder is not read then.
+    folder = tmp_path / "text_encoder"
+    folder.mkdir()
+    (folder / "only_in_the_folder.safetensors").touch()
+    assert _text_encoders(monkeypatch, tmp_path, {
+        "ae.safetensors": r"C:\webui\models\VAE\ae.safetensors",
+        "t5.safetensors": r"C:\webui\models\text_encoder\t5.safetensors",
+        "clip_l.safetensors": "/webui/models/text_encoder/clip_l.safetensors",
+        "vae.safetensors": "/webui/models/VAE/vae.safetensors",
+    }) == ["t5.safetensors", "clip_l.safetensors"]
+
+
+@pytest.mark.parametrize("module_list", [None, {}, ["t5.safetensors"]])
+def test_text_encoders_come_from_the_folder_without_the_list(
+    tmp_path, monkeypatch, module_list
+):
+    assert _text_encoders(monkeypatch, tmp_path, module_list) == []
+    folder = tmp_path / "text_encoder"
+    folder.mkdir()
+    for name in ("t5.gguf", "clip_l.SafeTensors", "notes.txt", "b.pt", "c.ckpt", "d.bin"):
+        (folder / name).touch()
+    assert _text_encoders(monkeypatch, tmp_path, module_list) == [
+        "b.pt", "c.ckpt", "clip_l.SafeTensors", "d.bin", "t5.gguf",
+    ]
+
+
+def test_the_panel_gets_the_text_encoders():
+    (ui,) = [
+        node for node in ast.walk(ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8")))
+        if isinstance(node, ast.FunctionDef) and node.name == "ui"
+    ]
+    (info,) = [
+        node for node in ast.walk(ui)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "WebuiInfo"
+    ]
+    (given,) = [k.value for k in info.keywords if k.arg == "text_encoders_list"]
+    assert f"{ast.unparse(given)} = _get_forge_text_encoders()" in [
+        ast.unparse(node) for node in ui.body
+    ]
