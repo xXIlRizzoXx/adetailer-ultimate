@@ -24003,6 +24003,15 @@ def _forge_data(loaded="main", wanted="main"):
     return SimpleNamespace(sd_models=SimpleNamespace(model_data=data))
 
 
+def _a1111_data(model=None):
+    """modules.sd_models.model_data of AUTOMATIC1111: it exists, with nothing
+    of Forge's in it."""
+    data = SimpleNamespace(
+        sd_model=model, loaded_sd_models=[model], was_loaded_at_least_once=True
+    )
+    return SimpleNamespace(sd_models=SimpleNamespace(model_data=data))
+
+
 def _vae_helpers(modules=None):
     host = {} if modules is None else {"modules": modules}
     return _load_script(
@@ -24015,7 +24024,7 @@ def _vae_helpers(modules=None):
 @pytest.mark.parametrize(
     ("model", "overrides", "multiple"),
     [
-        (None, {}, 8),  # AUTOMATIC1111 and reForge: no Forge VAE
+        (None, {}, 8),  # no model, and no modules.sd_models to read
         ("plain", {}, 8),
         ("sdxl", {}, 8),
         ("flux2", {}, 16),
@@ -24333,6 +24342,35 @@ def test_fix_p2_whole_picture_keeps_the_size_unless_the_vae_needs_16(
     )
 
     assert (p2.width, p2.height) == size
+
+
+@pytest.mark.parametrize("only_masked", [True, False])
+@pytest.mark.parametrize("overrides", [{}, {"sd_model_checkpoint": "other"}])
+def test_the_vae_multiple_changes_nothing_on_automatic1111(only_masked, overrides, capsys):
+    from adetailer.args import ADetailerArgs
+
+    model = SimpleNamespace()  # no forge_objects
+    modules = _a1111_data(model)
+    p2 = SimpleNamespace(
+        width=1000, height=1000, denoising_strength=0.3, sd_model=model,
+        override_settings=overrides,
+    )
+    helpers = _vae_helpers(modules)
+    assert helpers._forge_other_model_pending() is None
+    assert helpers._vae_size_multiple(p2) == 8
+
+    args = ADetailerArgs(
+        ad_model="face_yolov8n.pt", ad_inpaint_only_masked=only_masked,
+        ad_use_inpaint_width_height=True, ad_inpaint_width=1000, ad_inpaint_height=1000,
+    )
+    outer = SimpleNamespace(seed=1, subseed=1, all_seeds=[1], all_subseeds=[1])
+    _fix_p2_runtime(modules).AfterDetailerScript().fix_p2(
+        outer, p2, SimpleNamespace(image=Image.new("RGB", (1000, 1000))), args,
+        SimpleNamespace(bboxes=[[300, 100, 600, 500]]), 0,
+    )
+
+    assert (p2.width, p2.height) == (1000, 1000)
+    assert "multiples of" not in capsys.readouterr().out
 
 
 def test_fix_p2_fits_the_scaled_size_under_the_max_inpaint_size_to_16():
