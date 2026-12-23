@@ -368,3 +368,72 @@ def test_ui_tabs_callback_survives_a_failure(capsys):
     assert _on_ui_tabs({"ad_enable_at_startup": "Both"}, boom)() == []
     err = capsys.readouterr().err
     assert "Enable ADetailer at startup" in err
+
+
+def _guide_builder(monkeypatch, build):
+    # on_ui_tabs imports it from the panel's module, which needs Gradio.
+    monkeypatch.setitem(
+        sys.modules, "aaaaaa.ui", SimpleNamespace(build_guide_blocks=build)
+    )
+
+
+def test_the_guide_setting_adds_the_guide_tab(monkeypatch):
+    blocks = object()
+    _guide_builder(monkeypatch, lambda: blocks)
+
+    for off in ({}, {"ad_show_guide_tab": False}):
+        assert _on_ui_tabs(off, lambda _choice: None)() == []
+    tabs = _on_ui_tabs({"ad_show_guide_tab": True}, lambda _choice: None)()
+
+    # The WebUI names the tab "tab_" + this id, the one that the link in the
+    # panel's title looks for (tests/test_frontend.py runs it).
+    assert tabs == [(blocks, "ADetailer Guide", "adetailer_guide")]
+
+
+def test_a_guide_that_cannot_be_built_adds_no_tab_and_says_so(monkeypatch, capsys):
+    def boom():
+        raise RuntimeError("broken")
+
+    _guide_builder(monkeypatch, boom)
+
+    assert _on_ui_tabs({"ad_show_guide_tab": True}, lambda _choice: None)() == []
+    assert "couldn't build the Guide tab (broken)" in capsys.readouterr().err
+
+
+def test_the_guide_tab_holds_a_closed_part_for_each_topic():
+    # build_guide_blocks itself, on a stand-in for Gradio.
+    made = []
+
+    class Part:
+        def __init__(self, kind, *args, **kwargs):
+            self.kind, self.args, self.kwargs = kind, args, kwargs
+            made.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    gr = SimpleNamespace(**{
+        kind: lambda *args, _kind=kind, **kwargs: Part(_kind, *args, **kwargs)
+        for kind in ("Blocks", "Column", "Accordion", "Markdown")
+    })
+    ui = _load(
+        _UI_PATH, functions=("build_guide_blocks",),
+        assigns=("_GUIDE_INTRO_MD", "_GUIDE_SECTIONS"), gr=gr,
+    )
+
+    blocks = ui.build_guide_blocks()
+
+    assert blocks is made[0]
+    assert blocks.kind == "Blocks"
+    topics = [title for title, _body in ui._GUIDE_SECTIONS]
+    parts = [part for part in made if part.kind == "Accordion"]
+    assert len(topics) > 5
+    assert [part.args[0] for part in parts] == topics
+    assert [part.kwargs["open"] for part in parts] == [True] + [False] * (len(topics) - 1)
+    intro, contents, *texts = [part.args[0] for part in made if part.kind == "Markdown"]
+    assert intro == ui._GUIDE_INTRO_MD
+    assert contents.splitlines()[1:] == [f"1. {title}" for title in topics]
+    assert texts == [body.strip() for _title, body in ui._GUIDE_SECTIONS]

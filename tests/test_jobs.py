@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import html
 import io
 import json
 import sys
@@ -713,9 +714,38 @@ def test_wired_folder_runs_without_hide_ui_dir_config(
     assert len(gallery) == 1
     assert status.startswith("✅ Batch done — 1 image(s): 1 detailed")
     missing = tmp_path / "missing"
-    assert callback(None, str(missing), False, True, *tab) == (
-        None, f"⚠️ Folder not found: {missing}",
-    )
+    gallery, status = callback(None, str(missing), False, True, *tab)
+    assert gallery is None
+    assert html.unescape(status) == f"⚠️ Folder not found: {missing}"
+
+
+@pytest.mark.parametrize("problem", ["missing", "invalid", "unreadable"])
+def test_a_folder_named_in_the_status_is_shown_as_typed(host, monkeypatch, problem):
+    # The status is Markdown: the folder "pics\\_export" was shown as
+    # "pics_export", another path than the one typed.
+    folder = "pics\\_export\\(old)"
+    error = OSError(13, "Access is denied", folder)
+
+    def is_dir(_self):
+        if problem == "invalid":
+            raise ValueError
+        return problem == "unreadable"
+
+    def iterdir(_self):
+        raise error
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    callback = _wired_apply(monkeypatch, SimpleNamespace())
+    tab = ("face.pt", "", "", False, 0.3, "face.pt")
+    gallery, status = callback(None, folder, False, True, *tab)
+    assert gallery is None
+    assert "\\" not in status
+    assert html.unescape(status) == {
+        "missing": f"⚠️ Folder not found: {folder}",
+        "invalid": f"⚠️ Invalid folder path: {folder}",
+        "unreadable": f"⚠️ Couldn't read the folder: {error}",
+    }[problem]
 
 
 def _wired_preview(monkeypatch, predict, script=None, **extra):

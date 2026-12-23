@@ -2,6 +2,7 @@
 
 import ast
 import gc
+import html
 import sys
 import tempfile
 import weakref
@@ -151,6 +152,41 @@ def test_plain_paste_still_changes_only_this_tab(callbacks):
     assert pasted["ad_model"]["value"] == "faces.pt"
     for t in (0, 1):
         assert all(u == {} for u in _paste_tab(result, t, tabs, tabs))
+
+
+def test_copy_then_paste_carries_every_setting_of_the_tab(callbacks):
+    # The Copy button itself: the other tests write the clipboard by hand.
+    tabs = 3
+    all_widgets = [widgets() for _ in range(tabs)]
+    copy_buttons = [Component() for _ in range(tabs)]
+    paste_buttons = [Component() for _ in range(tabs)]
+    clipboard = Component()
+    callbacks["_wire_copy_paste"](
+        all_widgets, copy_buttons, paste_buttons, clipboard, tabs,
+        {"faces.pt": "faces.pt"},
+    )
+    attrs = callbacks["_copyable_attrs"]()
+    for tab, button in enumerate(copy_buttons):
+        assert button.inputs == [getattr(all_widgets[tab], a) for a in attrs]
+        assert button.outputs == [clipboard, *paste_buttons]
+
+    # A different value for each setting, so a swapped pair would show. The
+    # detector and its classes go through the class menu: values it knows.
+    copied = {attr: f"value of {attr}" for attr in attrs}
+    copied.update(
+        ad_model="faces.pt", ad_model_classes="hand", ad_model_classes_exclude=False,
+        ad_model_classes_excluded="",
+    )
+    clip, *labels = copy_buttons[0].callback(*copied.values())
+
+    assert clip == (0, list(copied.values()))
+    from_first = {"value": "\U0001F4E5 Paste from 1st tab", "interactive": True}
+    assert labels == [
+        {"value": "\U0001F4E5 Paste settings", "interactive": False}, from_first, from_first
+    ]
+    *pasted, classes = _paste_tab(paste_buttons[1].callback(clip), 1, tabs)
+    assert {a: update["value"] for a, update in zip(attrs, pasted)} == copied
+    assert classes["value"] == ["hand"]
 
 
 def test_swap_exchanges_the_two_tabs_and_empties_the_clipboard(callbacks):
@@ -2456,7 +2492,7 @@ def test_the_preview_shows_a_preset_with_values_of_another_type(
     monkeypatch.setattr("adetailer.presets.get_preset", lambda _name: dict(preset))
     preview = callbacks["_format_preset_preview"]("saved")
     assert preview["visible"] is True
-    assert shown in preview["value"]
+    assert shown in html.unescape(preview["value"])
 
 
 def test_load_does_not_take_another_file_of_the_same_name(callbacks):
@@ -3481,7 +3517,8 @@ def test_preset_preview_says_nothing_of_an_unclosed_prompt_token(callbacks, monk
     disk = {"eyes": {"ad_prompt": "close-up, [PROMPT=eyes", "ad_negative_prompt": ""}}
     monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
     value = callbacks["_format_preset_preview"]("eyes")["value"]
-    assert "close-up, [PROMPT=eyes" in value
+    assert "close-up, [PROMPT=eyes" in html.unescape(value)
+    assert "`" not in value
     assert "will be expanded" not in value
 
 
@@ -3510,7 +3547,8 @@ def test_preset_preview_shows_the_class_of_a_class_prompt_as_text(callbacks, mon
     disk = {"eyes": {"ad_class_prompts": "<img src=x>:blue eyes\n![a](b):red eyes"}}
     monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
     value = callbacks["_format_preset_preview"]("eyes")["value"]
-    assert "- **Class-specific prompts:** &lt;img src=x&gt;, !\\[a](b)" in value
+    assert "![" not in value and "<" not in value
+    assert "- **Class-specific prompts:** <img src=x>, ![a](b)" in html.unescape(value)
 
 
 def test_preset_preview_shows_the_name_of_a_preset_as_text(callbacks, monkeypatch):
@@ -3530,7 +3568,8 @@ def test_preset_preview_keeps_the_text_of_an_ordinary_preset(callbacks, monkeypa
     monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
     assert callbacks["_format_preset_preview"]("eyes")["value"].splitlines() == [
         "**Preview — eyes**",
-        "- **Detector:** face_yolov8n.pt",
+        # "_" is written as its character reference, which shows as "_".
+        "- **Detector:** face&#95;yolov8n.pt",
         "- **Classes (include):** face,hand",
         # Shown as typed (the preview dropped the LoRA's angle brackets).
         "- **Prompt:** `[SEP]` detailed eyes, &lt;lora:eyes:0.8&gt;!",
@@ -3545,8 +3584,81 @@ def test_preset_preview_shows_a_token_with_a_lora_as_typed(callbacks, monkeypatc
     disk = {"eyes": {"ad_prompt": "[PROMPT=<lora:eyes:1>], [PROMPT=hair]"}}
     monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
     value = callbacks["_format_preset_preview"]("eyes")["value"]
-    assert "- **Prompt:** [PROMPT=&lt;lora:eyes:1&gt;], `[PROMPT=hair]`\n" in value
+    assert "&lt;lora:eyes:1&gt;" in value
+    assert (
+        "- **Prompt:** [PROMPT=<lora:eyes:1>], `[PROMPT=hair]`\n" in html.unescape(value)
+    )
     assert "tokens will be expanded" in value
+
+
+# What a prompt can hold that Markdown reads as markup: a wildcard, protected
+# parentheses, a comment line, a list, emphasis, code, a formula, a reference.
+_MARKUP_PROMPTS = [
+    "close-up, __eyecolor__ eyes, miku \\(vocaloid\\)",
+    "blue eyes\n# note for me\nsmile",
+    "blue eyes\n\n- one\n1. two\n---\n> three",
+    "*soft* light, ~~old~~, `code`, a|b, &amp; &#95;",
+    "{2$$red|blue}, {3$$green|grey}, $a$",
+]
+
+
+@pytest.mark.parametrize("text", _MARKUP_PROMPTS)
+@pytest.mark.parametrize(
+    ("key", "title"),
+    [
+        ("ad_prompt", "Prompt"), ("ad_negative_prompt", "Negative"),
+        ("ad_model", "Detector"), ("ad_model_classes", "Classes (include)"),
+        ("ad_model_classes_excluded", "Classes (exclude)"),
+    ],
+)
+def test_preset_preview_shows_a_value_as_typed(callbacks, monkeypatch, key, title, text):
+    # The preview is Markdown: "__eyecolor__" was shown in bold without its
+    # underscores, "\\(" without its backslash, and a "#" line as a title that
+    # cut the list, as if the preset did not hold them.
+    disk = {"eyes": {"ad_model": "faces.pt", key: text}}
+    monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
+    lines = callbacks["_format_preset_preview"]("eyes")["value"].split("\n")
+    assert all(line.startswith(("**Preview", "- **")) for line in lines)
+    (line,) = [line for line in lines if line.startswith(f"- **{title}:** ")]
+    value = line[len(f"- **{title}:** "):]
+    assert not any(mark in value for mark in "\\`*_|~$<>")
+    # On one line, each character as typed.
+    assert html.unescape(value) == text.replace("\n", " ")
+
+
+def test_preset_preview_flags_the_tokens_next_to_markup(callbacks, monkeypatch):
+    # A token keeps its box and is written as it is inside it, where a
+    # character reference would be shown as such.
+    disk = {"eyes": {
+        "ad_prompt": "__eye__ [SEP] \\(a\\) [PROMPT=blue_eyes,-dress]\n# b [PROMPT][SEP]",
+    }}
+    monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
+    value = callbacks["_format_preset_preview"]("eyes")["value"]
+    assert (
+        "- **Prompt:** &#95;&#95;eye&#95;&#95; `[SEP]` &#92;(a&#92;)"
+        " `[PROMPT=blue_eyes,-dress]` # b `[PROMPT][SEP]`\n"
+    ) in value
+
+
+def test_preset_preview_shows_the_name_and_the_classes_of_the_lines_as_typed(
+    callbacks, monkeypatch
+):
+    disk = {"_mine_": {"ad_class_prompts": "_left_ eye: blue\n*: red"}}
+    monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
+    first, *_, last = callbacks["_format_preset_preview"]("_mine_")["value"].split("\n")
+    assert first == "**Preview — &#95;mine&#95;**"
+    assert last == "- **Class-specific prompts:** &#95;left&#95; eye, &#42;"
+    assert "'&#95;gone&#95;'" in callbacks["_format_preset_preview"]("_gone_")["value"]
+
+
+def test_preset_preview_shortens_a_long_prompt_before_it_is_protected(
+    callbacks, monkeypatch
+):
+    # 140 characters of the prompt, not of the character references.
+    disk = {"eyes": {"ad_prompt": "_" * 200}}
+    monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
+    value = callbacks["_format_preset_preview"]("eyes")["value"]
+    assert html.unescape(value).endswith("- **Prompt:** " + "_" * 139 + "…")
 
 
 def test_load_status_shows_a_preset_s_markup_as_text(callbacks):

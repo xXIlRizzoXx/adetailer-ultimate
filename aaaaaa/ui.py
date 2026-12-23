@@ -473,13 +473,17 @@ def _format_preset_preview(name: str | None):
     """
     from adetailer.presets import get_preset
 
+    # Every value as typed, none of its characters read as Markdown:
+    # "__eyecolor__" is a wildcard, not bold text.
+    from adetailer.subject_guide import md_plain
+
     name = (name or "").strip()
     if not name or name == PRESET_NONE:
         return gr.update(value="", visible=False)
     data = get_preset(name)
     if not data:
         return gr.update(
-            value=f"_(preset '{_md_safe(name)}' not found on disk)_", visible=True
+            value=f"_(preset '{md_plain(name)}' not found on disk)_", visible=True
         )
     # A file written by hand can hold a null, a list or a number for a text.
     data = {
@@ -495,26 +499,25 @@ def _format_preset_preview(name: str | None):
     def _flag_tokens(s: str) -> str:
         # Wrap [SEP]/[PROMPT]/[PROMPT=words] in backticks so they're visually
         # distinct — note to the user that these are placeholders, not literals.
-        # A token with an escaped < or > stays plain: a code span would show
-        # the escape.
+        # A code span shows its text as it is, so only the rest is protected;
+        # a token with a < or > (a LoRA) stays plain, with them escaped.
         import re
 
-        return re.sub(
-            r"\[PROMPT=[^\]`&]*\]",
-            lambda m: f"`{m.group(0)}`",
-            (s or "")
-            .replace("[SEP]", "`[SEP]`")
-            .replace("[PROMPT]", "`[PROMPT]`"),
+        parts = re.split(
+            r"((?:\[SEP\]|\[PROMPT\]|\[PROMPT=[^\]`<>&\r\n]*\])+)", s or ""
+        )
+        return "".join(
+            f"`{part}`" if i % 2 else md_plain(part) for i, part in enumerate(parts)
         )
 
-    pos = _flag_tokens(_md_safe(_trunc(data.get("ad_prompt", ""))))
-    neg = _flag_tokens(_md_safe(_trunc(data.get("ad_negative_prompt", ""))))
-    model = _md_safe((data.get("ad_model") or "").strip()) or "_(not set)_"
-    classes = _md_safe((data.get("ad_model_classes") or "").strip())
-    excluded = _md_safe((data.get("ad_model_classes_excluded") or "").strip())
+    pos = _flag_tokens(_trunc(data.get("ad_prompt", "")))
+    neg = _flag_tokens(_trunc(data.get("ad_negative_prompt", "")))
+    model = md_plain((data.get("ad_model") or "").strip()) or "_(not set)_"
+    classes = md_plain((data.get("ad_model_classes") or "").strip())
+    excluded = md_plain((data.get("ad_model_classes_excluded") or "").strip())
     seq = bool(data.get("ad_classes_sequential", False))
 
-    lines: list[str] = [f"**Preview — {_md_safe(name)}**"]
+    lines: list[str] = [f"**Preview — {md_plain(name)}**"]
     lines.append(f"- **Detector:** {model}")
     if classes:
         lines.append(f"- **Classes (include):** {classes}")
@@ -530,7 +533,7 @@ def _format_preset_preview(name: str | None):
     class_prompts = (data.get("ad_class_prompts") or "").strip()
     if class_prompts:
         first_classes = [
-            _md_safe(line.split(":", 1)[0].strip())
+            md_plain(line.split(":", 1)[0].strip())
             for line in class_prompts.splitlines()
             if ":" in line
         ][:5]
@@ -1831,6 +1834,9 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
             import re as _re
             from pathlib import Path as _Path
 
+            # The status is Markdown: a path in it is shown as typed.
+            from adetailer.subject_guide import md_plain
+
             # Recognise this tool's own outputs: "<name>-ad" or "<name>-ad-<n>".
             _AD_OUT_RE = _re.compile(r"-ad(?:-\d+)?$", _re.IGNORECASE)
 
@@ -1838,9 +1844,9 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                 base = _Path(folder)
                 is_dir = base.is_dir()
             except Exception:  # noqa: BLE001
-                return None, f"⚠️ Invalid folder path: {folder}"
+                return None, f"⚠️ Invalid folder path: {md_plain(folder)}"
             if not is_dir:
-                return None, f"⚠️ Folder not found: {folder}"
+                return None, f"⚠️ Folder not found: {md_plain(folder)}"
 
             exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
             try:
@@ -1856,7 +1862,7 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                     f for f in images if not (same_folder and _AD_OUT_RE.search(f.stem))
                 ]
             except Exception as e:  # noqa: BLE001
-                return None, f"⚠️ Couldn't read the folder: {e}"
+                return None, f"⚠️ Couldn't read the folder: {md_plain(e)}"
             earlier = len(images) - len(files)
             if not files:
                 if earlier:
@@ -3920,6 +3926,7 @@ def one_ui_group(
         visible=False,
         elem_id=eid("ad_preset_preview"),
         elem_classes=["ad-preset-preview"],
+        **_no_latex(gr.Markdown),
     )
     preset_dropdown.change(
         fn=_format_preset_preview,
@@ -4626,6 +4633,7 @@ def one_ui_group(
                         value="",
                         elem_id=eid("ad_apply_status"),
                         elem_classes=["ad-preview-status"],
+                        **_no_latex(gr.Markdown),
                     )
 
         with gr.Accordion(

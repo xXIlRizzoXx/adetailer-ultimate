@@ -7862,20 +7862,71 @@ def test_an_empty_mask_in_an_inpaint_batch_does_not_stop_the_later_files():
     script.get_i2i_init_image = reached
     p = SimpleNamespace(image_mask=None, extra_generation_params={})
 
-    ran = []
+    ran, saved = [], []
     for value in (0, 255, 0, 255):
         p.image_mask = Image.new("L", (64, 64), value)
         p.extra_generation_params = {}
         script.process(p, True, False, {})
+        saved.append(bool(p.extra_generation_params))
         try:
             script.postprocess_image(p, SimpleNamespace(image=None), True, False, {})
         except Reached:
-            ran.append(bool(p.extra_generation_params))
+            ran.append(True)
         else:
             ran.append(False)
 
+    # The passes themselves, not only the parameters: a file with an empty
+    # mask must not be detailed after the console said "adetailer disabled".
     assert ran == [False, True, False, True]
+    assert saved == [False, True, False, True]
     assert not getattr(p, "_ad_disabled", False)
+
+
+def test_the_detailer_pass_does_not_start_adetailer_again():
+    # With "Apply only selected scripts to ADetailer" off the pass keeps every
+    # script, ADetailer too, and the WebUI calls its hooks on the pass as well:
+    # without its mark each region would start another ADetailer, over and over.
+    from adetailer.args import BUILTIN_SCRIPT, SCRIPT_DEFAULT, ADetailerArgs
+    from adetailer.mask import is_all_black
+
+    script = _i2i_script(
+        methods={"process", "postprocess_image", "script_filter", "script_args_copy"},
+        opts=SimpleNamespace(data={"ad_only_selected_scripts": False}),
+        copy=copy, SCRIPT_DEFAULT=SCRIPT_DEFAULT, BUILTIN_SCRIPT=BUILTIN_SCRIPT,
+        is_img2img_inpaint=lambda _p: False, is_all_black=is_all_black,
+        _main_model_family=lambda: None,
+    )
+    del script.script_filter  # the real one, not the helper's stand-in
+    script.filename = "!adetailer.py"
+    script.is_ad_enabled = lambda *_args: True
+    script.set_skip_img2img = lambda *_args: None
+    script.extra_params = lambda _args: {"ADetailer model": "face_yolov8n.pt"}
+    script.get_args = lambda *_args: []
+
+    class Reached(Exception):
+        pass
+
+    def reached(*_args):
+        raise Reached
+
+    script.get_i2i_init_image = reached
+    tab = {"ad_model": "face_yolov8n.pt"}
+    p = _txt2img_p(
+        scripts=SimpleNamespace(alwayson_scripts=[script]), script_args=[True, False, tab]
+    )
+    i2i = script.get_i2i_p(
+        p, ADetailerArgs(ad_model="face_yolov8n.pt"), Image.new("RGB", (512, 768))
+    )
+
+    assert i2i.scripts.alwayson_scripts == [script]
+    script.process(i2i, *i2i.script_args)
+    script.postprocess_image(i2i, SimpleNamespace(image=None), *i2i.script_args)
+    assert i2i.extra_generation_params == {}
+
+    # The same calls on the picture itself do start it.
+    script.process(p, *p.script_args)
+    with pytest.raises(Reached):
+        script.postprocess_image(p, SimpleNamespace(image=None), *p.script_args)
 
 
 @pytest.mark.parametrize(
@@ -15523,6 +15574,86 @@ def test_standalone_files_are_named_with_the_completed_shell(tmp_path):
     assert named == [(None, None)]
     assert vars(shell) == before
 
+
+def _saved_step_image(tmp_path, chosen="", dirs=False, pattern="[date]", dirname="2026-01-02"):
+    """What save_image hands to the WebUI for the 2nd image of a batch."""
+    calls, asked = [], []
+
+    class FilenameGenerator:
+        def __init__(self, p, seed, prompt, image, zip=False, basename=""):  # noqa: A002
+            asked.append((seed, prompt, basename))
+
+        def apply(self, given):
+            asked.append(given)
+            if isinstance(dirname, Exception):
+                raise dirname
+            return dirname
+
+    script = _load_script(
+        methods={"save_image"}, get_i=lambda _p: 1,
+        opts=SimpleNamespace(
+            data={"ad_save_previews": True, "ad_save_images_dir": chosen},
+            samples_format="png", save_to_dirs=dirs, directories_filename_pattern=pattern,
+        ),
+        images=SimpleNamespace(
+            save_image=lambda **kwargs: calls.append(kwargs), FilenameGenerator=FilenameGenerator
+        ),
+        AD_EXTRA_SUBDIR="adetailer-steps",
+    ).AfterDetailerScript()
+    script.get_seed = lambda _p: (7, 8)
+    script.infotext = lambda _p: "info"
+    p = SimpleNamespace(
+        all_prompts=["first", "second"], prompt="first", outpath_samples=str(tmp_path / "out")
+    )
+    script.save_image(
+        p, Image.new("RGB", (4, 4)), condition="ad_save_previews", suffix="-ad-preview-1"
+    )
+    (call,) = calls
+    # The WebUI must not add its own date folder, and names the file with the
+    # prompt and the seed of this image of the batch.
+    assert (call["save_to_dirs"], call["prompt"], call["seed"]) == (False, "second", 7)
+    assert asked == ([(7, "second", ""), pattern or "[prompt_words]"] if dirs else [])
+    return Path(call["path"])
+
+
+@pytest.mark.parametrize("dirs", [False, True])
+@pytest.mark.parametrize("chosen", ["chosen", "", "  "])
+def test_step_images_go_in_the_steps_folder_of_the_chosen_directory(tmp_path, chosen, dirs):
+    # "Output directory for adetailer images" (empty: the WebUI's own folder),
+    # and inside the date folder of the final image, not beside it.
+    base = tmp_path / (chosen.strip() or "out")
+    path = _saved_step_image(tmp_path, str(tmp_path / chosen) if chosen.strip() else chosen, dirs)
+
+    assert path == (base / "2026-01-02" if dirs else base) / "adetailer-steps"
+    assert path.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("pattern", "dirname", "folders"),
+    [("", "a smile", ["a smile"]), ("[date]/[seed]", " 2026/7/ ", ["2026", "7"]),
+     ("[none]", "", [])],
+)
+def test_step_images_follow_the_directory_name_pattern(tmp_path, pattern, dirname, folders):
+    path = _saved_step_image(tmp_path, dirs=True, pattern=pattern, dirname=dirname)
+
+    assert path == tmp_path.joinpath("out", *folders, "adetailer-steps")
+
+
+def test_step_images_are_kept_when_the_date_folder_is_not_known(tmp_path, capsys):
+    path = _saved_step_image(tmp_path, dirs=True, dirname=RuntimeError("no such pattern"))
+
+    assert path == tmp_path / "out" / "adetailer-steps"
+    assert "couldn't resolve the date sub-dir (no such pattern)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("dirs", [False, True])
+def test_step_images_go_to_the_folder_above_when_theirs_cannot_be_made(tmp_path, dirs, capsys):
+    above = tmp_path / "out" / "2026-01-02" if dirs else tmp_path / "out"
+    above.mkdir(parents=True)
+    (above / "adetailer-steps").write_text("a file of that name", encoding="utf-8")
+
+    assert _saved_step_image(tmp_path, dirs=dirs) == above
+    assert "saving to the parent folder instead" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("img2img", "base", "expected"), [
@@ -25066,6 +25197,42 @@ def _fix_p2_runtime(modules, opts_data=None, shared_data=None):
 
 
 @pytest.mark.parametrize(
+    ("same_seed", "seeds"),
+    [(False, [(7, 90), (8, 91), (9, 92)]), (True, [(7, 90)] * 3)],
+)
+def test_fix_p2_gives_each_region_its_seed_and_an_empty_prompt_cache(same_seed, seeds):
+    # Every region runs on the same p2: "Use same seed for each tab in
+    # adetailer" off counts up from the image's seed, and the prompt of the
+    # region before is not found in the cache.
+    from adetailer.args import ADetailerArgs
+
+    script = _fix_p2_runtime(
+        None, shared_data={"ad_same_seed_for_each_tab": same_seed}
+    ).AfterDetailerScript()
+    p2 = SimpleNamespace(
+        width=512, height=512, denoising_strength=0.4, override_settings={}, sd_model=None,
+    )
+    outer = SimpleNamespace(seed=1, subseed=1, all_seeds=[7], all_subseeds=[90])
+    pred = SimpleNamespace(bboxes=[[0, 0, 100, 100], [200, 0, 300, 100], [400, 0, 500, 100]])
+
+    given = []
+    for j in range(3):
+        filled = ["the prompt before", "its conditioning"]
+        p2.cached_c, p2.cached_uc = filled, list(filled)
+        script.fix_p2(
+            outer, p2, SimpleNamespace(image=Image.new("RGB", (512, 512))),
+            ADetailerArgs(ad_model="face_yolov8n.pt"), pred, j,
+        )
+        given.append((p2.seed, p2.subseed))
+        assert p2.cached_c == p2.cached_uc == [None, None]
+        # New lists: the old one may be the cache of the main generation.
+        assert p2.cached_c is not p2.cached_uc
+        assert filled == ["the prompt before", "its conditioning"]
+
+    assert given == seeds
+
+
+@pytest.mark.parametrize(
     ("only_masked", "loaded", "size"),
     [
         (True, "tab", (992, 992)), (False, "tab", (992, 992)),
@@ -25816,3 +25983,30 @@ def test_standalone_run_still_reads_the_options_of_forge_neo_233(tmp_path, monke
     opts = _neo_234(monkeypatch, "zit")
     vars(opts).update(zit_i2i_step=9, zit_i2i_cfg=1.0, zit_i2i_sampler="Euler", zit_i2i_dcfg=3.0)
     assert _standalone_base_values(tmp_path, "zimage", opts) == (9, 1.0, "Euler", "Automatic", 3.0)
+
+
+def test_the_readme_says_not_to_put_a_comma_in_a_class_name(tmp_path, capsys):
+    # The comma separates the names of the class filter and of [CLASS=...]:
+    # a name that holds one selects other classes, or none.
+    import json
+
+    from adetailer.classes import parse_csv, resolve_class_ids
+
+    rules = _readme_section("#### Custom class names via sidecar JSON", "\n#### ")
+    (rule,) = [line for line in rules.splitlines() if "comma in a class name" in line]
+    for words in ("`hand, left`", "`hand` and `left`", "every class", "`left hand`"):
+        assert words in rule
+
+    # What the rule says is what happens.
+    def picked(names, choice):
+        model = tmp_path / f"{len(names)}-{names[0]}.pt"
+        model.write_bytes(b"x")
+        model.with_suffix(".names.json").write_text(json.dumps(names), encoding="utf-8")
+        return resolve_class_ids(str(model), parse_csv(choice))
+
+    assert picked(["hand", "hand, left", "left"], "hand, left") == [0, 2]
+    assert capsys.readouterr().out == ""
+    # No id is no filter: every class is detailed, and the console names them.
+    assert picked(["eyes, open", "eyes, closed"], "eyes, closed") == []
+    assert "class not found" in capsys.readouterr().out
+    assert picked(["left hand", "right hand"], "left hand") == [0]

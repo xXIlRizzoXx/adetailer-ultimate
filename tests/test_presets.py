@@ -41,6 +41,24 @@ def test_simultaneous_saves_preserve_both_presets(preset_file, monkeypatch):
     }
 
 
+def test_an_exported_library_imports_whole_into_an_empty_one(
+    preset_file, tmp_path, monkeypatch
+):
+    # The Export button's own content: it is the user's backup copy.
+    library = {
+        "caf\u00e9": {"ad_prompt": "caf\u00e9, __eyes__ \\(a\\)\nline 2", "ad_tab_enable": True},
+        "hands": {"ad_model": "hand_yolov8n.pt", "ad_confidence": 0.45, "ad_prompt": ""},
+    }
+    for name, state in library.items():
+        assert presets.save_preset(name, state)
+    exported = presets.export_presets_json()
+
+    monkeypatch.setattr(presets, "_PRESETS_FILE", tmp_path / "another_webui.json")
+    assert presets.load_presets() == {}
+    assert presets.import_presets_json(exported) == (2, 0, [])
+    assert presets.load_presets() == library
+
+
 @pytest.mark.parametrize("operation", ["save", "delete", "rename", "import"])
 def test_failed_writes_are_not_reported_as_success(
     preset_file, monkeypatch, operation
