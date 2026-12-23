@@ -270,8 +270,7 @@ def _extract_lora_triggers(tags: list[str]) -> list[str]:
     """For each `<lora:name (trigger):weight>` tag, return the parenthesised
     trigger phrase. Tags without parentheses contribute nothing.
 
-    Order is preserved. Duplicates kept; the caller decides what to do with
-    them (we deduplicate against the prompt body, not against each other).
+    Order is preserved. Duplicates kept; `_append_lora_triggers` drops them.
     """
     triggers: list[str] = []
     for tag in tags:
@@ -509,8 +508,8 @@ def _should_skip_for_hires_only(p, args) -> bool:
 
 def _append_lora_triggers(prompt: str, triggers: list[str]) -> str:
     """Append `triggers` as a comma-separated tail to `prompt`, skipping any
-    phrase that already appears in the prompt body (case-insensitive
-    whole-substring match).
+    phrase that already appears in the prompt body as whole words, ignoring
+    case ("ink" is not in "pink"), or that another LoRA has just added.
 
     Important: the dedup haystack EXCLUDES the LoRA tags themselves. Otherwise
     a tag like `<lora:foo (cool trigger):1>` would have its parenthesised
@@ -525,7 +524,14 @@ def _append_lora_triggers(prompt: str, triggers: list[str]) -> str:
     # removed; the tags stay in the returned prompt because we only modify
     # `haystack` for the membership check.
     haystack = _LORA_TAG_RE.sub("", prompt or "").lower()
-    to_add = [t for t in triggers if t.lower() not in haystack]
+    to_add, seen = [], set()
+    for t in triggers:
+        low = t.lower()
+        # A letter or a digit next to it is another word, "_" is not.
+        there = re.search(rf"(?<![^\W_]){re.escape(low)}(?![^\W_])", haystack)
+        if low not in seen and not there:
+            to_add.append(t)
+        seen.add(low)
     if not to_add:
         return prompt
     base = (prompt or "").rstrip().rstrip(",").rstrip()
@@ -2221,6 +2227,56 @@ def _stitched_references_in_pass(p, p2):
         return None
 
 
+def _finish_despite_stop(p2):
+    """AUTOMATIC1111's Interrupt first asks to "stop after finishing this
+    image" (state.stopping_generation; on by default there, off in Forge Neo).
+    The host reads it before each batch, so the pass would give back no
+    picture, although the detailing is part of that image: hide the request
+    from that check only, between the end of p2.init() and p2.sample(). In
+    the sampling it is there again, so a second click stops at once. Returns
+    what takes the hooks off `p2`, which is used again for the next region,
+    or None on a WebUI without that request."""
+    host_init, host_sample = getattr(p2, "init", None), getattr(p2, "sample", None)
+    if not hasattr(state, "stopping_generation") or not callable(host_sample):
+        return None
+    own = {name: vars(p2).get(name) for name in ("init", "sample")}  # another extension's
+    hidden = False
+
+    def hide():
+        nonlocal hidden
+        if state.stopping_generation:
+            hidden, state.stopping_generation = True, False
+            p2.sample = sample
+
+    def undo():
+        nonlocal hidden
+        if hidden:
+            hidden, state.stopping_generation = False, True
+        for name, hook in (("init", init), ("sample", sample)):
+            if vars(p2).get(name) is not hook:
+                continue
+            if own[name] is None:
+                del vars(p2)[name]
+            else:
+                setattr(p2, name, own[name])
+
+    def init(*args, **kwargs):
+        undo()
+        result = host_init(*args, **kwargs)
+        hide()
+        return result
+
+    def sample(*args, **kwargs):
+        undo()
+        return host_sample(*args, **kwargs)
+
+    if callable(host_init):
+        p2.init = init
+    else:
+        hide()
+    return undo
+
+
 def _forget_stitched_references() -> None:
     """Make Image Stitch encode its pictures again at the next generation.
     Not None, which it reads as "without pictures, as the last time": with
@@ -2683,6 +2739,11 @@ class AfterDetailerScript(scripts.Script):
         return ad_enabled and not_none
 
     def set_skip_img2img(self, p, *args_) -> None:
+        # The steps of the throwaway pass. Forge Neo's Bong Tangent schedule
+        # divides by zero with one.
+        scheduler = str(getattr(p, "scheduler", None) or "").replace("_", " ")
+        steps = 2 if scheduler.casefold() == "bong tangent" else 1
+
         if getattr(p, "_ad_skip_img2img", False) and hasattr(p, "_ad_orig"):
             # img2img Batch tab: the host reuses p for every file and, before
             # each one, may put back that file's own size ("Resize by") or its
@@ -2691,10 +2752,10 @@ class AfterDetailerScript(scripts.Script):
             # count, loopback) keep the recorded settings. The host puts back
             # steps and sampler together, so a file's own Euler or one step
             # counts as well.
-            if (p.steps, p.sampler_name, p.width, p.height) != (1, "Euler", 128, 128):
+            if (p.steps, p.sampler_name, p.width, p.height) != (steps, "Euler", 128, 128):
                 orig = p._ad_orig
                 resized = (p.width, p.height) != (128, 128)
-                rewritten = (p.steps, p.sampler_name) != (1, "Euler")
+                rewritten = (p.steps, p.sampler_name) != (steps, "Euler")
                 p._ad_orig = SkipImg2ImgOrig(
                     steps=p.steps if rewritten else orig.steps,
                     sampler_name=(
@@ -2703,7 +2764,7 @@ class AfterDetailerScript(scripts.Script):
                     width=p.width if resized else orig.width,
                     height=p.height if resized else orig.height,
                 )
-                p.steps = 1
+                p.steps = steps
                 p.sampler_name = "Euler"
                 p.width = 128
                 p.height = 128
@@ -2743,7 +2804,7 @@ class AfterDetailerScript(scripts.Script):
             width=p.width,
             height=p.height,
         )
-        p.steps = 1
+        p.steps = steps
         p.sampler_name = "Euler"
         p.width = 128
         p.height = 128
@@ -2945,6 +3006,7 @@ class AfterDetailerScript(scripts.Script):
             if re.match(r"^\s*\[SKIP\]\s*$", prompts[n]):
                 prompts[n] = "[SKIP]"
                 continue
+            typed = prompts[n]
             # A box that looks empty (a stray space or newline) is blank too.
             if not prompts[n].strip():
                 prompts[n] = blank_replacement
@@ -2994,6 +3056,14 @@ class AfterDetailerScript(scripts.Script):
             for pair in replacements:
                 if not getattr(pair, "main", False):
                     prompts[n] = prompts[n].replace(pair.s, pair.r)
+            # A part the S/R left without text is a blank one, as it is in the
+            # parameters saved with the image. Not one that a [PROMPT=words]
+            # token left empty.
+            if typed.strip() and "[PROMPT=" not in typed and not prompts[n].strip():
+                prompts[n] = blank_replacement
+                for pair in replacements:
+                    if not getattr(pair, "main", False):
+                        prompts[n] = prompts[n].replace(pair.s, pair.r)
             # A part the S/R turned into [SKIP] is the control token too.
             if replacements and re.match(r"^\s*\[SKIP\]\s*$", prompts[n]):
                 prompts[n] = "[SKIP]"
@@ -3131,8 +3201,12 @@ class AfterDetailerScript(scripts.Script):
             replacements=prompt_sr,
             append=own(args.ad_prompt_append),
             include_loras_from=loras_source,
+            # Not with "Strip LoRAs", which wins over "Use LoRAs from main
+            # prompt": the phrases go with the LoRAs they belong to.
             include_triggers=bool(
-                args.ad_use_main_loras and args.ad_use_lora_triggers
+                args.ad_use_main_loras
+                and args.ad_use_lora_triggers
+                and not args.ad_strip_loras
             ),
             strip_loras=args.ad_strip_loras,
             merge_loras=_without_style_loras(_extract_lora_tags(loras_source), p),
@@ -3629,6 +3703,18 @@ class AfterDetailerScript(scripts.Script):
             self.update_controlnet_args(i2i, args)
         elif args.ad_controlnet_model == "None":
             i2i.control_net_enabled = False
+            # Forge's own ControlNet does not read that: it would still run
+            # there ("Apply only selected scripts" off, or its name in the
+            # list) with the main picture's units. Leave the script itself out,
+            # in a new list (the runner's one can be the main generation's):
+            # its hooks also empty what it keeps for the main pictures of the
+            # next batches.
+            if controlnet_type == "forge" and hasattr(i2i.scripts, "alwayson_scripts"):
+                i2i.scripts.alwayson_scripts = [
+                    script
+                    for script in i2i.scripts.alwayson_scripts
+                    if Path(getattr(script, "filename", None) or "").stem != "controlnet"
+                ]
 
         # "Inpaint only masked" gets the whole picture back only through the
         # host's "Overlay original for inpaint" option: with it off the host
@@ -4282,10 +4368,9 @@ class AfterDetailerScript(scripts.Script):
                 back_note = ""
                 if alpha is not None:
                     image, back_note = transparency_back(image)
-                if (
-                    getattr(state, "interrupted", False)
-                    or getattr(state, "skipped", False)
-                    or getattr(state, "stopping_generation", False)
+                # Not state.stopping_generation: see _finish_despite_stop.
+                if getattr(state, "interrupted", False) or getattr(
+                    state, "skipped", False
                 ):
                     return image, (
                         "ℹ️ Cancelled — image unchanged." + prompt_note + back_note
@@ -5040,30 +5125,50 @@ class AfterDetailerScript(scripts.Script):
             return out
 
         # A part is kept with its comments only when, without them, it gives
-        # the pass's text (or nothing); else (an empty [PROMPT=...] that took
-        # the line break ending a comment) it is saved as the pass used it.
-        def checked(parts: list[str], used: list[str]) -> list[str]:
-            if len(parts) != len(used):
+        # the pass's text (or nothing, as typed); else (an empty [PROMPT=...]
+        # that took the line break ending a comment, or a text the S/R removed
+        # next to one) it is saved as the pass used it.
+        def checked(parts: list[str], used: list[str], typed: str) -> list[str]:
+            raw = re.split(r"\s*\[SEP\]\s*", typed or "")
+            if not len(parts) == len(used) == len(raw):
                 return parts
 
-            def same(part: str, segment: str) -> bool:
-                left = _strip_host_comments(part)
-                return not left.strip() or left.split() == segment.split()
+            def same(part: str, segment: str, own: str) -> bool:
+                left = _strip_host_comments(part).split()
+                return left == segment.split() or not (
+                    left or _strip_host_comments(own).strip()
+                )
 
-            return [a if same(a, b) else b for a, b in zip(parts, used)]
+            return [a if same(a, b, c) else b for a, b, c in zip(parts, used, raw)]
+
+        # What a token brings on its own: "" when it matches nothing.
+        def brings(token: str, field: str, bare: ADetailerArgs) -> str:
+            alone = {"ad_prompt": "", "ad_negative_prompt": "", field: token}
+            found = self.get_prompt(p, bare.copy(update=alone))
+            return found[field == "ad_negative_prompt"][0]
 
         # A part a [PROMPT=words] token left empty would paste back as a
         # blank part (the whole main prompt): save it as typed, the S/R
-        # applied around its tokens.
-        def as_typed(typed: str, parts: list[str]) -> list[str]:
-            raw = re.split(r"\s*\[SEP\]\s*", typed or "")
+        # applied around its tokens. So would a region whose [CLASS=...] block,
+        # or whose text outside the blocks, was only such a token: there the
+        # empty tokens stay as typed, and the others are the text they bring.
+        def as_typed(parts: list[str], field: str, bare: ADetailerArgs) -> list[str]:
+            raw = re.split(r"\s*\[SEP\]\s*", getattr(bare, field) or "")
             parts = list(parts)
             for k, part in enumerate(parts):
+                if k >= len(raw) or "[PROMPT=" not in raw[k]:
+                    continue
                 # Empty also when only a prompt comment is left: the pass
                 # removes it.
                 empty = not _strip_host_comments(part).strip()
-                if k < len(raw) and empty and "[PROMPT=" in raw[k]:
-                    bits = re.split(r"(\[PROMPT(?:=[^\]]*)?\])", raw[k])
+                if empty or "[class=" in raw[k].lower():
+                    text = raw[k] if empty else _strip_host_comments(raw[k])
+                    bits = re.split(r"(\[PROMPT(?:=[^\]]*)?\])", text)
+                    if not empty:
+                        found = [brings(token, field, bare) for token in bits[1::2]]
+                        if all(text.strip() for text in found):
+                            continue
+                        bits[1::2] = [new or old for new, old in zip(found, bits[1::2])]
                     for pair in p._ad_xyz_prompt_sr:
                         bits[0::2] = [b.replace(pair.s, pair.r) for b in bits[0::2]]
                     parts[k] = "".join(bits)
@@ -5103,10 +5208,12 @@ class AfterDetailerScript(scripts.Script):
             )
             used_positive_prompt, used_negative_prompt = self.get_prompt(p, bare)
             replaced_positive_prompt = as_typed(
-                positive, checked(replaced_positive_prompt, used_positive_prompt)
+                checked(replaced_positive_prompt, used_positive_prompt, positive),
+                "ad_prompt", bare,
             )
             replaced_negative_prompt = as_typed(
-                negative, checked(replaced_negative_prompt, used_negative_prompt)
+                checked(replaced_negative_prompt, used_negative_prompt, negative),
+                "ad_negative_prompt", bare,
             )
             tab.ad_prompt = join(replaced_positive_prompt, tab.ad_prompt)
             tab.ad_negative_prompt = join(
@@ -5232,17 +5339,11 @@ class AfterDetailerScript(scripts.Script):
                 was_skipped = False
 
                 is_processed = False
-                cls_processed = False
                 for idx, cls in enumerate(classes):
                     # A1111's "stop after the current image" only sets
-                    # stopping_generation: the next class pass would get no
-                    # images from the host, so roll back now instead of
-                    # keeping the classes done so far as a complete result.
-                    if (
-                        state.interrupted
-                        or state.skipped
-                        or getattr(state, "stopping_generation", False)
-                    ):
+                    # stopping_generation: the classes left are part of that
+                    # image and still run (see _finish_despite_stop).
+                    if state.interrupted or state.skipped:
                         was_skipped = True
                         break
                     update: dict[str, Any] = {
@@ -5278,11 +5379,14 @@ class AfterDetailerScript(scripts.Script):
                         # line is written with the detector's class name.
                         entry = _class_prompt_for(class_prompts, _names[int(cls)])
                     if entry is not None:
-                        pos, neg = entry
-                        if pos:
-                            update["ad_prompt"] = pos
-                        if neg:
-                            update["ad_negative_prompt"] = neg
+                        # So does a half that an X/Y/Z Prompt S/R empties
+                        # (around the [PROMPT] tokens, as the pass applies it).
+                        for field, text in zip(("ad_prompt", "ad_negative_prompt"), entry):
+                            bits = re.split(r"(\[PROMPT(?:=[^\]]*)?\])", text)
+                            for pair in getattr(p, "_ad_xyz_prompt_sr", None) or []:
+                                bits[0::2] = [b.replace(pair.s, pair.r) for b in bits[0::2]]
+                            if "".join(bits).strip():
+                                update[field] = text
                     sub_args = args.copy(update=update)
                     # Per-class label shared by this pass's preview AND step
                     # files so their names line up: e.g. preview
@@ -5314,18 +5418,8 @@ class AfterDetailerScript(scripts.Script):
 
                 # Late-skip catch: the last class's inpaint loop may have
                 # set state.skipped after returning. Treat that the same
-                # as breaking mid-loop. A stop request only counts when it
-                # cut the last class short; a last class that finished is
-                # kept.
-                if (
-                    was_skipped
-                    or state.interrupted
-                    or state.skipped
-                    or (
-                        getattr(state, "stopping_generation", False)
-                        and not cls_processed
-                    )
-                ):
+                # as breaking mid-loop.
+                if was_skipped or state.interrupted or state.skipped:
                     pp.image = initial_image
                     # Nor are the prompts of the classes done so far.
                     drop_resolved_prompts(p, n)
@@ -5741,10 +5835,13 @@ class AfterDetailerScript(scripts.Script):
             # For before_process_batch().
             p._ad_pass_ran = True
             stitched_undo = _stitched_references_in_pass(p, p2)
+            stop_again = _finish_despite_stop(p2)
             try:
                 try:
                     processed = process_images(p2)
                 finally:
+                    if stop_again is not None:
+                        stop_again()
                     if stitched_undo is not None:
                         stitched_undo()
                     _anima_reference_restore(anima_reference)
@@ -6194,6 +6291,14 @@ class AfterDetailerScript(scripts.Script):
         # after the job with the first image's prompt and seed.
         if getattr(processed, "images", None):
             end_resolved_prompts(p)
+            # Skip img2img: the host copied the size, steps and sampler of the
+            # throwaway pass from p into the result, whose JSON is the "info"
+            # of an API answer and what Save writes in log.csv. p keeps them
+            # for the next batches.
+            orig = getattr(p, "_ad_orig", None)
+            if orig is not None:
+                for name in ("width", "height", "steps", "sampler_name"):
+                    setattr(processed, name, getattr(orig, name))
         # The pictures that another script gave to the stand-in result of
         # postprocess_image() belong to the real one: that has images. Their
         # parameters come after those of the images, as without ADetailer.

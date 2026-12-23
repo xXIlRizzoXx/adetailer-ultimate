@@ -81,6 +81,8 @@ _MODEL_CHANGE_FUNCTIONS = {
     "_image_stitch", "_save_stitched_references", "_restore_stitched_references",
     "_forget_stitched_references", "_drop_distilled_cfg", "_keep_distilled_cfg",
     "_loaded_model_key", "_stitched_references_in_pass",
+    # And the "stop after this image" request, hidden while a pass starts.
+    "_finish_despite_stop",
 }
 
 
@@ -509,55 +511,191 @@ def _detailer(state, process_images, n_masks, **host_globals):
         def copy(self, update):
             return Args(**{**vars(self), **update})
 
-    def run(classes="", sequential=False):
-        args = Args(
-            ad_classes_sequential=sequential, ad_model_classes=classes,
-            ad_model_classes_exclude=False, ad_class_prompts="",
-            ad_model="model.pt", ad_confidence=0.3, ad_use_bbox_mask=False,
-            ad_detection_resolution=0, is_mediapipe=lambda: False,
-        )
+    def run(classes="", sequential=False, extra_p=None, **fields):
+        args = Args(**{
+            "ad_classes_sequential": sequential, "ad_model_classes": classes,
+            "ad_model_classes_exclude": False, "ad_class_prompts": "",
+            "ad_model": "model.pt", "ad_confidence": 0.3, "ad_use_bbox_mask": False,
+            "ad_detection_resolution": 0, "is_mediapipe": lambda: False, **fields,
+        })
         return script._postprocess_image_inner(
-            SimpleNamespace(extra_generation_params={}), pp, args
+            SimpleNamespace(extra_generation_params={}, **(extra_p or {})), pp, args
         )
 
+    run.script = script
     return run, pp, before
 
 
+class _StopHost:
+    """A WebUI's Interrupt button and its process_images(p2), as both hosts
+    write them: the first click only asks to stop after the image, the second
+    one interrupts, and the batch loop reads the request before it samples.
+    ``click(n, step)`` is called at each step of pass ``n`` (from 1): "init",
+    "init end", "load" and "sample"."""
+
+    def __init__(self, click=lambda _n, _step: None, *, fails=()):
+        self.state = SimpleNamespace(
+            interrupted=False, skipped=False, stopping_generation=False,
+            job_count=4, assign_current_image=lambda _image: None,
+        )
+        self.click, self.fails = click, fails
+        self.result = Image.new("RGB", (8, 8), "red")
+        self.sampled, self.passes = [], []
+
+    def interrupt(self):
+        """interrupt_function() of modules/ui_toprow.py."""
+        if not self.state.stopping_generation and self.state.job_count > 1:
+            self.state.stopping_generation = True
+        else:
+            self.state.interrupted = True
+
+    def i2i(self, image):
+        def init():
+            self.click(len(self.passes), "init")
+
+        def sample():
+            n = len(self.passes)
+            self.click(n, "sample")
+            if n in self.fails:
+                raise RuntimeError("CUDA out of memory")
+            self.sampled.append(n)
+
+        return SimpleNamespace(
+            init_images=[image], prompt="face", close=lambda: None,
+            init=init, sample=sample,
+        )
+
+    def process_images(self, p2):
+        self.passes.append(dict(vars(p2)))
+        p2.init()
+        self.click(len(self.passes), "init end")
+        if self.state.interrupted or self.state.stopping_generation:
+            return SimpleNamespace(images=[])
+        self.click(len(self.passes), "load")
+        p2.sample()
+        return SimpleNamespace(images=[self.result])
+
+    def detailer(self, n_masks):
+        run, pp, before = _detailer(self.state, self.process_images, n_masks)
+        run.script.get_i2i_p = lambda *_args: self.i2i(pp.image)
+        return run, pp, before
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+@pytest.mark.parametrize("when", [None, (1, "init"), (1, "load"), (1, "sample"), (2, "sample")])
+def test_stop_after_this_image_finishes_the_detailing_of_the_image(when, sequential):
+    # AUTOMATIC1111's Interrupt, as it comes, says "Generation will stop after
+    # finishing this image": the image came out without its detailing, or
+    # without the regions already done, and nothing said it.
+    host = _StopHost(lambda *step: step == when and host.interrupt())
+    if when is None:  # pressed while the main picture was drawn
+        host.interrupt()
+    run, pp, _before = host.detailer(n_masks=2)
+
+    assert run("face,hand" if sequential else "", sequential) is True
+
+    assert host.sampled == ([1, 2, 3, 4] if sequential else [1, 2])
+    assert pp.image.tobytes() == host.result.tobytes()
+    # The job still stops before the next image.
+    assert host.state.stopping_generation is True
+    assert host.state.interrupted is False
+
+
+@pytest.mark.parametrize("second", ["init", "sample"])
+def test_a_second_interrupt_during_the_pass_stops_at_once(second):
+    host = _StopHost(lambda *step: step == (1, second) and host.interrupt())
+    host.interrupt()
+    run, pp, before = host.detailer(n_masks=2)
+
+    assert run() is False
+    assert (host.state.interrupted, host.state.stopping_generation) == (True, True)
+    assert len(host.passes) == 1
+    assert pp.image.tobytes() == before.tobytes()
+
+
+def test_the_stop_request_survives_a_region_that_fails():
+    host = _StopHost(fails=(1,))
+    host.interrupt()
+    run, pp, _before = host.detailer(n_masks=2)
+
+    assert run() is True
+    assert host.sampled == [2]
+    assert host.state.stopping_generation is True
+    assert pp.image.tobytes() == host.result.tobytes()
+
+
+def test_the_stop_request_hooks_leave_the_pass_as_it_was():
+    # p2 is used again for the next region: the hooks never pile up, and
+    # another extension's own sample() on the pass comes back.
+    from inspect import getclosurevars
+
+    host = _StopHost()
+    host.interrupt()
+    run, _pp, _before = host.detailer(n_masks=3)
+    assert run() is True
+    hosts = [getclosurevars(seen["init"]).nonlocals["host_init"] for seen in host.passes]
+    assert len(set(hosts)) == 1
+    assert len({seen["sample"] for seen in host.passes}) == 1
+
+    runtime = _load_runtime(state=host.state)
+    p2 = _A1111I2I()
+    type(p2).init = lambda _self: None
+    type(p2).sample = lambda _self: None
+    try:
+        undo = runtime._finish_despite_stop(p2)
+        p2.init()
+        assert host.state.stopping_generation is False
+        undo()
+        assert host.state.stopping_generation is True
+        assert vars(p2) == {}
+        # A WebUI without the request, or a pass without the methods.
+        bare = _load_runtime(state=SimpleNamespace(interrupted=False))
+        assert bare._finish_despite_stop(p2) is None
+        assert runtime._finish_despite_stop(SimpleNamespace()) is None
+    finally:
+        del type(p2).init, type(p2).sample
+
+
+@pytest.mark.parametrize("cancel", ["interrupted", "skipped"])
+def test_an_interrupt_or_skip_still_rolls_a_sequential_tab_back(cancel):
+    host = _StopHost(lambda *step: step == (3, "sample") and setattr(host.state, cancel, True))
+    run, pp, before = host.detailer(n_masks=2)
+
+    assert run("face,hand", True) is False
+    assert pp.image.tobytes() == before.tobytes()
+
+
 @pytest.mark.parametrize(
-    ("stop_at", "n_calls", "kept"),
-    [(1, 2, False), (2, 2, False), (3, 4, False), (4, 4, True)],
-    ids=[
-        "first-class-first-region", "first-class-last-region",
-        "last-class-first-region", "last-class-last-region",
+    ("line", "sr", "used"),
+    [
+        # The S/R removes the whole line, or one half of it: the tab's own.
+        ("face: smile", ("smile", ""), ("tab text", "tab negative")),
+        ("face: red | smile", ("smile", ""), ("red", "tab negative")),
+        ("face: smile | old", ("smile", ""), ("tab text", "old")),
+        # Unchanged: text left, a token, no axis.
+        ("face: red smile", ("smile", ""), ("red smile", "tab negative")),
+        ("face: [PROMPT=hat] smile", ("smile", ""), ("[PROMPT=hat] smile", "tab negative")),
+        ("face: smile", None, ("smile", "tab negative")),
     ],
 )
-def test_sequential_pass_honours_stop_after_current_image(stop_at, n_calls, kept):
-    # AUTOMATIC1111's default Interrupt only sets stopping_generation. The host
-    # finishes the region in progress, then returns no images for any later
-    # region. A sequential tab cut short must roll back instead of keeping the
-    # classes done so far as a complete result; one that finished is kept.
-    state = SimpleNamespace(
-        interrupted=False, skipped=False, stopping_generation=False,
-        job_count=0, assign_current_image=lambda _image: None,
+def test_a_class_line_an_xyz_replacement_empties_leaves_the_tabs_prompt(line, sr, used):
+    # "smile," as the values of the axis, to compare with and without it: the
+    # pass ran with an empty prompt, while the saved line "face:" gives the
+    # tab's prompt. A line with text goes on as typed: get_prompt replaces it.
+    host = _StopHost()
+    run, _pp, _before = host.detailer(n_masks=1)
+    seen = []
+    run.script.get_prompt = lambda _p, args, *_rest: (
+        seen.append((args.ad_prompt, args.ad_negative_prompt)) or (["x"], [""])
     )
-    result = Image.new("RGB", (8, 8), "red")
-    calls = []
+    pairs = [SimpleNamespace(s=sr[0], r=sr[1], main=False)] if sr else []
 
-    def process_images(_p):
-        calls.append(_p)
-        if state.stopping_generation:
-            return SimpleNamespace(images=[])
-        if len(calls) == stop_at:
-            state.stopping_generation = True
-        return SimpleNamespace(images=[result])
+    run(
+        "face,hand", True, {"_ad_xyz_prompt_sr": pairs}, ad_class_prompts=line,
+        ad_prompt="tab text", ad_negative_prompt="tab negative",
+    )
 
-    run, pp, before = _detailer(state, process_images, n_masks=2)
-    processed = run(classes="face,hand", sequential=True)
-
-    assert len(calls) == n_calls
-    assert processed is kept
-    expected = result if kept else before
-    assert pp.image.tobytes() == expected.tobytes()
+    assert seen == [used, ("tab text", "tab negative")]
 
 
 @pytest.mark.parametrize("cancel_flag", ["skipped", "interrupted", None])
@@ -1092,6 +1230,132 @@ def test_skip_img2img_keeps_the_users_sampler_and_infotext():
     }
     # The throwaway pass, and later batch iterations, keep their values.
     assert (p.steps, p.sampler_name, p.width, p.height) == (1, "Euler", 128, 128)
+
+
+def _bong_tangent(n):
+    """Forge Neo's Bong Tangent schedule (modules/sd_schedulers.py)."""
+    from math import atan, pi
+
+    def half(steps, slope, pivot, start, end):
+        top = ((2 / pi) * atan(slope * pivot) + 1) / 2
+        low = ((2 / pi) * atan(-slope * ((steps - 1) - pivot)) + 1) / 2
+        return [
+            (((2 / pi) * atan(-slope * (x - pivot)) + 1) / 2 - low)
+            * (1 / (top - low)) * (start - end) + end
+            for x in range(steps)
+        ]
+
+    n += 2
+    first = pivot = int(n * 0.6)
+    slope = 0.2 / (n / 40)
+    return half(first, slope, pivot, 1.0, 0.5)[:-1] + half(
+        n - first, slope, pivot - first, 0.5, 0.0
+    )
+
+
+@pytest.mark.parametrize(
+    ("scheduler", "steps"),
+    [
+        # The label, and the name an API request can give.
+        ("Bong Tangent", 2), ("bong_tangent", 2),
+        # Unchanged: any other one, and a WebUI without schedulers.
+        ("Automatic", 1), ("Karras", 1), (None, 1), ("missing", 1),
+    ],
+)
+def test_skip_img2img_runs_with_the_bong_tangent_scheduler(scheduler, steps):
+    # With one step its schedule divides by zero: the whole generation failed.
+    from adetailer.args import ADetailerArgs, SkipImg2ImgOrig
+
+    runtime = _load_script(
+        methods={"process", "set_skip_img2img", "get_steps", "get_scheduler"},
+        opts=SimpleNamespace(data={}),
+        is_img2img_inpaint=lambda _p: False,
+        SkipImg2ImgOrig=SkipImg2ImgOrig,
+    )
+    script = runtime.AfterDetailerScript()
+    script.is_ad_enabled = lambda *_args: True
+    script.get_args = lambda *_args: []
+    script.extra_params = lambda _args: {}
+    p = SimpleNamespace(
+        init_images=[object()], width=1024, height=768, steps=30,
+        sampler_name="DPM++ 2M", extra_generation_params={},
+    )
+    if scheduler != "missing":
+        p.scheduler = scheduler
+
+    def check(user_steps, user_sampler):
+        script.process(p, True, True, {})
+        assert (p.steps, p.sampler_name, p.width, p.height) == (steps, "Euler", 128, 128)
+        assert (p._ad_orig.steps, p._ad_orig.sampler_name) == (user_steps, user_sampler)
+        assert p.extra_generation_params["Steps"] == user_steps
+        assert script.get_steps(p, ADetailerArgs()) == user_steps
+
+    check(30, "DPM++ 2M")
+    if steps == 2:
+        with pytest.raises(ZeroDivisionError):
+            _bong_tangent(1)
+        # 1.0, the middle and 0: one sigma more than the steps.
+        assert _bong_tangent(p.steps) == pytest.approx([1.0, 0.5, 0.0])
+    # Batch count and loopback: the throwaway values are not the user's.
+    check(30, "DPM++ 2M")
+    # The img2img Batch tab puts a file's own steps and sampler.
+    p.steps, p.sampler_name = 12, "Euler a"
+    check(12, "Euler a")
+    # The scheduler stays the user's, also for the detailer pass.
+    if scheduler != "missing":
+        assert p.scheduler == scheduler
+        assert script.get_scheduler(p, ADetailerArgs()) == {"scheduler": scheduler}
+
+
+def _host_result(p, images):
+    """What Processed.__init__ of the WebUI copies from p."""
+    return SimpleNamespace(
+        images=images, infotexts=["", ""], width=p.width, height=p.height,
+        steps=p.steps, sampler_name=p.sampler_name,
+    )
+
+
+def test_skip_img2img_gives_the_result_the_users_size_steps_and_sampler():
+    # The JSON of the result ("info" of an API answer, and log.csv of the Save
+    # button) said 128x128, 1 step, Euler.
+    from adetailer.args import SkipImg2ImgOrig
+
+    runtime = _load_script(
+        methods={"set_skip_img2img", "postprocess"},
+        functions={"end_resolved_prompts"},
+        is_img2img_inpaint=lambda _p: False,
+        SkipImg2ImgOrig=SkipImg2ImgOrig,
+        end_resolved_prompts=lambda _p: None,
+    )
+    script = runtime.AfterDetailerScript()
+
+    def values(of):
+        return of.width, of.height, of.steps, of.sampler_name
+
+    throwaway = (128, 128, 1, "Euler")
+    for skip in (True, False):
+        p = SimpleNamespace(
+            init_images=[object()], width=1024, height=768, steps=30,
+            sampler_name="DPM++ 2M", extra_generation_params={},
+        )
+        script.set_skip_img2img(p, True, skip, {})
+        result = _host_result(p, [object()])
+        script.postprocess(p, result)
+        assert values(result) == (1024, 768, 30, "DPM++ 2M")
+        assert (values(p) == throwaway) is skip
+        if not skip:
+            continue
+        # The stand-in result of postprocess_image() has no pictures.
+        empty = _host_result(p, [])
+        script.postprocess(p, empty)
+        assert values(empty) == throwaway
+        # The next file of the img2img Batch tab, at its own size.
+        p.width, p.height = 640, 960
+        script.set_skip_img2img(p, True, True, {})
+        result = _host_result(p, [object()])
+        script.postprocess(p, result)
+        assert values(result) == (640, 960, 30, "DPM++ 2M")
+        assert values(p) == throwaway
 
 
 def _skip_img2img_paste_key():
@@ -5602,7 +5866,8 @@ class _FakeControlNetUnit:
         ("standard", "control_v11p_sd15_inpaint", False),
         # "Passthrough" keeps them on purpose.
         ("standard", "Passthrough", True),
-        # Forge's own ControlNet is not driven by these arguments.
+        # On Forge "None" takes the ControlNet script out of the pass instead
+        # (test_forge_controlnet_none_leaves_the_controlnet_script_out).
         ("forge", "None", True),
     ],
 )
@@ -5643,6 +5908,89 @@ def test_the_main_pictures_controlnet_units_are_off_in_the_pass(controlnet, mode
     assert (unit.enabled, api_unit) == (True, {"module": "canny", "enabled": True})
     assert unit.input_mode.value == "batch"
     assert settings == {"enabled": True}
+
+
+class _NeoControlNet:
+    """The built-in ControlNet of Forge Neo: it reads only the units among the
+    arguments, and keeps what it prepared for the pictures of the job."""
+
+    filename = "extensions-builtin/sd_forge_controlnet/scripts/controlnet.py"
+
+    def __init__(self):
+        self.current_params = {}
+
+    def process(self, p):
+        units = [arg for arg in p.script_args if isinstance(arg, _FakeControlNetUnit)]
+        self.current_params = {k: "map" for k, unit in enumerate(units) if unit.enabled}
+
+    def before_every_sampling(self, _p):
+        return self.current_params[0]
+
+    def postprocess(self, _p):
+        self.current_params = {}
+
+
+@pytest.mark.parametrize(
+    ("controlnet", "model", "only_selected", "names", "runs"),
+    [
+        ("forge", "None", False, "soft_inpainting", False),
+        ("forge", "None", True, "soft_inpainting, controlnet", False),
+        ("forge", "None", True, "soft_inpainting", False),
+        # "Passthrough" keeps the main units on purpose.
+        ("forge", "Passthrough", False, "soft_inpainting", True),
+        ("forge", "Passthrough", True, "soft_inpainting", True),
+        # AUTOMATIC1111 keeps the script, with its units switched off.
+        ("standard", "None", False, "soft_inpainting", True),
+    ],
+)
+def test_forge_controlnet_none_leaves_the_controlnet_script_out(
+    controlnet, model, only_selected, names, runs
+):
+    # With "Apply only selected scripts" off, or "controlnet" in the list,
+    # "None" detailed every region with the main picture's ControlNet units.
+    from collections.abc import Sequence
+    from typing import Any
+
+    from adetailer.args import BUILTIN_SCRIPT, ADetailerArgs
+
+    script = _i2i_script(
+        methods={"disable_controlnet_units", "script_filter", "script_args_copy"},
+        controlnet_type=controlnet, copy=copy, Sequence=Sequence, Any=Any,
+        opts=SimpleNamespace(data={
+            "ad_only_selected_scripts": only_selected, "ad_script_names": names,
+        }),
+        SCRIPT_DEFAULT="soft_inpainting", BUILTIN_SCRIPT=BUILTIN_SCRIPT,
+    )
+    del script.script_filter  # the real one
+    net = _NeoControlNet()
+    soft = SimpleNamespace(filename="extensions-builtin/soft/scripts/soft_inpainting.py")
+    runner = SimpleNamespace(alwayson_scripts=[net, soft], callback_map={})
+    p = _txt2img_p()
+    p.scripts, p.script_args = runner, [_FakeControlNetUnit()]
+    args = ADetailerArgs(ad_model="face_yolov8n.pt", ad_controlnet_model=model)
+    net.process(p)
+
+    for _batch in range(2):
+        if not runs:
+            # The main picture of each batch still has its own ControlNet.
+            assert net.before_every_sampling(p) == "map"
+        i2i = script.get_i2i_p(p, args, Image.new("RGB", (64, 64)))
+        assert i2i.scripts.alwayson_scripts == ([net, soft] if runs else [soft])
+        for hook in ("process", "postprocess"):
+            for one in i2i.scripts.alwayson_scripts:
+                getattr(one, hook, lambda _p: None)(i2i)
+        assert runner.alwayson_scripts == [net, soft]
+
+
+def test_forge_controlnet_none_without_a_script_runner():
+    # "Run ADetailer on an image" and the preview's pass have none.
+    from adetailer.args import ADetailerArgs
+
+    script = _i2i_script()
+    i2i = script.get_i2i_p(
+        _txt2img_p(), ADetailerArgs(ad_model="face_yolov8n.pt"), Image.new("RGB", (64, 64))
+    )
+    assert i2i.scripts is None
 
 
 @pytest.mark.parametrize(
@@ -7256,6 +7604,28 @@ def test_the_docs_quote_the_host_settings_by_the_label_each_host_shows():
             {"ad_strip_loras": True},
             "smiling detailed", "detailed",
         ),
+        # Strip LoRAs leaves their trigger phrases out too, but not the same
+        # words typed in the tab.
+        (
+            "portrait <lora:style (cool look):1>",
+            "[CLASS=face]cool look, smiling[/CLASS] detailed",
+            {"ad_strip_loras": True, "ad_use_lora_triggers": True},
+            "cool look, smiling detailed", "detailed",
+        ),
+        (
+            "portrait <lora:style (cool look):1>",
+            "[CLASS=eyes]iris[/CLASS] detailed",
+            {"ad_strip_loras": True, "ad_use_lora_triggers": True},
+            "detailed", "detailed",
+        ),
+        # A phrase that only another word holds is not in the prompt.
+        (
+            "portrait <lora:wash (ink):1>",
+            "[CLASS=face]pink ink[/CLASS] pink hair",
+            {"ad_use_lora_triggers": True},
+            "pink ink pink hair <lora:wash (ink):1>",
+            "pink hair <lora:wash (ink):1>, ink",
+        ),
     ],
 )
 def test_a_lora_named_in_another_class_block_still_reaches_the_region(
@@ -7292,6 +7662,83 @@ def test_a_lora_named_in_another_class_block_still_reaches_the_region(
 
     # A Merge and Invert background drops every block, like the hands.
     assert regions == [face, hand, hand]
+
+
+@pytest.mark.parametrize(
+    ("loras", "typed", "added"),
+    [
+        ("<lora:wash (ink):1>", "pink lips, eyes", ", ink"),
+        ("<lora:x (man):1>", "woman face", ", man"),
+        ("<lora:x (a+b!):1>", "eyes", ", a+b!"),
+        # There as whole words, whatever the case, the weight or the phrase
+        # around it.
+        ("<lora:wash (ink):1>", "ink, eyes", ""),
+        ("<lora:wash (ink):1>", "(INK:1.2), eyes", ""),
+        ("<lora:wash (ink):1>", "ink_wash, eyes", ""),
+        ("<lora:x (cool look):1>", "a cool look, eyes", ""),
+        ("<lora:x (a+b!):1>", "a+b!, eyes", ""),
+        # The same phrase in two LoRAs: once.
+        ("<lora:a_v1 (mika):.5> <lora:a_v2 (Mika):.5>", "eyes", ", mika"),
+        ("<lora:a (ink):.5> <lora:b (ink wash):.5>", "eyes", ", ink, ink wash"),
+    ],
+)
+def test_a_lora_trigger_phrase_is_added_unless_the_prompt_has_its_words(loras, typed, added):
+    # "ink" was taken as already there in "pink", so the LoRA worked without
+    # its phrase, and two LoRAs with the same phrase wrote it twice.
+    from adetailer.args import ADetailerArgs
+
+    runtime = _load_script(
+        methods=_INLINE_PROMPT_METHODS,
+        functions=_INLINE_PROMPT_FUNCTIONS,
+        assigns=_INLINE_PROMPT_ASSIGNS,
+        get_i=lambda _p: 0,
+    )
+    main = f"1girl {loras}"
+    p = SimpleNamespace(
+        prompt=main, all_prompts=[main], negative_prompt="", all_negative_prompts=[""]
+    )
+    args = ADetailerArgs(
+        ad_model="faces.pt", ad_prompt=typed, ad_use_main_loras=True,
+        ad_use_lora_triggers=True,
+    )
+
+    prompts, _negatives = runtime.AfterDetailerScript().get_prompt(p, args)
+
+    assert prompts == [f"{typed} {loras}{added}"]
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ("detailed face", ["detailed face"]),
+        ("", ["1girl"]),
+        ("[PROMPT], sharp", ["1girl, sharp"]),
+        ("a [SEP] b", ["a", "b"]),
+        # Typed by the user: it stays.
+        ("ink wash eyes", ["ink wash eyes"]),
+    ],
+)
+def test_strip_loras_leaves_their_trigger_phrases_out_too(typed, expected):
+    # Strip LoRAs wins over "Use LoRAs from main prompt", which the phrases
+    # need: the words of the style still reached the face.
+    from adetailer.args import ADetailerArgs
+
+    runtime = _load_script(
+        methods=_INLINE_PROMPT_METHODS,
+        functions=_INLINE_PROMPT_FUNCTIONS,
+        assigns=_INLINE_PROMPT_ASSIGNS,
+        get_i=lambda _p: 0,
+    )
+    main = "1girl <lora:wash (ink wash):1>"
+    p = SimpleNamespace(
+        prompt=main, all_prompts=[main], negative_prompt="", all_negative_prompts=[""]
+    )
+    args = ADetailerArgs(
+        ad_model="faces.pt", ad_prompt=typed, ad_use_main_loras=True,
+        ad_use_lora_triggers=True, ad_strip_loras=True,
+    )
+
+    assert runtime.AfterDetailerScript().get_prompt(p, args)[0] == expected
 
 
 def test_whole_picture_skip_img2img_canvas_is_rounded_down_to_a_multiple_of_8():
@@ -8021,10 +8468,22 @@ def test_an_xyz_prompt_search_replace_cell_pastes_back_the_same_prompts(
     assert script.get_prompt(photo(), pasted) == script.get_prompt(p, ADetailerArgs(**tab))
 
 
-def _sr_cell(tab, sr, *, main_too, main="a girl, beach <lora:style (ink wash):0.8>", classes=()):
+def _sr_cell(  # noqa: PLR0913
+    tab, sr, *, main_too, main="a girl, beach <lora:style (ink wash):0.8>", classes=(),
+    negative="blurry", strip=None, saved=None,
+):
     """An X/Y/Z "[ADetailer] Prompt S/R" cell: the prompts of its pass and
     those of the parameters it saves, pasted back without the axis. With
-    ``classes``, (prompt, negative) of each region; else the [SEP] parts."""
+    ``classes``, (prompt, negative) of each region; else the [SEP] parts.
+    With ``main_too`` the axis has already changed the main prompts, as the
+    host does. ``strip``: the strip_comments of the host's Comments script;
+    ``saved``: a dict that receives the parameters."""
+    if main_too:
+        main, negative = main.replace(*sr), negative.replace(*sr)
+    comments = SimpleNamespace(
+        script_class=type("ScriptStripComments", (), {"__module__": "comments.py"}),
+        module=SimpleNamespace(strip_comments=strip),
+    )
     from aaaaaa.p_method import get_i
     from adetailer.args import ADetailerArgs
 
@@ -8033,6 +8492,7 @@ def _sr_cell(tab, sr, *, main_too, main="a girl, beach <lora:style (ink wash):0.
         functions=_INLINE_PROMPT_FUNCTIONS,
         assigns=_INLINE_PROMPT_ASSIGNS,
         opts=SimpleNamespace(data={}),
+        scripts=SimpleNamespace(scripts_data=[comments] if strip else []),
         is_img2img_inpaint=lambda _p: False,
         get_i=get_i,
         suffix=_ui_suffix(),
@@ -8046,8 +8506,8 @@ def _sr_cell(tab, sr, *, main_too, main="a girl, beach <lora:style (ink wash):0.
 
     def photo(**extra):
         return SimpleNamespace(
-            iteration=0, batch_size=1, prompt=main, negative_prompt="blurry",
-            all_prompts=[main], all_negative_prompts=["blurry"],
+            iteration=0, batch_size=1, prompt=main, negative_prompt=negative,
+            all_prompts=[main], all_negative_prompts=[negative],
             extra_generation_params={}, **extra,
         )
 
@@ -8069,6 +8529,8 @@ def _sr_cell(tab, sr, *, main_too, main="a girl, beach <lora:style (ink wash):0.
     p = photo(_ad_xyz_prompt_sr=[SimpleNamespace(s=sr[0], r=sr[1], main=main_too)])
     script.process(p, True, False, {})
     params = p.extra_generation_params
+    if saved is not None:
+        saved.update(params)
     pasted = ADetailerArgs(
         **{
             **tab,
@@ -8077,6 +8539,124 @@ def _sr_cell(tab, sr, *, main_too, main="a girl, beach <lora:style (ink wash):0.
         }
     )
     return used(p, ADetailerArgs(**tab)), used(photo(), pasted)
+
+
+@pytest.mark.parametrize("host", ["automatic1111", "neo"])
+@pytest.mark.parametrize("main_too", [False, True])
+@pytest.mark.parametrize(
+    ("tab", "sr", "classes", "expected"),
+    [
+        # The S/R removes the whole text of the tab, or of one part.
+        ({"ad_prompt": "smile"}, ("smile", ""), (), (["a girl, green eyes"], ["blurry"])),
+        (
+            {"ad_prompt": "sharp", "ad_negative_prompt": "smile"}, ("smile", ""),
+            (), (["sharp"], ["blurry"]),
+        ),
+        (
+            {"ad_prompt": "red [SEP] smile", "ad_prompt_append": "sharp"}, ("smile", ""),
+            (), (["red, sharp", "a girl, green eyes, sharp"], ["blurry"]),
+        ),
+        # Or the whole [CLASS=...] block.
+        (
+            {"ad_prompt": "[CLASS=face]smile[/CLASS]"}, ("[CLASS=face]smile[/CLASS]", ""),
+            ("face", "hand"), [("a girl, green eyes", "blurry")] * 2,
+        ),
+        # Unchanged: a token that matches nothing leaves the part empty.
+        ({"ad_prompt": "[PROMPT=hat] smile"}, ("smile", ""), (), ([""], ["blurry"])),
+        ({"ad_prompt": "[PROMPT=hat]"}, ("smile", ""), (), ([""], ["blurry"])),
+        ({"ad_prompt": "big smile"}, ("smile", ""), (), (["big "], ["blurry"])),
+    ],
+)
+def test_an_sr_that_removes_the_text_gives_the_prompt_the_saved_parameters_give(
+    tab, sr, classes, expected, main_too, host
+):
+    # The second value of the axis empty, to compare with and without a word:
+    # the region ran with an empty prompt, and the picture's parameters, where
+    # an empty prompt means the main one, gave another picture.
+    strip = _a1111_strip_comments if host == "automatic1111" else _neo_strip_comments
+    cell, pasted = _sr_cell(
+        tab, sr, main_too=main_too, main="a girl, green eyes", classes=classes, strip=strip
+    )
+
+    assert cell == expected
+    assert pasted == expected
+
+
+def test_an_sr_that_leaves_only_a_comment_saves_the_prompt_the_pass_used():
+    # "(AD 1st)" with the word in the main prompt too: the comment alone would
+    # paste back as the main prompt with the word in it.
+    saved = {}
+    cell, pasted = _sr_cell(
+        {"ad_prompt": "smile # note"}, ("smile", "grin"), main_too=False,
+        main="a girl, smile", strip=_a1111_strip_comments, saved=saved,
+    )
+    # Text left: the comment is kept, as before.
+    assert saved["ADetailer prompt"] == "grin # note"
+    assert pasted == cell
+
+    cell, pasted = _sr_cell(
+        {"ad_prompt": "smile # note"}, ("smile", ""), main_too=False,
+        main="a girl, smile", strip=_a1111_strip_comments,
+    )
+    assert cell[0] == ["a girl, "]
+    assert [part.strip() for part in pasted[0]] == ["a girl,"]
+
+
+@pytest.mark.parametrize("main_too", [False, True])
+@pytest.mark.parametrize("field", ["ad_prompt", "ad_negative_prompt"])
+@pytest.mark.parametrize(
+    ("typed", "face", "hand", "saved"),
+    [
+        (
+            "[PROMPT=freckles] [CLASS=hand] five blue fingers [/CLASS]",
+            "", "five red fingers", "[PROMPT=freckles] [CLASS=hand] five red fingers [/CLASS]",
+        ),
+        (
+            "[CLASS=face] [PROMPT=freckles] [/CLASS] [CLASS=hand] five fingers [/CLASS]",
+            "", "five fingers", None,
+        ),
+        # A token that brings text next to an empty one: saved as its text,
+        # which the "(AD 1st)" axis replaces only in this cell.
+        (
+            "[CLASS=face] [PROMPT=hair] [/CLASS] [CLASS=hand] [PROMPT=freckles] [/CLASS]",
+            "red hair", "", "[CLASS=face] red hair [/CLASS] [CLASS=hand] [PROMPT=freckles] [/CLASS]",
+        ),
+        (
+            "[PROMPT=hair], [PROMPT=freckles] [CLASS=hand] five [/CLASS]",
+            "red hair", "red hair five", None,
+        ),
+        # A comment that holds a token is not part of the prompt.
+        (
+            "[PROMPT=freckles] [CLASS=hand] five [/CLASS] # [PROMPT=hair]",
+            "", "five", None,
+        ),
+        # Unchanged: every token brings text.
+        (
+            "[CLASS=face] [PROMPT=hair] [/CLASS] [CLASS=hand] [PROMPT=1girl] [/CLASS]",
+            "red hair", "1girl", "[CLASS=face] red hair [/CLASS] [CLASS=hand] 1girl [/CLASS]",
+        ),
+    ],
+)
+def test_xyz_prompt_sr_next_to_a_class_block_saves_the_empty_token(
+    typed, face, hand, saved, field, main_too
+):
+    # The token that matched nothing was dropped from the saved parameters
+    # because the part still held a block: pasted back, the region that ran
+    # with an empty prompt got the whole main one.
+    params = {}
+    cell, pasted = _sr_cell(
+        {"ad_prompt": "sharp", field: typed}, ("blue", "red"), main_too=main_too,
+        main="1girl, blue hair", negative="1girl, blue hair", classes=("face", "hand"),
+        strip=_a1111_strip_comments, saved=params,
+    )
+
+    k = field == "ad_negative_prompt"
+    got = [" ".join(region[k].replace(",", " ").split()) for region in cell]
+    assert got == [face, hand]
+    assert pasted == cell
+    if saved:
+        key = "ADetailer negative prompt" if k else "ADetailer prompt"
+        assert params[key] == saved
 
 
 @pytest.mark.parametrize("main_too", [False, True])
@@ -11138,9 +11718,9 @@ def test_an_sr_that_changed_the_main_prompt_replaces_it_once(ad_prompt, main, ex
     assert negative == ["big smile lines"]
 
 
-def test_an_sr_to_nothing_leaves_the_tab_text_blank():
-    # The blank check reads the text as typed: a tab whose own text the axis
-    # removes does not become the main prompt.
+def test_an_sr_to_nothing_gives_the_tab_the_main_prompt():
+    # As a tab with no text of its own: the parameters saved with the image
+    # have no other way to say it, and gave the main prompt when pasted.
     from adetailer.args import ADetailerArgs
 
     runtime = _prompt_sr_script()
@@ -11153,7 +11733,7 @@ def test_an_sr_to_nothing_leaves_the_tab_text_blank():
         p, ADetailerArgs(ad_model="face_yolov8n.pt", ad_prompt="smile")
     )
 
-    assert positive == [""]
+    assert positive == ["a woman, "]
 
 
 @pytest.mark.parametrize(
