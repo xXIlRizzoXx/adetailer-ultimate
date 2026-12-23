@@ -153,6 +153,40 @@ def _disable_ultralytics_events() -> None:
             continue
 
 
+def _open_files_by_their_own_path() -> None:
+    """Make Ultralytics open a file that exists with the path it is given.
+
+    It takes the apostrophes out of the path of every .pt before it looks for
+    the file, so no YOLO detector loaded from a folder such as "it's here",
+    and it can give a "hand_yolov5s.pt" the "u" name of its own YOLOv5
+    weights. Anything that is not a file (a text model it downloads), and
+    those weights themselves, still go through its own function. Put in place
+    once and left there: two threads can load a detector at the same time.
+    Best-effort, as above: without that function nothing changes.
+    """
+    import importlib
+
+    try:
+        downloads = importlib.import_module("ultralytics.utils.downloads")
+        original = downloads.attempt_download_asset
+        if getattr(original, "_adetailer", False):
+            return
+
+        def attempt_download_asset(file, *args, **kwargs):
+            try:
+                path = Path(file)
+                if path.is_file() and not path.name.startswith(("yolov3", "yolov5")):
+                    return str(file)
+            except Exception:  # noqa: BLE001 — not a path
+                pass
+            return original(file, *args, **kwargs)
+
+        attempt_download_asset._adetailer = True
+        downloads.attempt_download_asset = attempt_download_asset
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # Detectors kept loaded while one WebUI job runs (one click on Generate with
 # all its images, tabs and X/Y/Z cells, or one "Run ADetailer on an image"
 # with its whole folder), so the .pt file is not read and the model rebuilt
@@ -395,6 +429,7 @@ def ultralytics_predict(
         raise
 
     _disable_ultralytics_events()
+    _open_files_by_their_own_path()
     try:
         # keep_loaded: reuse the model loaded earlier in the same WebUI job.
         model, kept_imgsz = _load_detector(YOLO, model_path, device, keep_loaded)

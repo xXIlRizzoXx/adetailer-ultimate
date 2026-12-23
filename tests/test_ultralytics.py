@@ -1,3 +1,4 @@
+import re
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -903,3 +904,101 @@ def test_plain_preview_is_skipped_by_an_old_plot(tmp_path, monkeypatch):
     )
     assert result.bboxes and result.preview is not None
     assert result.preview_plain is None
+
+
+def _fake_ultralytics_downloads(monkeypatch, *, found=True):
+    """Ultralytics as it opens a .pt: attempt_download_asset() takes the
+    apostrophes out of the path and gives a YOLOv5 file its "u" name before it
+    looks for the file, then the result is opened."""
+    asked, opened = [], []
+
+    def attempt_download_asset(file, repo="ultralytics/assets", **kwargs):
+        asked.append((str(file), repo, kwargs))
+        name = re.sub(r"(yolov5[nsmlx])\.pt$", r"\1u.pt", str(file).strip())
+        return name.replace("'", "")
+
+    downloads = ModuleType("ultralytics.utils.downloads")
+    if found:
+        downloads.attempt_download_asset = attempt_download_asset
+    module = ModuleType("ultralytics")
+
+    class YOLO:
+        def __init__(self, path):
+            # torch_safe_load() imports the function at each call.
+            look = getattr(
+                sys.modules["ultralytics.utils.downloads"], "attempt_download_asset", str
+            )
+            opened.append(look(path))
+            with open(opened[-1], "rb"):
+                pass
+            self.names = {0: "face", 1: "hand"}
+
+        def __call__(self, image, **kwargs):
+            return [_FakeResult(self.names, [0.0])]
+
+    module.YOLO = YOLO
+    monkeypatch.setitem(sys.modules, "ultralytics", module)
+    monkeypatch.setitem(sys.modules, "ultralytics.utils.downloads", downloads)
+    return downloads, asked, opened
+
+
+@pytest.mark.parametrize(
+    "file",
+    ["it's here/hand.pt", "anna's_hand.pt", "it's here/anna's_hand.pt", "hand_yolov5s.pt", "hand.pt"],
+)
+def test_a_detector_is_opened_with_the_path_it_has(tmp_path, monkeypatch, file):
+    # Ultralytics takes the apostrophes out of the path it is given: with one
+    # in the file's name or in any folder above it, no YOLO detector loaded,
+    # with an error about a file that does not exist.
+    _downloads, asked, opened = _fake_ultralytics_downloads(monkeypatch)
+    model = tmp_path / file
+    model.parent.mkdir(exist_ok=True)
+    model.write_bytes(b"x")
+    get_model_class_names.cache_clear()
+    try:
+        assert get_model_class_names(str(model)) == ["face", "hand"]
+        result = ultralytics_predict(str(model), Image.new("RGB", (4, 4)))
+    finally:
+        get_model_class_names.cache_clear()
+
+    assert result.class_names == ["face"]
+    assert set(opened) == {str(model)}
+    # Nothing was looked for, or downloaded, for a file that is there.
+    assert asked == []
+
+
+def test_what_is_not_a_file_is_still_looked_up_by_ultralytics(tmp_path, monkeypatch):
+    # A text model it downloads, its own YOLOv5 weights, a path in quotes.
+    from adetailer.ultralytics import _open_files_by_their_own_path
+
+    downloads, asked, _opened = _fake_ultralytics_downloads(monkeypatch)
+    original = downloads.attempt_download_asset
+    own = tmp_path / "yolov5s.pt"
+    own.write_bytes(b"x")
+
+    _open_files_by_their_own_path()
+    replaced = downloads.attempt_download_asset
+    assert replaced is not original
+    _open_files_by_their_own_path()
+    assert downloads.attempt_download_asset is replaced  # once
+
+    assert replaced("mobileclip.ts", repo="other/assets", release="v1") == "mobileclip.ts"
+    assert replaced(own) == str(tmp_path / "yolov5su.pt")
+    gone = str(tmp_path / "it's gone.pt")
+    assert replaced(gone) == gone.replace("'", "")
+    assert asked == [
+        ("mobileclip.ts", "other/assets", {"release": "v1"}),
+        (str(own), "ultralytics/assets", {}),
+        (gone, "ultralytics/assets", {}),
+    ]
+
+
+def test_detection_works_with_an_ultralytics_without_that_function(tmp_path, monkeypatch):
+    model = tmp_path / "hand.pt"
+    model.write_bytes(b"x")
+    downloads, _asked, opened = _fake_ultralytics_downloads(monkeypatch, found=False)
+    assert ultralytics_predict(str(model), Image.new("RGB", (4, 4))).class_names == ["face"]
+    assert not hasattr(downloads, "attempt_download_asset")
+    monkeypatch.setitem(sys.modules, "ultralytics.utils.downloads", SimpleNamespace())
+    assert ultralytics_predict(str(model), Image.new("RGB", (4, 4))).class_names == ["face"]
+    assert set(opened) == {str(model)}

@@ -630,3 +630,125 @@ def test_a_webui_without_distilled_cfg_saves_the_same_parameters(monkeypatch):
     own = job.start()
 
     assert job.image_parameters() == own
+
+
+# ── Forge Neo: the photo of img2img as the reference picture ────────────────
+
+
+class _NeoImg2Img:
+    """Forge Neo's img2img with an edit model: init() leaves the photo on the
+    model loaded, waiting for the prompt, and the prompt that is encoded takes
+    it as its reference; a prompt found in the cache does not."""
+
+    def __init__(self, monkeypatch, tab, *, reference=True):
+        self.tab, self.reference = tab, reference
+        self.dynamic = _forge_neo(monkeypatch)
+        self.data = SimpleNamespace(sd_model=None)
+        monkeypatch.setitem(
+            sys.modules, "modules.sd_models", SimpleNamespace(model_data=self.data)
+        )
+        self.wanted, self.loaded = "main", None
+        self.cache = [None, None]  # the class's own, shared by the generations
+        self.encoded = 0  # main prompts encoded
+
+    def reload(self):
+        if self.loaded != self.wanted:
+            self.dynamic.reset()
+            self.data.sd_model = SimpleNamespace(ref_latents=[], ini_latent=None)
+            self.loaded = self.wanted
+
+    def init(self, photo):
+        if self.reference:
+            self.data.sd_model.ini_latent = photo
+
+    def encode(self, prompt, photo, cache):
+        key = (prompt, self.wanted, id(photo))
+        if cache[0] == key:
+            return
+        model = self.data.sd_model
+        waiting = [] if model.ini_latent is None else [model.ini_latent]
+        self.dynamic.ref_latents, model.ini_latent = waiting, None
+        cache[0] = key
+        self.encoded += cache is self.cache
+
+    def on_pass(self):
+        main, self.wanted = self.wanted, self.tab or self.wanted
+        self.reload()
+        self.init(_CROP)
+        self.encode("face", _CROP, [None, None])
+        self.wanted = main
+
+    def generate(self, prompts, photo=_PHOTO, *, crash=False):
+        """The references each image of the job was drawn with."""
+        job = _Host([_tab()], on_pass=self.on_pass)
+        job.p.cached_c = self.cache
+        self.reload()
+        job.start()
+        if photo is not None:
+            job.p.init_images = [photo]
+            self.init(photo)
+        seen = []
+        for n, prompt in enumerate(prompts):
+            self.reload()
+            _host_before_process_batch(job, n)
+            self.encode(prompt, photo, job.p.cached_c)
+            seen.append(list(self.dynamic.ref_latents))
+            job.image_parameters()
+        if not crash:
+            job.script.postprocess(job.p, SimpleNamespace(images=[job.image]))
+        return seen
+
+    def run_on_an_image(self):
+        job = _Host([_tab()], on_pass=self.on_pass, standalone=True)
+        args = job.script.get_args(job.p, True, False, *job.tabs)[0]
+        self.reload()
+        job.script._postprocess_image_inner(job.p, SimpleNamespace(image=job.image), args)
+
+
+@pytest.mark.parametrize("crash", [False, True])
+@pytest.mark.parametrize("tab", ["main + own VAE", "SDXL", None])
+def test_the_photo_of_img2img_stays_the_reference_of_the_next_generations(
+    monkeypatch, tab, crash
+):
+    # The pass of a tab with a model of its own makes the WebUI load the main
+    # one again, which empties the references, and the same prompt with the
+    # same photo was found in the cache: the photo was not a reference any
+    # more, from the second Generate on.
+    neo = _NeoImg2Img(monkeypatch, tab)
+
+    for _ in range(3):
+        assert neo.generate(["a girl"], crash=crash) == [[_PHOTO]]
+    assert neo.encoded == (1 if tab is None else 3)
+    # Batch count 2: the photo waits only for the first batch.
+    assert neo.generate(["a girl", "a girl"], crash=crash) == [[_PHOTO]] * 2
+
+
+def test_the_photo_stays_the_reference_after_run_adetailer_on_an_image(monkeypatch):
+    neo = _NeoImg2Img(monkeypatch, "main + own VAE")
+    neo.generate(["a girl"])
+    neo.run_on_an_image()
+    assert neo.generate(["a girl"]) == [[_PHOTO]]
+
+
+@pytest.mark.parametrize("case", ["reference off", "txt2img", "no model", "no cache", "not Neo"])
+def test_the_prompt_in_cache_is_left_alone_without_a_photo_waiting(monkeypatch, case):
+    neo = _NeoImg2Img(monkeypatch, "SDXL", reference=case != "reference off")
+    photo = None if case == "txt2img" else _PHOTO
+    for _ in range(2):
+        assert neo.generate(["a girl"], photo) == [[] if photo is None or not neo.reference else [photo]]
+    if case in ("reference off", "txt2img"):
+        assert neo.encoded == 1
+    neo.reload()
+    neo.init(_PHOTO)
+    job = _Host([_tab()])
+    job.p.cached_c = ["key", "conds"]
+    if case != "txt2img":
+        job.p.init_images = [_PHOTO]
+    if case == "no model":
+        neo.data.sd_model = None
+    elif case == "no cache":
+        del job.p.cached_c
+    elif case == "not Neo":
+        monkeypatch.delitem(sys.modules, "backend.args")
+    _host_before_process_batch(job, 0)
+    assert getattr(job.p, "cached_c", ["key"])[0] == "key"

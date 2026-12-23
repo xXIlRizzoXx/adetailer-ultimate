@@ -93,7 +93,8 @@ def _load_runtime(**host_globals):
             "_repeated_lora_note", "_unapplied_lora_note", "_pass_model",
             "_anima_reference_off", "_anima_reference_restore",
             "_forge_other_model_pending", "_save_references", "_restore_references",
-            "_drop_waiting_crop", *_MODEL_CHANGE_FUNCTIONS,
+            "_drop_waiting_crop", "_back_from_vae_size", "_back_to_overlay_size",
+            *_MODEL_CHANGE_FUNCTIONS,
             *(_MAIN_WILDCARD_FUNCTIONS - set(host_globals)),
             *(_FAMILY_WARNING_FUNCTIONS - set(host_globals)),
         }:
@@ -120,7 +121,10 @@ def _load_runtime(**host_globals):
             for method in node.body:
                 method.decorator_list = []
             selected.append(node)
-    namespace = {"Path": Path, "sys": sys, "re": re, **_NETWORK_HASHES, **host_globals}
+    namespace = {
+        "Path": Path, "sys": sys, "re": re, "Image": Image,
+        "is_img2img_inpaint": lambda _p: False, **_NETWORK_HASHES, **host_globals,
+    }
     module = ast.Module(body=selected, type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), str(_SCRIPT_PATH), "exec"), namespace)
     return SimpleNamespace(**namespace)
@@ -624,12 +628,18 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     if "fix_p2" in methods:
         functions = {
             *functions, "_vae_size_multiple", "_fit_vae_size", "_forge_other_model_pending",
+            "_pass_needs_only_8", "_pass_checkpoint_info",
+            *({"_model_file_facts"} - set(host_globals)),
         }
-        assigns = {*assigns, "_MODEL_OVERRIDES", "_VAE_SIZE_REPORTED"}
+        assigns = {
+            *assigns, "_MODEL_OVERRIDES", "_VAE_SIZE_REPORTED", "_FILE_FACTS_SEEN",
+            "_PREFIXED_VAES",
+        }
     # And the inpaint size of "Strict", which asks what model the pass runs.
     if "get_optimal_crop_image_size" in methods:
         functions = {
-            *functions, "_pass_is_sdxl", *({"_model_file_facts"} - set(host_globals)),
+            *functions, "_pass_is_sdxl", "_pass_checkpoint_info",
+            *({"_model_file_facts"} - set(host_globals)),
         }
         assigns = {*assigns, "_FILE_FACTS_SEEN", "_PREFIXED_VAES"}
     # And the inline class blocks, whose empty weights are not text.
@@ -668,6 +678,10 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
             *functions, "_save_references", "_restore_references", "_drop_waiting_crop",
         }
         assigns = {*assigns, "_REFERENCE_STATE"}
+        # And gives a whole picture back at its size.
+        functions = {*functions, "_back_from_vae_size", "_back_to_overlay_size"}
+        host_globals.setdefault("Image", Image)
+        host_globals.setdefault("is_img2img_inpaint", lambda _p: False)
     if {"process", "_postprocess_image_inner", "postprocess_image", "before_process_batch"} & set(methods):
         functions = {*functions, *_MODEL_CHANGE_FUNCTIONS}
         assigns = {*assigns, "_DISTILLED_CFG_KEY"}
@@ -675,7 +689,7 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     if "before_process_batch" in methods:
         functions = {
             *functions, "_restore_references", "_rebind_img2img_sampler",
-            "_token_merging_again", "_pass_model",
+            "_token_merging_again", "_pass_model", "_encode_waiting_photo",
         }
         assigns = {*assigns, "_REFERENCE_STATE"}
     # And the hook that learns the main model's family when the generation starts.
@@ -706,7 +720,7 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         # And gives the model the img2img values of its preset (Flux, Flux's
         # anyway), and says in its status the values the pass used.
         functions = {
-            *functions, "_img2img_preset_values", "_used_values_note",
+            *functions, "_img2img_preset_values", "_neo_preset_i2i", "_used_values_note",
             *({"_standalone_family"} - set(host_globals)),
             # Which leaves out a tab checkpoint the pass does not use.
             *({"_setting_frozen"} - set(host_globals)),
@@ -1876,7 +1890,9 @@ def test_the_docs_say_that_reload_ui_forgets_the_models_seen_loaded():
         "modules": SimpleNamespace(sd_models=SimpleNamespace(model_data=classic_data)),
         "opts": SimpleNamespace(**_CLASSIC_FORGE_UI_DEFAULTS),
     }
-    names = {*_FAMILY_WARNING_FUNCTIONS, "_standalone_family", "_img2img_preset_values"}
+    names = {
+        *_FAMILY_WARNING_FUNCTIONS, "_standalone_family", "_img2img_preset_values", "_neo_preset_i2i",
+    }
     assigns = {*_FAMILY_WARNING_ASSIGNS, "_NEO_PRESETS", "_PRESET_I2I_OPTIONS", "_FLUX_STANDALONE"}
     tab = ADetailerArgs()
     forge = _load_script(functions=names, assigns=assigns, **classic)
@@ -13185,7 +13201,10 @@ def test_the_troubleshooting_tells_the_base_settings_of_beta_3():
     )
     assert "28 steps, CFG scale 7" in bullet
     assert "From plus.10, on Forge Neo" in bullet
-    assert "preset in Settings for the family of its model" in bullet
+    assert "preset for the family of its model" in bullet
+    # Where the presets are is not the same in 2.33 and 2.34.
+    assert "preset in Settings" not in _public_docs()["README.md"]
+    assert "With Forge Neo 2.34, plus.10 does not find the presets" in bullet
     assert f"{flux['steps']} steps, CFG scale {flux['cfg_scale']:g}, {flux['sampler']}" in bullet
     assert f"the {flux['scheduler']} scheduler" in bullet
     assert "(#run-adetailer-on-an-image)" in bullet
@@ -13232,7 +13251,7 @@ def test_the_notes_say_whose_preset_gives_the_shift_with_a_tab_checkpoint():
     assert "runs instead, as in the entry above" not in line
 
     runtime = _load_script(
-        functions={"_standalone_family", "_img2img_preset_values"},
+        functions={"_standalone_family", "_img2img_preset_values", "_neo_preset_i2i"},
         assigns={"_NEO_PRESETS", "_PRESET_I2I_OPTIONS", "_FLUX_STANDALONE"},
         _own_checkpoint=lambda _args: "xl-model.safetensors",
         _model_file_facts=lambda path: {"tab-file": ("sdxl", None)}.get(path),
@@ -24017,8 +24036,13 @@ def _a1111_data(model=None):
 def _vae_helpers(modules=None):
     host = {} if modules is None else {"modules": modules}
     return _load_script(
-        functions={"_vae_size_multiple", "_fit_vae_size", "_forge_other_model_pending"},
-        assigns={"_MODEL_OVERRIDES", "_VAE_SIZE_REPORTED"},
+        functions={
+            "_vae_size_multiple", "_fit_vae_size", "_forge_other_model_pending",
+            "_pass_needs_only_8", "_pass_checkpoint_info", "_model_file_facts",
+        },
+        assigns={
+            "_MODEL_OVERRIDES", "_VAE_SIZE_REPORTED", "_FILE_FACTS_SEEN", "_PREFIXED_VAES",
+        },
         **host,
     )
 
@@ -24234,25 +24258,32 @@ def test_anima_reference_comes_back_after_a_pass_that_fails():
 
 
 @pytest.mark.parametrize(
-    ("loaded", "wanted", "model", "sure_only", "multiple"),
+    ("loaded", "model", "file", "multiple"),
     [
         # The model loaded is the one the pass runs: its VAE decides.
-        ("main", "main", "sdxl", False, 8),
-        ("main", "main", "flux2", False, 16),
+        ("main", "sdxl", None, 8),
+        ("main", "flux2", None, 16),
         # Another model of the settings loads inside the pass (after a tab
         # with its own checkpoint, or a checkpoint picked without generating).
-        ("tab", "main", "sdxl", False, 16),
-        # With the whole picture redrawn only what is known for sure.
-        ("tab", "main", "sdxl", True, 8),
-        ("tab", "main", "flux2", True, 16),
+        ("tab", "sdxl", None, 16),
+        ("tab", "flux2", None, 16),
         # Forge's placeholder before the first model is loaded.
-        ("", "main", "placeholder", False, 16),
-        ("", "main", "placeholder", True, 8),
+        ("", "placeholder", None, 16),
+        # The file of that model says that its VAE needs only 8.
+        ("tab", "sdxl", _SDXL_KEYS, 8),
+        ("tab", "flux2", _SDXL_KEYS, 8),
+        ("", "placeholder", _SD15_KEYS, 8),
+        ("", "placeholder", _FLUX_KEYS, 8),
+        # Mugen: the UNet of SDXL, with the latent channels of Flux.2.
+        ("tab", "sdxl", {**_SDXL_KEYS, _UNET + "out.2.weight": (32, 320, 3, 3)}, 16),
     ],
 )
 def test_vae_size_multiple_when_the_pass_loads_another_model(
-    loaded, wanted, model, sure_only, multiple
+    tmp_path, loaded, model, file, multiple
 ):
+    wanted = "main"
+    if file is not None:
+        wanted = SimpleNamespace(filename=_header_file(tmp_path / "main.safetensors", file))
     runtime = _vae_helpers(_forge_data(loaded, wanted))
     models = {
         "sdxl": _forge_model(8, "backend.diffusion_engine.sdxl"),
@@ -24261,7 +24292,7 @@ def test_vae_size_multiple_when_the_pass_loads_another_model(
     }
     p2 = SimpleNamespace(sd_model=models[model], override_settings={})
 
-    assert runtime._vae_size_multiple(p2, sure_only=sure_only) == multiple
+    assert runtime._vae_size_multiple(p2) == multiple
 
 
 def test_vae_size_multiple_is_16_for_a_vae_that_packs_latent_pairs():
@@ -24272,7 +24303,6 @@ def test_vae_size_multiple_is_16_for_a_vae_that_packs_latent_pairs():
     p2 = SimpleNamespace(sd_model=model, override_settings={})
 
     assert runtime._vae_size_multiple(p2) == 16
-    assert runtime._vae_size_multiple(p2, sure_only=True) == 16
 
 
 def test_vae_size_line_is_printed_once_per_size(capsys):
@@ -24318,17 +24348,22 @@ def _fix_p2_runtime(modules, opts_data=None, shared_data=None):
 
 @pytest.mark.parametrize(
     ("only_masked", "loaded", "size"),
-    [(True, "tab", (992, 992)), (False, "tab", (1000, 1000)), (True, "main", (1000, 1000))],
+    [
+        (True, "tab", (992, 992)), (False, "tab", (992, 992)),
+        (True, "main", (1000, 1000)), (False, "main", (1000, 1000)),
+    ],
 )
-def test_fix_p2_whole_picture_keeps_the_size_unless_the_vae_needs_16(
+def test_fix_p2_remembers_the_size_of_a_whole_picture_it_took_to_16(
     only_masked, loaded, size
 ):
     from adetailer.args import ADetailerArgs
 
     runtime = _fix_p2_runtime(_forge_data(loaded, "main"))
-    # An SDXL model loaded while the pass may load another one: a crop goes to
-    # 16, which suits every VAE; the whole picture keeps its size.
+    # An SDXL model loaded while the pass may load another one: 16 suits every
+    # VAE. A crop is pasted back anyway; a whole picture goes back to its size
+    # after the pass. The value of the region before does not stay.
     p2 = SimpleNamespace(
+        _ad_full_size=(1, 1),
         width=1000, height=1000, denoising_strength=0.3, override_settings={},
         sd_model=_forge_model(8, "backend.diffusion_engine.sdxl"),
     )
@@ -24344,6 +24379,8 @@ def test_fix_p2_whole_picture_keeps_the_size_unless_the_vae_needs_16(
     )
 
     assert (p2.width, p2.height) == size
+    whole = not only_masked and size == (992, 992)
+    assert p2._ad_full_size == ((1000, 1000) if whole else None)
 
 
 @pytest.mark.parametrize("only_masked", [True, False])
@@ -24552,12 +24589,12 @@ def _pass_size(ratio, own_checkpoint=False, only_masked=True, **tab):
     return p2.width, p2.height
 
 
-def test_docs_say_which_whole_picture_pass_still_fails_with_a_16_multiple_vae():
-    # With "Inpaint only masked" off the size goes to 16 only for the VAE
-    # loaded: a tab's own Flux.2 checkpoint, which loads inside the pass, still
-    # gets 1000x1000 and stops with the einops error. The README promised "any
-    # inpaint size", and both texts said only that the picture keeps its size.
-    assert _pass_size(8, own_checkpoint=True, only_masked=False) == (1000, 1000)
+def test_docs_say_that_a_whole_picture_goes_to_16_and_back():
+    # With "Inpaint only masked" off the size went to 16 only for the VAE
+    # loaded: a tab's own Flux.2 checkpoint, which loads inside the pass, got
+    # 1000x1000 and stopped with the einops error, "one case is left" in both
+    # texts.
+    assert _pass_size(8, own_checkpoint=True, only_masked=False) == (992, 992)
     assert _pass_size(8, own_checkpoint=True) == (992, 992)
     assert _pass_size(16, only_masked=False) == (992, 992)
 
@@ -24567,15 +24604,14 @@ def test_docs_say_which_whole_picture_pass_still_fails_with_a_16_multiple_vae():
         ("CHANGELOG.md", "**With Flux.2 (Klein), MOSS, Qwen-Image 2.1, Mugen or PiD"),
     ):
         entry = _doc_line(doc, words)
-        assert "One case is left" in entry, doc
-        case = entry[entry.index("One case is left"):]
-        case = case[: case.index(". ", case.index("Use a size")) + 1]
+        assert "ne case is left" not in _public_docs()[doc], doc
         for fact in (
-            '"Inpaint only masked" off', "loads only inside the pass",
-            "not a multiple of 16", "can still fail with the einops error",
-            "multiple of 16, or turn \"Inpaint only masked\" on",
+            "a tab with its own checkpoint, VAE or modules",
+            "SD 1.5, SDXL or Flux", "outside the mask stays as it was",
         ):
-            assert fact in case, (doc, fact)
+            assert fact in entry, (doc, fact)
+        assert re.search(r"goes back to (its size|the size that the pass)", entry), doc
+        assert "smaller on a side" not in entry
 
 
 def test_readme_says_what_a_yoloe_detector_changes_for_the_class_options(tmp_path):
@@ -24699,9 +24735,9 @@ def test_readme_says_where_the_size_goes_to_a_multiple_of_16():
         )
         assert "on Forge and Forge Neo" in sentence, name
         assert link in sentence, name
-    # A whole picture goes to 16 only for the VAE of the model loaded.
-    assert "the VAE of the model loaded needs it" in lines["Skip"]
-    assert '"Inpaint only masked" on, when the pass may load another model' in lines["Size"]
+    # A whole picture goes back to its size after the pass.
+    assert "the image goes back to that size after it" in lines["Skip"]
+    assert 'comes back at 1000x1000 also with "Inpaint only masked" off' in lines["Size"]
     assert "a 1000x1000 picture records 992x992" in lines["Size"]
 
 
@@ -24720,3 +24756,344 @@ def test_readme_marks_an_entry_in_development_as_not_in_the_stable_release():
             legend = next(s for s in chapter.splitlines() if s.startswith("🟢 available"))
             assert "🟡 in development" in legend
             assert "none right now" not in legend
+
+
+# Debugging round 2 of plus.11: whole pictures redrawn at another size, and
+# the presets of Forge Neo 2.34.
+
+
+def _whole_picture_job(  # noqa: PLR0913
+    tmp_path, *, main="sdxl", loaded=None, own=None, size=(1000, 1000), regions=1,
+    fails=(), p=None, overlay=True, only_masked=False, tabs=1, forge=True, **settings,
+):
+    """The real get_i2i_p, fix_p2 and pass of a tab, on a host that loads the
+    model of the pass inside process_images, resizes a whole picture to the
+    size of the pass, stops when the VAE of that model cannot take the size
+    and lays the picture back outside the mask.
+    (the size of each pass, the picture before, the result, the masks)."""
+    import numpy as np
+
+    from aaaaaa.p_method import is_img2img_inpaint, is_inpaint_only_masked
+    from adetailer.args import ADetailerArgs, InpaintBBoxMatchMode
+    from adetailer.opts import dynamic_denoise_strength, optimal_crop_size
+
+    keys = {"sdxl": _SDXL_KEYS, "sd15": _SD15_KEYS, "flux": _FLUX_KEYS, "flux2": {"x": (1,)}}
+    infos = {
+        name: SimpleNamespace(filename=_header_file(tmp_path / f"{name}.safetensors", shapes))
+        for name, shapes in keys.items()
+    }
+    infos["old"] = SimpleNamespace(filename=str(tmp_path / "old.ckpt"))  # says nothing
+    params = {"checkpoint_info": infos[main]}
+    data = SimpleNamespace(forge_loading_parameters=params) if forge else SimpleNamespace()
+    host = SimpleNamespace(model=None)
+
+    def load(name):
+        host.name = name
+        host.model = _forge_model(16 if name == "flux2" else 8, "engine") if forge else object()
+        data.forge_hash = str({"checkpoint_info": infos[name]})
+
+    load(loaded or main)
+
+    class Img2Img:
+        sd_model = property(lambda _self: host.model)
+
+        def __init__(self, **fields):
+            self.__dict__.update({k: v for k, v in fields.items() if k != "sd_model"})
+
+        def close(self):
+            pass
+
+    sizes = []
+
+    def process_images(p2):
+        load(p2.override_settings.get("sd_model_checkpoint") or main)
+        sizes.append((p2.width, p2.height))
+        if len(sizes) - 1 in fails:
+            msg = "out of memory"
+            raise RuntimeError(msg)
+        if host.name == "flux2" and (p2.width % 16 or p2.height % 16):
+            msg = "can't divide axis of length 125 in chunks of 2"
+            raise RuntimeError(msg)
+        before, mask = p2.init_images[0], p2.image_mask
+        if not p2.inpaint_full_res:
+            before = before.resize((p2.width, p2.height), Image.LANCZOS)
+            mask = mask.resize((p2.width, p2.height))
+        result = before.copy()
+        result.paste("red", mask=mask)
+        result.info = {"parameters": "the pass's"}
+        return SimpleNamespace(images=[result])
+
+    rng = np.random.default_rng(0)
+    picture = Image.fromarray(rng.integers(0, 256, (size[1], size[0], 3), dtype=np.uint8))
+    masks = []
+    for k in range(regions):
+        masks.append(Image.new("L", size))
+        masks[k].paste(255, (100 + 300 * k, 100, 300 + 300 * k, 300))
+    state = SimpleNamespace(
+        interrupted=False, skipped=False, job_count=0,
+        assign_current_image=lambda _image: None,
+    )
+    pred = SimpleNamespace(preview=picture, bboxes=[list(m.getbbox()) for m in masks])
+    script = _i2i_script(
+        Img2Img,
+        methods={
+            "_postprocess_image_inner", "fix_p2", "get_dynamic_denoise_strength",
+            "get_optimal_crop_image_size", "get_each_tab_seed",
+        },
+        modules=SimpleNamespace(
+            sd_models=SimpleNamespace(checkpoint_aliases=infos, model_data=data)
+        ),
+        state=state,
+        shared=SimpleNamespace(
+            state=state, sd_model=host.model,
+            opts=SimpleNamespace(data={}, sd_model_checkpoint=main),
+        ),
+        opts=SimpleNamespace(data={}, overlay_inpaint=overlay),
+        time=time, copy=copy, get_i=lambda _p: 0, ordinal=str,
+        parse_csv=lambda text: text.split(","),
+        is_img2img_inpaint=is_img2img_inpaint,
+        is_inpaint_only_masked=is_inpaint_only_masked,
+        _ad_verbose=lambda: False,
+        _verbose_pass_header=lambda *_args: None,
+        _verbose_detection=lambda *_args: None,
+        disable_safe_unpickle=nullcontext,
+        ultralytics_predict=lambda *_args, **_kwargs: pred,
+        ensure_pil_image=lambda image, _mode: image,
+        process_images=process_images,
+        NansException=type("NansException", (Exception,), {}),
+        InpaintBBoxMatchMode=InpaintBBoxMatchMode,
+        dynamic_denoise_strength=dynamic_denoise_strength,
+        optimal_crop_size=optimal_crop_size,
+    )
+    script.ultralytics_device = "cpu"
+    script.get_prompt = lambda *_args: (["face"], [""])
+    script.get_ad_model = lambda _name: "model.pt"
+    # As inpaint_mask_filter: the masks at the size of the picture of now.
+    script.pred_preprocessing = lambda *_args: [m.resize(pp.image.size) for m in masks]
+    script.save_image = lambda *_args, **_kwargs: None
+    script.i2i_prompts_replace = lambda *_args: None
+    script._apply_inline_class_prompts = lambda *_args: None
+    script._apply_auto_class_guard = lambda *_args: None
+    script.compare_prompt = lambda *_args, **_kwargs: None
+    script.get_override_settings = lambda *_args: (
+        {} if own is None else {"sd_model_checkpoint": own}
+    )
+    outer = _txt2img_p(seed=1, subseed=1, all_seeds=[1], all_subseeds=[1])
+    outer.width, outer.height = size
+    vars(outer).update(p or {})
+    pp = SimpleNamespace(image=picture)
+    args = ADetailerArgs(
+        ad_model="face_yolov8n.pt", ad_inpaint_only_masked=only_masked, **settings
+    )
+    for n in range(tabs):
+        script._postprocess_image_inner(outer, pp, args, n=n)
+    return sizes, picture, pp.image, masks
+
+
+@pytest.mark.parametrize(
+    ("models", "passes"),
+    [
+        # The VAE of the pass needs 16, and another model is still loaded.
+        ({"own": "flux2"}, 992),
+        ({"main": "flux2", "loaded": "sdxl"}, 992),
+        ({"main": "flux2"}, 992),
+        # A model that needs 8, with Flux.2 still loaded or as the main one.
+        ({"loaded": "flux2"}, 1000),
+        ({"main": "flux2", "own": "sdxl"}, 1000),
+        ({"own": "sdxl"}, 1000),
+        ({"own": "sd15"}, 1000),
+        ({"own": "flux"}, 1000),
+        ({}, 1000),
+        # A file that does not say its model: 16 suits every VAE.
+        ({"own": "old"}, 992),
+        # AUTOMATIC1111 has no such VAE.
+        ({"own": "sd15", "forge": False}, 1000),
+        ({"own": "old", "forge": False}, 1000),
+    ],
+)
+@pytest.mark.parametrize("tabs", [1, 2])
+def test_a_whole_picture_is_detailed_at_the_multiple_of_its_vae_and_keeps_its_size(
+    tmp_path, capsys, models, passes, tabs
+):
+    # With "Inpaint only masked" off the VAE loaded decided, not the one of
+    # the pass: a tab's own Flux.2 checkpoint got 1000x1000 and stopped with
+    # the einops error, and a picture of an SDXL pass after a Flux.2 one came
+    # back at 992x992.
+    from PIL import ImageChops
+
+    sizes, before, after, masks = _whole_picture_job(tmp_path, regions=2, tabs=tabs, **models)
+
+    assert sizes == [(passes, passes)] * 2 * tabs
+    assert "failed" not in capsys.readouterr().err
+    assert after.size == before.size == (1000, 1000)
+    for mask in masks:
+        x0, y0, x1, y1 = mask.getbbox()
+        assert after.crop((x0 + 5, y0 + 5, x1 - 5, y1 - 5)).getcolors() == [(190 * 190, (255, 0, 0))]
+    # Outside the (blurred) masks not a pixel changed, region after region.
+    changed = ImageChops.difference(before, after).convert("L")
+    for mask in masks:
+        x0, y0, x1, y1 = mask.getbbox()
+        changed.paste(0, (x0 - 16, y0 - 16, x1 + 16, y1 + 16))
+    assert changed.getbbox() is None
+    assert after.info == {"parameters": "the pass's"}
+
+
+@pytest.mark.parametrize("fails", [(0,), (1,), (0, 1)])
+def test_a_region_that_fails_leaves_the_size_of_the_next_one_right(tmp_path, fails):
+    sizes, before, after, _masks = _whole_picture_job(
+        tmp_path, own="flux2", regions=2, fails=fails
+    )
+    assert sizes == [(992, 992)] * 2
+    assert after.size == before.size
+    assert (after is before) is (fails == (0, 1))
+
+
+@pytest.mark.parametrize(
+    ("separate", "passes", "result"),
+    [((512, 512), (512, 512), (512, 512)), ((1000, 1000), (992, 992), (1000, 1000)),
+     ((1000, 1024), (992, 1024), (1000, 1024))],
+)
+def test_a_whole_picture_still_takes_the_separate_size_in_txt2img(
+    tmp_path, separate, passes, result
+):
+    sizes, _before, after, _masks = _whole_picture_job(
+        tmp_path, own="flux2", size=(1024, 1024), ad_use_inpaint_width_height=True,
+        ad_inpaint_width=separate[0], ad_inpaint_height=separate[1],
+    )
+    assert sizes == [passes]
+    assert after.size == result
+
+
+def test_a_region_pasted_back_keeps_the_picture_as_the_host_gave_it(tmp_path):
+    sizes, _before, after, _masks = _whole_picture_job(tmp_path, own="flux2", only_masked=True)
+    assert sizes == [(992, 992)]
+    assert after.size == (1000, 1000)
+
+
+@pytest.mark.parametrize("overlay", [True, False])
+def test_the_picture_outside_the_mask_follows_the_overlay_setting(tmp_path, overlay):
+    # With "Overlay original for inpaint" off the WebUI leaves the whole
+    # picture as the pass drew it: only the size comes back.
+    _sizes, before, after, _masks = _whole_picture_job(tmp_path, own="flux2", overlay=overlay)
+    assert after.size == before.size
+    assert (after.getpixel((900, 900)) == before.getpixel((900, 900))) is overlay
+
+
+_PAINTED = {"image_mask": Image.new("L", (1024, 1024), 255), "init_images": ["photo"]}
+
+
+@pytest.mark.parametrize(
+    ("p", "overlay", "separate", "result"),
+    [
+        # img2img inpaint on "Whole picture": the WebUI lays the original over
+        # the result from the top left corner, without scaling it.
+        ({**_PAINTED, "inpaint_full_res": False}, True, (512, 512), (1024, 1024)),
+        ({**_PAINTED, "inpaint_full_res": False}, True, (1536, 1536), (1024, 1024)),
+        ({**_PAINTED, "inpaint_full_res": False}, True, (512, 768), (1024, 1024)),
+        # On "Only masked" it scales the result, and cuts another shape.
+        ({**_PAINTED, "inpaint_full_res": True}, True, (512, 512), (512, 512)),
+        ({**_PAINTED, "inpaint_full_res": True}, True, (512, 768), (1024, 1024)),
+        # Nothing is laid over it: the size chosen, as before.
+        ({**_PAINTED, "inpaint_full_res": False}, False, (512, 512), (512, 512)),
+        ({**_PAINTED, "image_mask": None}, True, (512, 512), (512, 512)),
+        ({}, True, (512, 768), (512, 768)),
+    ],
+)
+@pytest.mark.parametrize("tabs", [1, 2])
+def test_an_img2img_inpaint_gets_its_picture_back_at_its_size(
+    tmp_path, p, overlay, separate, result, tabs
+):
+    # A tab with "Inpaint only masked" off and a separate size returned a
+    # 512x512 picture, and the corner of the 1024x1024 original covered it.
+    sizes, before, after, _masks = _whole_picture_job(
+        tmp_path, size=(1024, 1024), regions=2, p=p, overlay=overlay, tabs=tabs,
+        ad_use_inpaint_width_height=True, ad_inpaint_width=separate[0],
+        ad_inpaint_height=separate[1],
+    )
+    # The passes still work at the size chosen.
+    assert sizes == [separate] * 2 * tabs
+    assert before.size == (1024, 1024)
+    assert after.size == result
+    assert after.info == {"parameters": "the pass's"}
+
+
+# Forge Neo 2.34 took the img2img values of its presets out of Settings: they
+# are objects of modules_forge.main_entry, by architecture and by name.
+
+
+def _neo_preset(arch, **i2i):
+    values = {"sampler": "Euler", "scheduler": "Beta", "step": 9, "cfg": 1.0, "dcfg": 1.0, "shift": 1.0}
+    return SimpleNamespace(arch=arch, i2i=SimpleNamespace(**{**values, **i2i}))
+
+
+def _neo_234(monkeypatch, selected="Z-Image Turbo", **entry):
+    """modules_forge.main_entry of Forge Neo 2.34, and its options: the name
+    of the preset chosen, and no "<preset>_i2i_..." one."""
+    forge, main_entry = ModuleType("modules_forge"), ModuleType("modules_forge.main_entry")
+    forge.main_entry = main_entry
+    vars(main_entry).update(entry)
+    monkeypatch.setitem(sys.modules, "modules_forge", forge)
+    monkeypatch.setitem(sys.modules, "modules_forge.main_entry", main_entry)
+    return SimpleNamespace(samples_format="png", forge_preset=selected)
+
+
+@pytest.mark.parametrize(
+    ("family", "arch"),
+    [
+        ("sdxl", "xl"), ("sd1", "sd"), ("flux2", "klein"), ("zimage", "zit"),
+        ("qwen", "qwen"), ("qwen21", "qwen21"), ("lumina", "lumina"),
+        ("wan", "wan"), ("anima", "anima"), ("pid", "pid"), ("krea", "krea"),
+        ("moss_image", "moss"), ("flux", "flux"),
+    ],
+)
+def test_standalone_run_reads_the_presets_of_forge_neo_234(tmp_path, monkeypatch, family, arch):
+    # It read only the options that Forge Neo 2.33 had: with 2.34 every model
+    # ran with 28 steps and CFG 7 again, and Flux without its Distilled CFG.
+    presets = {arch: _neo_preset(arch, dcfg=3.0, shift=9.0), "other": _neo_preset("other", step=50)}
+    opts = _neo_234(monkeypatch, "gone", DEFAULTS=presets, ALL_PRESETS={})
+    assert _standalone_base_values(tmp_path, family, opts) == (
+        9, 1.0, "Euler", "Beta", 3.0 if arch == "flux" else 9.0,
+    )
+
+
+def test_standalone_run_takes_the_preset_chosen_when_it_is_of_its_model(tmp_path, monkeypatch):
+    default, mine = _neo_preset("zit", shift=9.0), _neo_preset("zit", step=6, sampler="Euler a")
+    entry = {
+        "DEFAULTS": {"zit": default, "xl": _neo_preset("xl", step=24, cfg=5.0)},
+        "ALL_PRESETS": {"Z-Image Turbo": default, "mine": mine},
+    }
+    opts = _neo_234(monkeypatch, "mine", **entry)
+    assert _standalone_base_values(tmp_path, "zimage", opts) == (6, 1.0, "Euler a", "Beta", 1.0)
+    # The one chosen is of another family.
+    assert _standalone_base_values(tmp_path, "sdxl", opts) == (24, 5.0, "Euler", "Beta", 1.0)
+    # A family without a preset (or left out with --disable-preset).
+    for family in ("chroma", "wan"):
+        assert _standalone_base_values(tmp_path, family, opts) == (
+            28, 7.0, "DPM++ 2M", "Automatic", None,
+        )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {}, {"DEFAULTS": {}, "ALL_PRESETS": {}}, {"DEFAULTS": None, "ALL_PRESETS": None},
+        {"DEFAULTS": {"flux": object()}, "ALL_PRESETS": []},
+        # 0 or nothing means "keep".
+        {
+            "DEFAULTS": {
+                "flux": _neo_preset("flux", step=0, cfg=0, dcfg=0, sampler="", scheduler=None)
+            },
+            "ALL_PRESETS": {},
+        },
+    ],
+)
+def test_standalone_run_keeps_flux_values_without_a_preset_to_read(tmp_path, monkeypatch, entry):
+    opts = _neo_234(monkeypatch, **entry)
+    assert _standalone_base_values(tmp_path, "flux", opts) == (20, 1.0, "Euler", "Simple", None)
+
+
+def test_standalone_run_still_reads_the_options_of_forge_neo_233(tmp_path, monkeypatch):
+    # Forge Neo 2.33 and classic Forge have the module, without the presets.
+    opts = _neo_234(monkeypatch, "zit")
+    vars(opts).update(zit_i2i_step=9, zit_i2i_cfg=1.0, zit_i2i_sampler="Euler", zit_i2i_dcfg=3.0)
+    assert _standalone_base_values(tmp_path, "zimage", opts) == (9, 1.0, "Euler", "Automatic", 3.0)

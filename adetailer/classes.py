@@ -220,6 +220,10 @@ def _read_class_names(model_path: str, load_pt: bool = True) -> list[str]:
     try:
         from ultralytics import YOLO
 
+        # Here: adetailer.ultralytics imports this module.
+        from adetailer.ultralytics import _open_files_by_their_own_path
+
+        _open_files_by_their_own_path()
         names = YOLO(str(p)).names
         if isinstance(names, dict):
             return [str(names[i]) for i in sorted(names)]

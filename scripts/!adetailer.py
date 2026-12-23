@@ -1727,6 +1727,23 @@ def _paste_region_back(p2, image):
     return pasted
 
 
+def _back_to_overlay_size(p, image, size: "tuple[int, int]"):
+    """img2img inpaint: after the detailer the WebUI lays the original over
+    the result. On "Whole picture" it does not scale the result first, so one
+    that a tab with "Inpaint only masked" off returned at another size
+    ("Use separate width/height") was covered by a corner of the original. On
+    "Only masked" it scales the result, and cuts one of another shape. Back to
+    ``size``, the one the tab started from, in both cases. Every other result
+    keeps the size the tab gave it."""
+    if image.size == size or not is_img2img_inpaint(p):
+        return image
+    if not getattr(opts, "overlay_inpaint", True):
+        return image
+    if is_inpaint_only_masked(p) and image.width * size[1] == image.height * size[0]:
+        return image
+    return image.resize(size, Image.LANCZOS)
+
+
 # Soft Inpainting (AUTOMATIC1111 1.8 and later, Forge, Forge Neo, reForge)
 # keeps the overlay and the mask of the last image it inpainted on its script
 # object, not on p, and the host reads them for the main image only after
@@ -1833,6 +1850,24 @@ def _megapixel_match_on() -> bool:
         return False
 
 
+def _pass_checkpoint_info(p2):
+    """The checkpoint the pass runs, which the WebUI loads only inside
+    process_images, or None when unknown."""
+    sd_models = modules.sd_models
+    aliases = getattr(sd_models, "checkpoint_aliases", None) or {}
+    overrides = getattr(p2, "override_settings", None) or {}
+    # The host drops a checkpoint it cannot find: then the main one runs.
+    info = aliases.get(overrides.get("sd_model_checkpoint"))
+    if info is None:
+        data = getattr(sd_models, "model_data", None)
+        params = getattr(data, "forge_loading_parameters", None)
+        if isinstance(params, dict):
+            info = params.get("checkpoint_info")
+        else:
+            info = aliases.get(shared.opts.sd_model_checkpoint)
+    return info
+
+
 def _pass_is_sdxl(p2) -> bool:
     """Whether the pass runs an SDXL model. The WebUI loads the checkpoint of
     the pass only inside process_images: before that the model loaded can be
@@ -1841,18 +1876,7 @@ def _pass_is_sdxl(p2) -> bool:
     file; when that does not tell it, from the model loaded."""
     loaded = bool(getattr(shared.sd_model, "is_sdxl", False))
     try:
-        sd_models = modules.sd_models
-        aliases = sd_models.checkpoint_aliases
-        overrides = getattr(p2, "override_settings", None) or {}
-        # The host drops a checkpoint it cannot find: then the main one runs.
-        info = aliases.get(overrides.get("sd_model_checkpoint"))
-        if info is None:
-            data = getattr(sd_models, "model_data", None)
-            params = getattr(data, "forge_loading_parameters", None)
-            if isinstance(params, dict):
-                info = params.get("checkpoint_info")
-            else:
-                info = aliases.get(shared.opts.sd_model_checkpoint)
+        info = _pass_checkpoint_info(p2)
         current = getattr(shared.sd_model, "sd_checkpoint_info", None)
         if info is None or info.filename == getattr(current, "filename", None):
             return loaded
@@ -1900,16 +1924,27 @@ def _forge_other_model_pending() -> "bool | None":
         return True
 
 
-def _vae_size_multiple(p2, sure_only: bool = False) -> int:
+def _pass_needs_only_8(p2) -> bool:
+    """Whether the file of the pass's checkpoint says for sure that its VAE
+    needs multiples of 8 only (Flux.2, Mugen and the others are not read as
+    one of these families)."""
+    try:
+        facts = _model_file_facts(_pass_checkpoint_info(p2).filename)
+        return bool(facts) and facts[0] in ("sd1", "sdxl", "flux")
+    except Exception:  # noqa: BLE001 — unknown
+        return False
+
+
+def _vae_size_multiple(p2) -> int:
     """Forge / Forge Neo: the multiple of pixels the VAE of the pass needs on
     each side. Flux.2 (Klein), MOSS, PiD and Qwen-Image 2.1, and Mugen, pack
     2x2 latent pixels, so their VAE needs multiples of 16 (with 8 the pass
     stops with an einops error); the others need 8. 8 on the other WebUIs,
     whose model has no Forge VAE. When the VAE of the pass is not known yet
     (a tab's own checkpoint, VAE or modules, which load only inside
-    process_images, or another model of the settings not loaded yet): 16,
-    which suits every Forge VAE; with `sure_only` (the whole picture redrawn,
-    which would come back smaller) the multiple of the VAE loaded, as before."""
+    process_images, or another model of the settings not loaded yet): 8 when
+    the header of the checkpoint's file says SD 1.5, SDXL or Flux, else 16,
+    which suits every Forge VAE."""
     try:
         pending = _forge_other_model_pending()
         model = getattr(p2, "sd_model", None)
@@ -1919,20 +1954,20 @@ def _vae_size_multiple(p2, sure_only: bool = False) -> int:
         if isinstance(ratio, (tuple, list)) and len(ratio) >= 2:
             ratio = max(ratio[-2:])
         if not isinstance(ratio, int) or isinstance(ratio, bool) or ratio <= 0:
-            # Forge's placeholder before the first model is loaded.
-            return 16 if pending and not sure_only else 8
+            if not pending:
+                return 8
+            ratio = 8  # Forge's placeholder before the first model is loaded.
+        overrides = getattr(p2, "override_settings", None) or {}
+        other = pending or any(key in overrides for key in _MODEL_OVERRIDES)
+        if other and _pass_needs_only_8(p2):
+            return 8
         multiple = ratio if ratio % 8 == 0 else ratio * 8
         if multiple % 16 == 0:
             return multiple
         # Mugen's VAE says 8 and packs 2x2 latent pixels like Flux.2's.
         if list(getattr(getattr(vae, "first_stage_model", None), "ps", None) or []) == [2, 2]:
             return multiple * 2
-        if sure_only:
-            return multiple
-        overrides = getattr(p2, "override_settings", None) or {}
-        if pending or any(key in overrides for key in _MODEL_OVERRIDES):
-            return multiple * 2
-        return multiple
+        return multiple * 2 if other else multiple
     except Exception:  # noqa: BLE001 — never break the pass over this
         return 8
 
@@ -1959,6 +1994,34 @@ def _fit_vae_size(width: int, height: int, multiple: int) -> tuple[int, int]:
             f"(the model's VAE needs multiples of {multiple})."
         )
     return new_w, new_h
+
+
+def _back_from_vae_size(p2, image, blur: int):
+    """The whole picture redrawn at the size _fit_vae_size took down, back to
+    the size the pass was asked for (`_ad_full_size`, from fix_p2). Outside
+    the mask, its blurred edge included, the pixels from before the pass stay,
+    or each region would soften the whole picture a little; not with the
+    WebUI's "Overlay original for inpaint" off, which leaves them redrawn."""
+    size = getattr(p2, "_ad_full_size", None)
+    if not size or image.size != (p2.width, p2.height):
+        return image
+    result = image.resize(size, Image.LANCZOS)
+    try:
+        from PIL import ImageFilter
+
+        before = p2.init_images[0]
+        if before.size != size or not getattr(opts, "overlay_inpaint", True):
+            return result
+        mask = p2.image_mask.convert("L")
+        if mask.size != size:
+            mask = mask.resize(size)
+        if blur > 0:
+            mask = mask.filter(ImageFilter.GaussianBlur(blur))
+        outside = mask.point(lambda v: 0 if v else 255)
+        result.paste(before.convert(result.mode), (0, 0), outside)
+    except Exception:  # noqa: BLE001 — keep the picture as the host gave it
+        return image.resize(size, Image.LANCZOS)
+    return result
 
 
 def _anima_reference_off(p2):
@@ -2046,6 +2109,25 @@ def _drop_waiting_crop(before) -> None:
         waiting = getattr(model, "ini_latent", None)
         if waiting is not None and waiting is not before:
             model.ini_latent = None
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _encode_waiting_photo(p) -> None:
+    """Forge Neo, img2img with an edit model: init() has left the photo on the
+    model (`ini_latent`) for the next prompt encoded, which takes it as its
+    reference. When the main model was loaded again since the last job (after
+    a pass with a tab's own checkpoint, VAE or text encoder) the references
+    are gone, and with the same prompt and photo the WebUI would reuse the
+    conds in cache and run without the photo: have the prompt encoded again.
+    Only when no reference is there and a photo waits."""
+    try:
+        dynamic = getattr(sys.modules.get("backend.args"), "dynamic_args", None)
+        latents = getattr(dynamic, "ref_latents", None)
+        if not isinstance(latents, list) or latents or not getattr(p, "init_images", None):
+            return
+        if getattr(_pass_model(), "ini_latent", None) is not None:
+            p.cached_c[0] = None
     except Exception:  # noqa: BLE001
         pass
 
@@ -4750,12 +4832,13 @@ class AfterDetailerScript(scripts.Script):
             )
         # Forge / Forge Neo: every size above, the user's own included, to the
         # multiple the model's VAE needs (16 with Flux.2, Qwen-Image 2.1, ...).
-        # With the whole picture redrawn only a multiple known for sure, or the
-        # picture would come back smaller for a model that needs only 8.
-        p2.width, p2.height = _fit_vae_size(
-            p2.width, p2.height,
-            _vae_size_multiple(p2, sure_only=not args.ad_inpaint_only_masked),
-        )
+        size = (p2.width, p2.height)
+        p2.width, p2.height = _fit_vae_size(*size, _vae_size_multiple(p2))
+        # A whole picture redrawn goes back to its size after the pass
+        # (_back_from_vae_size). Set for each region: p2 is used again after
+        # one that fails.
+        shrunk = not args.ad_inpaint_only_masked and size != (p2.width, p2.height)
+        p2._ad_full_size = size if shrunk else None
 
     @rich_traceback
     def process(self, p, *args_):
@@ -5729,6 +5812,10 @@ class AfterDetailerScript(scripts.Script):
 
             if getattr(p2, "_ad_paste_back", False):
                 processed.images[0] = _paste_region_back(p2, processed.images[0])
+            if getattr(p2, "_ad_full_size", None):
+                processed.images[0] = _back_from_vae_size(
+                    p2, processed.images[0], args.ad_mask_blur
+                )
 
             if region_before is not None:
                 processed.images[0] = _match_region_colors(
@@ -5809,7 +5896,7 @@ class AfterDetailerScript(scripts.Script):
             processed = None
 
         if processed is not None:
-            pp.image = processed.images[0]
+            pp.image = _back_to_overlay_size(p, processed.images[0], pp.image.size)
             # "ADetailer resolved prompt": written only for a tab where a
             # wildcard or variant was resolved. Not for "Run ADetailer on an
             # image" and folder runs: their pass runs no script that draws
@@ -5844,6 +5931,9 @@ class AfterDetailerScript(scripts.Script):
                 _restore_references(getattr(p, "_ad_references", None))
                 if model_changed:
                     _restore_stitched_references(p)
+        # The first batch of a job: init() has just run.
+        if not kwargs.get("batch_number"):
+            _encode_waiting_photo(p)
 
     @rich_traceback
     def postprocess_image(self, p, pp: PPImage, *args_):
@@ -6222,8 +6312,9 @@ def _standalone_family(args: ADetailerArgs) -> "str | None":
 # defaults and Forge Neo's preset come first. CFG 1 runs it without the
 # negative pass, as Flux dev expects.
 _FLUX_STANDALONE = {"steps": 20, "cfg_scale": 1.0, "sampler": "Euler", "scheduler": "Simple"}
-# Forge Neo's preset (Settings > presets: one per model family, the values its
-# txt2img and img2img tabs take) of each model family, by the family's name.
+# Forge Neo's preset (one per model family, the values its txt2img and img2img
+# tabs take: in Settings > presets up to 2.33, in its Preset Editor from 2.34)
+# of each model family, by the family's name.
 # SD 2, Chroma and the families without a preset keep the base values.
 _NEO_PRESETS = {
     "sd1": "sd", "sdxl": "xl", "flux": "flux", "flux2": "klein",
@@ -6231,8 +6322,9 @@ _NEO_PRESETS = {
     "wan": "wan", "anima": "anima", "pid": "pid", "krea": "krea",
     "moss_image": "moss",
 }
-# The img2img options of a preset, by value: "<preset>_i2i_<suffix>". The
-# Distilled CFG field is the Shift of the models that use one.
+# The img2img options of a preset, by value: "<preset>_i2i_<suffix>" (from
+# Forge Neo 2.34 the fields of the preset's `i2i`). The Distilled CFG field is
+# the Shift of the models that use one.
 _PRESET_I2I_OPTIONS = (
     ("sampler", "sampler"),
     ("scheduler", "scheduler"),
@@ -6240,6 +6332,24 @@ _PRESET_I2I_OPTIONS = (
     ("cfg_scale", "cfg"),
     ("distilled_cfg_scale", "dcfg"),
 )
+
+
+def _neo_preset_i2i(arch: str):
+    """Forge Neo 2.34 and later: the img2img values of the preset chosen in
+    the WebUI when it is one of this architecture, else of its default one.
+    None on the other versions and WebUIs, whose values are options."""
+    try:
+        import modules_forge.main_entry as _fme  # Forge only
+
+        # Read here: the WebUI fills both when it builds its UI.
+        presets = getattr(_fme, "ALL_PRESETS", None)
+        preset = presets.get(opts.forge_preset) if isinstance(presets, dict) else None
+        if getattr(preset, "arch", None) != arch:
+            defaults = getattr(_fme, "DEFAULTS", None)
+            preset = defaults.get(arch) if isinstance(defaults, dict) else None
+        return getattr(preset, "i2i", None)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _img2img_preset_values(family) -> dict:
@@ -6253,9 +6363,16 @@ def _img2img_preset_values(family) -> dict:
     preset = _NEO_PRESETS.get(family) if isinstance(family, str) else None
     if not preset:
         return values
+    i2i = _neo_preset_i2i(preset)
     for key, suffix in _PRESET_I2I_OPTIONS:
         try:
-            value = getattr(opts, f"{preset}_i2i_{suffix}", None)
+            if i2i is None:
+                value = getattr(opts, f"{preset}_i2i_{suffix}", None)
+            else:
+                # Two fields from 2.34 on: only Flux has the Distilled CFG.
+                if suffix == "dcfg" and preset != "flux":
+                    suffix = "shift"  # noqa: PLW2901
+                value = getattr(i2i, suffix, None)
         except Exception:  # noqa: BLE001
             continue
         if key in ("sampler", "scheduler"):
