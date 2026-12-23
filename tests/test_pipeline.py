@@ -3124,6 +3124,7 @@ def _class_prompt_script(opts_data=None, **host):
 
     host.setdefault("is_img2img_inpaint", lambda _p: False)
     host.setdefault("is_inpaint_only_masked", lambda _p: True)
+    host.setdefault("get_model_class_names", lambda _path: ["face", "hand"])
     runtime = _load_script(
         methods={
             "pred_preprocessing", "_reindex_pred", "sort_bboxes", "inpaint_mask_filter",
@@ -3145,7 +3146,6 @@ def _class_prompt_script(opts_data=None, **host):
         sort_bboxes=sort_bboxes,
         has_intersection=has_intersection,
         Image=Image,
-        get_model_class_names=lambda _path: ["face", "hand"],
         build_class_guard=build_class_guard,
         _has_token=_has_token,
         **host,
@@ -10286,6 +10286,8 @@ def test_the_readme_install_steps_name_the_forks_folder():
     folder = url.rstrip("/").rsplit("/", 1)[1].replace(".git", "")
     message = next(line for line in readme if "Installed into" in line)
 
+    # The box has another name on Forge Neo.
+    assert '(on Forge Neo: "GitHub Repository URL")' in url_step
     assert folder == "adetailer-ultimate"
     assert f"extensions\\{folder}. Use Installed tab" in message
 
@@ -24517,3 +24519,204 @@ def test_docs_say_where_the_folder_of_a_same_name_detector_shows():
     assert "the name of the extra folder for a file at its top" in readme
     assert "in the image parameters and in presets" in readme
     assert "your user name can show there" in readme
+
+
+# Debugging round 1 of plus.11, documents.
+
+
+def _doc_line(doc, words):
+    """The only line of ``doc`` that holds ``words``."""
+    lines = [line for line in _public_docs()[doc].splitlines() if words in line]
+    assert len(lines) == 1, (doc, words, len(lines))
+    return lines[0]
+
+
+def _pass_size(ratio, own_checkpoint=False, only_masked=True, **tab):
+    """The size fix_p2 gives a 1000x1000 pass on Forge, with a model loaded
+    whose VAE has the downscale ratio ``ratio``."""
+    from adetailer.args import ADetailerArgs
+
+    p2 = SimpleNamespace(
+        width=1000, height=1000, denoising_strength=0.3, image_mask=None,
+        override_settings={"sd_model_checkpoint": "flux2"} if own_checkpoint else {},
+        sd_model=_forge_model(ratio),
+    )
+    args = ADetailerArgs(
+        ad_model="face_yolov8n.pt", ad_inpaint_only_masked=only_masked, **tab
+    )
+    outer = SimpleNamespace(seed=1, subseed=1, all_seeds=[1], all_subseeds=[1])
+    _fix_p2_runtime(_forge_data()).AfterDetailerScript().fix_p2(
+        outer, p2, SimpleNamespace(image=Image.new("RGB", (1000, 1000))), args,
+        SimpleNamespace(bboxes=[[300, 100, 420, 300]]), 0,
+    )
+    return p2.width, p2.height
+
+
+def test_docs_say_which_whole_picture_pass_still_fails_with_a_16_multiple_vae():
+    # With "Inpaint only masked" off the size goes to 16 only for the VAE
+    # loaded: a tab's own Flux.2 checkpoint, which loads inside the pass, still
+    # gets 1000x1000 and stops with the einops error. The README promised "any
+    # inpaint size", and both texts said only that the picture keeps its size.
+    assert _pass_size(8, own_checkpoint=True, only_masked=False) == (1000, 1000)
+    assert _pass_size(8, own_checkpoint=True) == (992, 992)
+    assert _pass_size(16, only_masked=False) == (992, 992)
+
+    assert "at any inpaint size" not in _public_docs()["README.md"]
+    for doc, words in (
+        ("README.md", "**Flux.2 Klein, MOSS, Qwen-Image 2.1 and Mugen detailed"),
+        ("CHANGELOG.md", "**With Flux.2 (Klein), MOSS, Qwen-Image 2.1, Mugen or PiD"),
+    ):
+        entry = _doc_line(doc, words)
+        assert "One case is left" in entry, doc
+        case = entry[entry.index("One case is left"):]
+        case = case[: case.index(". ", case.index("Use a size")) + 1]
+        for fact in (
+            '"Inpaint only masked" off', "loads only inside the pass",
+            "not a multiple of 16", "can still fail with the einops error",
+            "multiple of 16, or turn \"Inpaint only masked\" on",
+        ):
+            assert fact in case, (doc, fact)
+
+
+def test_readme_says_what_a_yoloe_detector_changes_for_the_class_options(tmp_path):
+    # From plus.10 a YOLOE detector with text prompts lists no classes, as
+    # YOLO-World: the Auto class-guard does nothing with it. The README named
+    # only YOLO-World, so it said that the guard works with YOLOE.
+    from adetailer.args import ADetailerArgs
+    from adetailer.classes import get_model_class_names
+
+    script = _class_prompt_script(get_model_class_names=get_model_class_names)
+    pred = _detections(["face"])
+    guarded = {}
+    for name in ("face_hand.pt", "yoloe-11s-seg-pf.pt", "yoloe-11s-seg.pt", "my-world.pt"):
+        path = tmp_path / name
+        path.write_bytes(b"")
+        path.with_suffix(".names.json").write_text('{"0": "face", "1": "hand"}', encoding="utf-8")
+        p2 = SimpleNamespace(prompt="detailed", negative_prompt="blurry")
+        args = ADetailerArgs(ad_model=str(path), ad_class_guard=True)
+        script._apply_auto_class_guard(p2, args, pred, 0, 1)
+        guarded[name] = (p2.prompt, p2.negative_prompt)
+    done, untouched = ("face, detailed", "blurry, hand"), ("detailed", "blurry")
+    assert guarded == {
+        "face_hand.pt": done, "yoloe-11s-seg-pf.pt": done,
+        "yoloe-11s-seg.pt": untouched, "my-world.pt": untouched,
+    }
+
+    yoloe = "YOLOE detectors with text prompts"
+    feature = _doc_line("README.md", "- 🟢 **Auto class-guard** — adds each region's own class")
+    assert "YOLO models other than YOLO-World, and" not in feature
+    assert f"but not YOLO-World nor, from plus.10, {yoloe}" in feature
+    guard = _readme_section("### Auto class-guard", "\n### ")
+    line = next(s for s in guard.splitlines() if "works with detectors that have class names" in s)
+    works, nothing = line.split(". It does nothing with ")
+    assert "`-pf`" in works
+    assert "YOLO-World" in nothing
+    assert f"{yoloe} (from plus.10)" in nothing
+    not_mode = _doc_line("README.md", "It has no effect on detectors without classes, and it is hidden")
+    assert f"YOLO-World and, from plus.10, for {yoloe}" in not_mode
+    empty = _readme_section("**The CLASSES list is empty**", "\n\n**")
+    assert f"YOLO-World and, from plus.10, {yoloe} use the text box next to the list" in empty
+    notes = _doc_line("README.md", "- From plus.10, **YOLOE detectors** with text prompts work the same way")
+    assert "the Auto class-guard does nothing" in notes
+
+
+def test_readme_says_that_anytest_models_are_listed_and_use_no_preprocessor():
+    # plus.10 lists Anytest models, with "None" as their only preprocessor. The
+    # table left them out, and "Problems and fixes" told to replace their "None".
+    import runpy
+
+    path = _SCRIPT_PATH.parents[1] / "controlnet_ext" / "common.py"
+    common = runpy.run_path(str(path))
+    assert common["anytest_choices"](["None", "openpose_full"], "None") == ["None"]
+    assert common["default_cn_module"]("anytest", ["None", "openpose_full"]) == "None"
+
+    row = _doc_line("README.md", "| ControlNet model | ")
+    listed = row[: row.index("Passthrough")]
+    for word in (*common["cn_model_module"], "union", "any-test", "any_test"):
+        assert common["cn_model_regex"].search(f"my-{word}-model")
+        assert word in listed, word
+    table = _doc_line(
+        "README.md", "On Forge, Forge Neo and reForge the preprocessor list starts with"
+    )
+    assert 'An Anytest model (from plus.10) is the exception' in table
+    fixes = _readme_section(
+        "**ADetailer's ControlNet model has little or no effect**", "\n\n**"
+    )
+    advice = next(s for s in fixes.splitlines() if "pick the preprocessor again" in s)
+    assert '"None" with a model other than an Anytest one' in advice
+    assert 'an Anytest model (from plus.10) uses "None" on purpose' in advice
+
+
+def test_readme_gives_the_version_of_the_betas_that_are_not_of_plus8():
+    # The README says that, outside the plus.10 and plus.9 chapters, "beta 1",
+    # "beta 2" and "beta 3" without a version are those of plus.8: six places
+    # meant a beta of plus.9 or plus.10.
+    readme = _public_docs()["README.md"]
+    assert '"beta 1", "beta 2" and "beta 3" without a version mean the betas of plus.8' in readme
+    start = readme.index("\n## What is new in plus.10")
+    end = readme.index("\n## What is new in plus.8")
+    text = readme[:start] + readme[end:]
+
+    for bare in (
+        "Tested live in beta ", "plus.8 and beta 1 ignore", "in beta 2 and beta 3 such",
+        "Before beta 2, a YOLOE", "options that beta 2 adds",
+    ):
+        assert bare not in text, bare
+    assert text.count("Tested live in plus.10 beta 2 on ") == 2
+    for named in (
+        "so that plus.8 and plus.9 beta 1 ignore it",
+        "in plus.9 beta 2 and plus.9 beta 3 such a token lost text",
+        "Before plus.10 beta 2, a YOLOE detector was an ordinary detector",
+        "the four options that plus.9 beta 2 adds in Settings",
+    ):
+        assert text.count(named) == 1, named
+
+
+def test_readme_says_where_the_size_goes_to_a_multiple_of_16():
+    # On Forge and Forge Neo the size of a pass can go down to a multiple of
+    # 16, and it is the Size saved with the picture: the places that explain a
+    # size still gave only the multiple of 8.
+    assert _pass_size(8) == (1000, 1000)
+    assert _pass_size(8, own_checkpoint=True) == (992, 992)
+    assert _pass_size(16) == (992, 992)
+    scale = {"ad_use_resolution_scale": True, "ad_resolution_scale": 1.4}
+    assert _pass_size(8, **scale) == (168, 280)
+    assert _pass_size(16, **scale) == (160, 272)
+
+    link = "[Compatibility and reliability](#compatibility-and-reliability)"
+    reliability = _readme_section("### Compatibility and reliability", "\n## ")
+    assert "**Flux.2 Klein, MOSS, Qwen-Image 2.1 and Mugen detailed" in reliability
+    lines = {
+        "Size": _doc_line("README.md", "- The Size in a result's parameters"),
+        "Scale": _doc_line("README.md", "- The scaled sizes are rounded to the nearest pixel"),
+        "Max": _doc_line("README.md", "| Max inpaint size, pixels per side"),
+        "Skip": _doc_line("README.md", "| Skip img2img | img2img only"),
+        "Separate": _doc_line("README.md", "| Use separate width/height (inpaint width"),
+    }
+    for name, line in lines.items():
+        sentence = next(
+            (s for s in re.split(r"(?<=[.;]) (?=[A-Z])", line) if "multiple of 16" in s), ""
+        )
+        assert "on Forge and Forge Neo" in sentence, name
+        assert link in sentence, name
+    # A whole picture goes to 16 only for the VAE of the model loaded.
+    assert "the VAE of the model loaded needs it" in lines["Skip"]
+    assert '"Inpaint only masked" on, when the pass may load another model' in lines["Size"]
+    assert "a 1000x1000 picture records 992x992" in lines["Size"]
+
+
+def test_readme_marks_an_entry_in_development_as_not_in_the_stable_release():
+    # The first entry made after plus.10 had the green mark, which the legend
+    # explains as "available in the stable release".
+    readme = _public_docs()["README.md"]
+    entries = [
+        line for line in readme.splitlines()
+        if re.match(r"- \S+ \*\*[^*]+\*\* \*\(in development", line)
+    ]
+    assert not [line[:80] for line in entries if not line.startswith("- 🟡 ")]
+    # A chapter with such an entry has a legend that says so.
+    for chapter in readme.split("\n## "):
+        if any(line in chapter for line in entries):
+            legend = next(s for s in chapter.splitlines() if s.startswith("🟢 available"))
+            assert "🟡 in development" in legend
+            assert "none right now" not in legend
