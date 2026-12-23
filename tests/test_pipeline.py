@@ -25677,6 +25677,14 @@ def test_readme_says_where_the_size_goes_to_a_multiple_of_16():
     scale = {"ad_use_resolution_scale": True, "ad_resolution_scale": 1.4}
     assert _pass_size(8, **scale) == (168, 280)
     assert _pass_size(16, **scale) == (160, 272)
+    # The size the user chose, the whole picture included: with the option off
+    # the table promised 16 for a VAE not known yet while it stayed at 1000.
+    chosen = {
+        "ad_use_inpaint_width_height": True, "ad_inpaint_width": 1000, "ad_inpaint_height": 1000,
+    }
+    for only_masked in (True, False):
+        assert _pass_size(8, own_checkpoint=True, only_masked=only_masked, **chosen) == (992, 992)
+        assert _pass_size(16, only_masked=only_masked, **chosen) == (992, 992)
 
     link = "[Compatibility and reliability](#compatibility-and-reliability)"
     reliability = _readme_section("### Compatibility and reliability", "\n## ")
@@ -26241,3 +26249,75 @@ def test_the_panel_gets_the_text_encoders():
     assert f"{ast.unparse(given)} = _get_forge_text_encoders()" in [
         ast.unparse(node) for node in ui.body
     ]
+
+
+# Debugging round 2 of plus.11, documents.
+
+
+def test_docs_say_that_the_hires_cfg_scale_counts_on_forge_too():
+    # get_i2i_p looks at the fields of the generation (hr_distilled_cfg and
+    # hr_cfg), which Forge has as well: the texts gave the Hires CFG Scale to
+    # Forge Neo only (test_hires_checkpoint_pass_takes_the_hires_cfg_scale).
+    ui = (_SCRIPT_PATH.parents[1] / "aaaaaa" / "ui.py").read_text(encoding="utf-8")
+    texts = {"ui.py": ui, **_public_docs()}
+    lines = {
+        name: [line for line in text.splitlines() if "Hires CFG Scale" in line]
+        for name, text in texts.items()
+    }
+    assert {name: len(found) for name, found in lines.items()} == {
+        "ui.py": 1, "README.md": 3, "CHANGELOG.md": 1,
+    }
+    for name, found in lines.items():
+        for line in found:
+            assert "on forge and forge neo" in line.lower(), name
+            assert not re.search(r"(?i)on Forge Neo\b.{0,90}?Hires CFG Scale", line), name
+    assert "On Forge and Forge Neo the pass took the hires checkpoint" in lines["CHANGELOG.md"][0]
+
+
+def test_readme_says_what_a_grayscale_tiff_with_decimal_values_becomes():
+    # "Turns black" was true only of the values from 0 to 1: with 16-bit values
+    # saved as decimals the picture comes out white, and 0-255 is read well.
+    import numpy as np
+
+    ui = ast.parse(
+        (_SCRIPT_PATH.parents[1] / "aaaaaa" / "ui.py").read_text(encoding="utf-8")
+    )
+    (scale,) = [
+        node for node in ui.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_gray16_to_8bit"
+    ]
+    space = {}
+    exec(compile(ast.Module([scale], []), "ui.py", "exec"), space)
+    ramp = np.tile(np.linspace(0, 1, 256, dtype="float32"), (8, 1))
+    read = {}
+    for top in (1, 255, 65535):
+        picture = Image.fromarray(ramp * top)
+        assert picture.mode == "F"
+        read[top] = np.asarray(space["_gray16_to_8bit"](picture).convert("RGB"))
+    assert read[1].max() <= 1
+    assert 126 <= read[255].mean() <= 128
+    assert read[65535].mean() > 250
+
+    line = _doc_line("README.md", "- A 16-bit grayscale PNG or TIFF, usually a scan")
+    decimal = line[line.index("A grayscale TIFF with decimal (floating-point) values") :]
+    assert "turns black in both" not in decimal
+    assert "with values from 0 to 1 it turns black" in decimal
+    assert "values over 255 turn white" in decimal
+
+
+def test_problems_and_fixes_explains_the_values_of_a_preset_that_are_not_valid():
+    # The entry on "Loaded '…', but …" told to install what is missing, also
+    # for a preset with a wrong value, where nothing is missing.
+    message = "values that are not valid"
+    ui = (_SCRIPT_PATH.parents[1] / "aaaaaa" / "ui.py").read_text(encoding="utf-8")
+    assert f'_note = f"{message}: ' in ui
+
+    entry = _readme_section('**Load says "⚠️ Loaded \'…\', but …"', "\n\n**")
+    (point,) = [line for line in entry.splitlines() if message in line]
+    assert "Install what is missing" not in point
+    for words in (
+        "After plus.10 *(in development; covered by the offline tests only)*",
+        "nothing is missing", "save the preset again", "[Preset Library](#preset-library)",
+    ):
+        assert words in point, words
+    assert "\n### Preset Library\n" in _public_docs()["README.md"]
