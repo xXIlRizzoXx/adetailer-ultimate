@@ -288,10 +288,45 @@ def safe_mkdir(path: str | os.PathLike[str]) -> None:
         path.mkdir()
 
 
+def _say_unreadable(kind: str, path: Path, error: OSError) -> None:
+    """One console line for a detector folder or file that is skipped because
+    the system does not let it be read. Its name only: the full path, which
+    the error's own text holds too, can show the user name."""
+    try:
+        # The root of a drive has no name: "D:", or a network share's own.
+        name = path.name or str(path).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        reason = error.strerror or type(error).__name__
+        msg = (
+            f"[-] ADetailer: the detector {kind} {name or '/'!r} cannot be read"
+            f" ({reason}), so it is skipped."
+        )
+        # Plain print and ASCII only, as warn_zip_models.
+        builtins.print(
+            msg.encode("ascii", "backslashreplace").decode("ascii"), file=sys.stderr
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def scan_model_dir(path: Path) -> list[Path]:
-    if not path.is_dir():
-        return []
-    return [p for p in path.rglob("*") if p.is_file() and p.suffix == ".pt"]
+    # is_dir() and is_file() only ignore a missing path: no permission on the
+    # folder above, a locked drive or a network error raise, and an error here
+    # while the WebUI starts would cost the whole extension.
+    found: list[Path] = []
+    try:
+        if not path.is_dir():
+            return found
+        for p in path.rglob("*"):
+            if p.suffix != ".pt":
+                continue
+            try:
+                if p.is_file():
+                    found.append(p)
+            except OSError as e:
+                _say_unreadable("file", p, e)
+    except OSError as e:
+        _say_unreadable("folder", path, e)
+    return found
 
 
 _ZIP_NAMES_SHOWN = 5

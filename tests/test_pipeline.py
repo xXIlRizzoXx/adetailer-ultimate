@@ -84,7 +84,8 @@ def _load_runtime(**host_globals):
             "_empty_prompt_note", "_strip_host_comments", "_without_dynamic_prompts",
             "_repeated_lora_note", "_unapplied_lora_note", "_pass_model",
             "_anima_reference_off", "_anima_reference_restore",
-            "_forge_other_model_pending",
+            "_forge_other_model_pending", "_save_references", "_restore_references",
+            "_drop_waiting_crop",
             *(_MAIN_WILDCARD_FUNCTIONS - set(host_globals)),
             *(_FAMILY_WARNING_FUNCTIONS - set(host_globals)),
         }:
@@ -92,7 +93,8 @@ def _load_runtime(**host_globals):
         elif isinstance(node, ast.Assign) and any(
             getattr(target, "id", "")
             in ("_PROMPT_TOKEN_RE", "_WILDCARD_TOKEN_RE", "_DYNAMIC_PROMPTS_MARKS",
-                "_LORA_NAME_RE", "_MODEL_OVERRIDES", *_FAMILY_WARNING_ASSIGNS)
+                "_LORA_NAME_RE", "_MODEL_OVERRIDES", "_REFERENCE_STATE",
+                *_FAMILY_WARNING_ASSIGNS)
             for target in node.targets
         ):
             selected.append(node)
@@ -641,6 +643,15 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
             *functions, "_anima_reference_off", "_anima_reference_restore",
             "_forge_other_model_pending",
         }
+        # And gives the main generation its reference pictures back.
+        functions = {
+            *functions, "_save_references", "_restore_references", "_drop_waiting_crop",
+        }
+        assigns = {*assigns, "_REFERENCE_STATE"}
+    # And the hook of the next batch, which looks at what the passes changed.
+    if "before_process_batch" in methods:
+        functions = {*functions, "_restore_references", "_rebind_img2img_sampler"}
+        assigns = {*assigns, "_REFERENCE_STATE"}
     # And the hook that learns the main model's family when the generation starts.
     if "process" in methods:
         functions = {*functions, *(_FAMILY_WARNING_FUNCTIONS - set(host_globals))}
@@ -6087,14 +6098,14 @@ def test_the_stable_intro_says_short_api_requests_run_one_pass_per_tab():
 
 
 def test_the_privacy_notes_name_the_commandline_row_of_the_error_panel():
-    # The panel that ADetailer prints with an error lists every launch
-    # argument in the "Commandline" row of its "System info" table, so a
-    # password or token passed with --gradio-auth, --api-auth or --ngrok is
-    # there too; the notes named only the "Launching Web UI with arguments"
-    # line.
+    # The panel that ADetailer prints with an error lists the launch
+    # arguments in the "Commandline" row of its "System info" table. The
+    # values of --gradio-auth, --api-auth and --ngrok are hidden after plus.10
+    # only, and another extension's key is still shown; the notes named only
+    # the "Launching Web UI with arguments" line.
     root = _SCRIPT_PATH.parents[1]
     traceback_source = (root / "aaaaaa" / "traceback.py").read_text(encoding="utf-8")
-    assert '"Commandline": sys.argv' in traceback_source
+    assert '"Commandline": _shown_argv()' in traceback_source
     assert '("System info", sys_info())' in traceback_source
     form = (root / ".github" / "ISSUE_TEMPLATE" / "bug_report.yaml").read_text(encoding="utf-8")
     readme = _public_docs()["README.md"]
@@ -6105,6 +6116,9 @@ def test_the_privacy_notes_name_the_commandline_row_of_the_error_panel():
     assert len(notes) == 3
     for line in notes:
         assert 'and in the "Commandline" row of the "System info" table' in line
+        # The panel is also in the file of the WebUI's Settings > Sysinfo, and
+        # so are, as they are, the arguments of COMMANDLINE_ARGS.
+        assert "Settings → Sysinfo" in line
 
 
 def test_the_readme_credits_name_every_fork_plus9_took_an_idea_from():

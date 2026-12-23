@@ -142,6 +142,123 @@ def test_zip_check_that_fails_does_not_stop_the_model_list(
     assert "face_detector.pt" in _model_list(monkeypatch, tmp_path)
 
 
+def _two_detector_folders(tmp_path):
+    for name in ("good", "locked"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / f"{name}_detector.pt").write_bytes(name.encode())
+    return tmp_path / "good", tmp_path / "locked"
+
+
+@pytest.mark.parametrize("locked_first", [False, True])
+@pytest.mark.parametrize("step", ["is_dir", "rglob"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(13, "Access is denied"),  # inside another user's folder
+        OSError(22, "The drive is locked by BitLocker"),
+        OSError(121, "The semaphore timeout period has expired"),  # a network drive
+    ],
+)
+def test_an_extra_folder_that_cannot_be_read_is_skipped(
+    tmp_path, monkeypatch, capsys, error, step, locked_first
+):
+    # Path.is_dir() ignores a missing folder but raises these: get_models runs
+    # while the WebUI loads the script, so the whole extension disappeared,
+    # with the settings page where the path could be corrected.
+    from pathlib import Path
+
+    good, locked = _two_detector_folders(tmp_path)
+    real = getattr(Path, step)
+
+    def broken(self, *args, **kwargs):
+        if self == locked:
+            raise type(error)(error.errno, error.strerror, str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, step, broken)
+    dirs = (locked, good) if locked_first else (good, locked)
+
+    models = _model_list(monkeypatch, *dirs)
+
+    assert "good_detector.pt" in models
+    assert "locked_detector.pt" not in models
+    # The console names the folder and the reason, never its full path.
+    err = capsys.readouterr().err
+    assert err.count("[-] ADetailer:") == 1
+    assert "'locked'" in err
+    assert error.strerror in err
+    assert str(tmp_path) not in err
+    assert tmp_path.name not in err
+
+
+def test_a_folder_that_fails_halfway_keeps_the_detectors_already_found(
+    tmp_path, monkeypatch, capsys
+):
+    from pathlib import Path
+
+    good, _locked = _two_detector_folders(tmp_path)
+
+    def rglob(self, _pattern):
+        yield self / "good_detector.pt"
+        raise OSError(1117, "I/O device error")
+
+    monkeypatch.setattr(Path, "rglob", rglob)
+
+    assert "good_detector.pt" in _model_list(monkeypatch, good)
+    assert "'good'" in capsys.readouterr().err
+
+
+def test_one_detector_file_that_cannot_be_read_does_not_hide_the_others(
+    tmp_path, monkeypatch, capsys
+):
+    from pathlib import Path
+
+    good, locked = _two_detector_folders(tmp_path)
+    (good / "bad_\u00fc.pt").write_bytes(b"x")
+    (good / "folder.pt").mkdir()  # a folder: never a detector, as before
+    real = Path.is_file
+
+    def is_file(self):
+        if self.name.startswith("bad"):
+            raise PermissionError(13, "Access is denied", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+
+    models = _model_list(monkeypatch, good, locked)
+
+    assert {"good_detector.pt", "locked_detector.pt"} <= set(models)
+    assert not any(name.startswith(("bad", "folder")) for name in models)
+    err = capsys.readouterr().err
+    assert "'bad_\\xfc.pt'" in err
+    assert err.isascii()
+    assert tmp_path.name not in err
+
+
+def test_a_missing_extra_folder_is_still_skipped_without_a_line(
+    tmp_path, monkeypatch, capsys
+):
+    good, _locked = _two_detector_folders(tmp_path)
+
+    assert "good_detector.pt" in _model_list(monkeypatch, good, tmp_path / "missing", "")
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    ("path", "name"),
+    [("D:\\", "D:"), ("\\\\server\\share\\", "share"), ("/", "/"), ("x/y", "y")],
+)
+def test_the_folder_name_of_the_console_line_is_never_empty(path, name, capsys):
+    # The root of a drive has no name of its own.
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    from adetailer.common import _say_unreadable
+
+    kind = PureWindowsPath if "\\" in path else PurePosixPath
+    _say_unreadable("folder", kind(path), OSError(22, "locked"))
+    assert f"detector folder {name!r}" in capsys.readouterr().err
+
+
 def _fake_hub(monkeypatch, *errors, result=None):
     """Replace hf_hub_download: the n-th call raises errors[n] (or returns
     `result` when that entry is None); collect what the console would print."""

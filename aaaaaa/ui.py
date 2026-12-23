@@ -3006,6 +3006,23 @@ def _wire_copy_paste(
         )
 
 
+def _without_hash(name: str) -> str:
+    head, sep, tail = name.rpartition(" [")
+    if sep and len(tail) > 1 and tail.endswith("]") and all(
+        c in "0123456789abcdefABCDEF" for c in tail[:-1]
+    ):
+        return head
+    return name
+
+
+def _same_model(a: str, b: str) -> bool:
+    # A checkpoint's short name gains " [hash]" once the WebUI first loads
+    # it, and ControlNet names carry it on some WebUIs only: a name
+    # without its hash is the same model. Two different hashes are not.
+    bare = _without_hash(a)
+    return bare == _without_hash(b) and (bare == a or _without_hash(b) == b)
+
+
 def _wire_presets(
     all_widgets: list[Widgets],
     all_presets: list[tuple],
@@ -3111,21 +3128,6 @@ def _wire_presets(
         )
         if names is not None
     ]
-
-    def _without_hash(name: str) -> str:
-        head, sep, tail = name.rpartition(" [")
-        if sep and len(tail) > 1 and tail.endswith("]") and all(
-            c in "0123456789abcdefABCDEF" for c in tail[:-1]
-        ):
-            return head
-        return name
-
-    def _same_model(a: str, b: str) -> bool:
-        # A checkpoint's short name gains " [hash]" once the WebUI first loads
-        # it, and ControlNet names carry it on some WebUIs only: a name
-        # without its hash is the same model. Two different hashes are not.
-        bare = _without_hash(a)
-        return bare == _without_hash(b) and (bare == a or _without_hash(b) == b)
 
     for idx in range(num_models):
         (
@@ -4999,7 +5001,12 @@ def inpainting(  # noqa: PLR0915
                 ckpts = ["Use same checkpoint", *webui_info.checkpoints_list]
                 _saved_ckpt = sv("ad_checkpoint", ckpts[0])
                 if _saved_ckpt not in ckpts:
-                    _saved_ckpt = ckpts[0]
+                    # As Load: the name gained (or lost) its " [hash]" since.
+                    _found = [
+                        c for c in ckpts
+                        if isinstance(_saved_ckpt, str) and _same_model(_saved_ckpt, c)
+                    ]
+                    _saved_ckpt = _found[0] if len(_found) == 1 else ckpts[0]
 
                 w.ad_checkpoint = gr.Dropdown(
                     label="ADetailer checkpoint" + suffix(n),

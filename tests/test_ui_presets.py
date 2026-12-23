@@ -41,7 +41,7 @@ def callbacks():
         "_skipped_infotext_keys", "_tab_infotext_fields", "on_cn_model_update",
         "_do_export", "_do_export_status", "_format_preset_preview",
         "_sync_preset_choices", "_model_choices", "_sync_model_choices",
-        "_added_model_update", "_md_safe",
+        "_added_model_update", "_md_safe", "_without_hash", "_same_model",
     }
     functions = [
         node for node in ast.walk(source)
@@ -982,7 +982,7 @@ def test_restart_splits_a_ticked_old_sampler_name(saved, schedulers, expected, c
     source = ast.parse(path.read_text(encoding="utf-8"))
     names = {
         "inpainting", "elem_id", "_sv", "suffix", "ordinal", "gr_interactive",
-        "split_sampler_name",
+        "split_sampler_name", "_without_hash", "_same_model",
     }
     nodes = [
         node for node in source.body
@@ -1039,7 +1039,7 @@ def test_restart_splits_a_ticked_old_sampler_name(saved, schedulers, expected, c
         assert "saved sampler" not in out
 
 
-def _built_inpainting(saved):
+def _built_inpainting(saved, checkpoints=()):
     """inpainting() of aaaaaa/ui.py with Gradio blocks that record their settings."""
     from functools import partial
 
@@ -1047,7 +1047,7 @@ def _built_inpainting(saved):
     source = ast.parse(path.read_text(encoding="utf-8"))
     names = {
         "inpainting", "elem_id", "_sv", "suffix", "ordinal", "gr_interactive",
-        "split_sampler_name",
+        "split_sampler_name", "_without_hash", "_same_model",
     }
     nodes = [
         node for node in source.body
@@ -1065,11 +1065,45 @@ def _built_inpainting(saved):
     exec(compile(module, str(path), "exec"), namespace)
     webui_info = SimpleNamespace(
         sampler_names=["Euler a"], scheduler_names=[], scheduler_endings=[],
-        checkpoints_list=[], vae_list=[], text_encoders_list=[],
+        checkpoints_list=list(checkpoints), vae_list=[], text_encoders_list=[],
     )
     w = SimpleNamespace()
     namespace["inpainting"](w, 1, False, webui_info, saved)
     return w
+
+
+@pytest.mark.parametrize(
+    ("saved", "checkpoints", "expected"),
+    [
+        # Picked before its first load, the name had no hash yet.
+        ("detail", ["main [aaaaaaaaaa]", "detail [abc1234567]"], "detail [abc1234567]"),
+        # The other way round: the file was replaced or the hash cache lost.
+        ("detail [abc1234567]", ["main [aaaaaaaaaa]", "detail"], "detail"),
+        # In the list as saved: nothing to look for.
+        ("detail", ["detail", "detail [abc1234567]"], "detail"),
+        ("Use same checkpoint", ["detail"], "Use same checkpoint"),
+        # Another file with the same name, or two that fit: not guessed.
+        ("detail [abc1234567]", ["detail [0123456789]"], "Use same checkpoint"),
+        ("detail", ["detail [abc1234567]", "detail [0123456789]"], "Use same checkpoint"),
+        # Gone, or a damaged file of remembered settings.
+        ("detail", ["detail v2 [abc1234567]"], "Use same checkpoint"),
+        ("detail", [], "Use same checkpoint"),
+        (None, ["detail"], "Use same checkpoint"),
+        (5, ["detail"], "Use same checkpoint"),
+    ],
+)
+def test_restart_finds_the_remembered_checkpoint_with_or_without_its_hash(
+    saved, checkpoints, expected
+):
+    # The WebUI adds " [hash]" to a checkpoint's name once it first loads the
+    # file: after a restart the tab silently went back to "Use same
+    # checkpoint", with "Use separate checkpoint" still ticked. Load already
+    # finds the file.
+    w = _built_inpainting({"ad_use_checkpoint": True, "ad_checkpoint": saved}, checkpoints)
+
+    assert w.ad_checkpoint.kwargs["value"] == expected
+    assert w.ad_checkpoint.kwargs["choices"] == ["Use same checkpoint", *checkpoints]
+    assert w.ad_use_checkpoint.kwargs["value"] is True
 
 
 @pytest.mark.parametrize(

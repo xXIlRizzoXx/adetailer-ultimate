@@ -108,6 +108,29 @@ def library_version():
     return d
 
 
+# The launch arguments whose value is a password or a token.
+_SECRET_ARGS = ("--gradio-auth", "--api-auth", "--ngrok", "--ngrok-options")
+
+
+def _shown_argv() -> list[Any]:
+    """A copy of the launch arguments with "<hidden>" in place of passwords
+    and tokens. The panel becomes the text of the error, which the WebUI also
+    writes in the file of Settings > Sysinfo, where it hides them itself."""
+    shown: list[Any] = []
+    hide_next = False
+    for arg in sys.argv:
+        name, sep, _value = arg.partition("=") if isinstance(arg, str) else ("", "", "")
+        if hide_next:
+            shown.append("<hidden>")
+            hide_next = False
+        elif name in _SECRET_ARGS and sep:
+            shown.append(f"{name}=<hidden>")
+        else:
+            shown.append(arg)
+            hide_next = name in _SECRET_ARGS
+    return shown
+
+
 def sys_info() -> dict[str, Any]:
     try:
         import launch
@@ -123,7 +146,7 @@ def sys_info() -> dict[str, Any]:
         "Python": sys.version,
         "Version": version,
         "Commit": commit,
-        "Commandline": sys.argv,
+        "Commandline": _shown_argv(),
         "Libraries": library_version(),
     }
 

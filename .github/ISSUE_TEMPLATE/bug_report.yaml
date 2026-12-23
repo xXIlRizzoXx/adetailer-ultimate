@@ -10,7 +10,7 @@ body:
       value: |
         Thank you for taking the time to report a problem. Any language is welcome.
 
-        Before you post a log, a screenshot or an image, remove anything personal: your user name in folder paths (for example `C:\Users\your-name\...`, `/home/your-name/...` or `/Users/your-name/...`), folder and file names you do not want to show, any password, API key or token in the "Launching Web UI with arguments" line and in the "Commandline" row of the "System info" table that ADetailer prints with an error, any public link to your WebUI (a `gradio.live`, ngrok or similar address after "Running on public URL"), and prompts you do not want to share. The Verbose diagnostic log also prints the prompt of every region.
+        Before you post a log, a screenshot or an image, remove anything personal: your user name in folder paths (for example `C:\Users\your-name\...`, `/home/your-name/...` or `/Users/your-name/...`), folder and file names you do not want to show, any password, API key or token in the "Launching Web UI with arguments" line and in the "Commandline" row of the "System info" table that ADetailer prints with an error, any public link to your WebUI (a `gradio.live`, ngrok or similar address after "Running on public URL"), and prompts you do not want to share. The Verbose diagnostic log also prints the prompt of every region. The same goes for the file of the WebUI's Settings → Sysinfo: it holds the text of the last errors and, with `webui-user.bat`, your launch arguments with their passwords.
 
         If the same problem happens with the original ADetailer too, it may belong in [its issue tracker](https://github.com/Bing-su/adetailer/issues).
 
@@ -116,7 +116,7 @@ body:
       description: |
         The FULL console log of your terminal, from the start of the WebUI to the error. For a more detailed log, turn on Settings → ADetailer → "Verbose diagnostic log" and repeat the problem.
 
-        ⚠️ Before you paste it, remove anything personal: your user name in folder paths (for example `C:\Users\your-name\...`, `/home/your-name/...` or `/Users/your-name/...`), folder and file names you do not want to show, any password, API key or token in the "Launching Web UI with arguments" line and in the "Commandline" row of the "System info" table that ADetailer prints with an error, any public link to your WebUI (a `gradio.live`, ngrok or similar address after "Running on public URL"), and prompts you do not want to share. The Verbose diagnostic log also prints the prompt of every region.
+        ⚠️ Before you paste it, remove anything personal: your user name in folder paths (for example `C:\Users\your-name\...`, `/home/your-name/...` or `/Users/your-name/...`), folder and file names you do not want to show, any password, API key or token in the "Launching Web UI with arguments" line and in the "Commandline" row of the "System info" table that ADetailer prints with an error, any public link to your WebUI (a `gradio.live`, ngrok or similar address after "Running on public URL"), and prompts you do not want to share. The Verbose diagnostic log also prints the prompt of every region. The same goes for the file of the WebUI's Settings → Sysinfo: it holds the text of the last errors and, with `webui-user.bat`, your launch arguments with their passwords.
       placeholder: |
         Python ...
         Version: ...

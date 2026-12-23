@@ -1963,6 +1963,87 @@ def _anima_reference_restore(saved) -> None:
         saved["anima_do_reference"] = True
 
 
+# What Forge Neo keeps beside the reference latents of an edit model, on the
+# versions that have it.
+_REFERENCE_STATE = ("image_slots", "moss_reference_method")
+
+
+def _save_references(p):
+    """Forge Neo: the reference pictures of an edit model (Flux.2 Klein with
+    "[Klein] Enable Reference", Anima, Kontext, Qwen-Image-Edit and the like)
+    are one list for the whole WebUI, written only when a prompt is encoded.
+    The pass encodes its own and leaves its crop there, while the main
+    generation reuses its cached conds for the next image with the same
+    prompt and never writes its own again. What _restore_references needs,
+    also kept on `p` for the next batch, or None on the other WebUIs."""
+    try:
+        dynamic = getattr(sys.modules.get("backend.args"), "dynamic_args", None)
+        latents = getattr(dynamic, "ref_latents", None)
+        if not isinstance(latents, list):
+            return None
+        # A copy: the host also empties the list in place.
+        saved = {"ref_latents": list(latents)}
+        for name in _REFERENCE_STATE:
+            if hasattr(dynamic, name):
+                saved[name] = getattr(dynamic, name)
+        p._ad_references = saved
+        return saved
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _restore_references(saved) -> None:
+    """Give the main generation its reference pictures back."""
+    if not saved:
+        return
+    try:
+        dynamic = sys.modules["backend.args"].dynamic_args
+        for name, value in saved.items():
+            setattr(dynamic, name, list(value) if name == "ref_latents" else value)
+        # Worked out from the references by the model, again when it is None.
+        if hasattr(dynamic, "moss_ref_kv"):
+            dynamic.moss_ref_kv = None
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _drop_waiting_crop(before) -> None:
+    """Forge Neo: an encoded picture waits on the model (`ini_latent`) for the
+    next prompt encoded, which takes it as its reference. A pass that stopped
+    between the two left its crop to the next generation. `before` is what
+    was waiting before the pass."""
+    try:
+        model = _pass_model()
+        waiting = getattr(model, "ini_latent", None)
+        if waiting is not None and waiting is not before:
+            model.ini_latent = None
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _rebind_img2img_sampler(p) -> None:
+    """AUTOMATIC1111: a main img2img makes its sampler once, before the first
+    batch, bound to the model loaded then. A tab's checkpoint of another
+    configuration makes the WebUI empty that model and load the main one
+    again as a new object: the next batch then sampled with the emptied one
+    and the job failed. Made again for the model loaded now, only when the
+    two differ. Not on Forge and reForge (`forge_objects`), whose samplers
+    run the model loaded; txt2img makes its sampler for every batch."""
+    try:
+        if not hasattr(p, "init_images"):
+            return
+        wrap = getattr(getattr(p, "sampler", None), "model_wrap", None)
+        bound = getattr(wrap, "inner_model", None)
+        model = p.sd_model
+        if bound is None or model is None or bound is model or hasattr(model, "forge_objects"):
+            return
+        from modules import sd_samplers
+
+        p.sampler = sd_samplers.create_sampler(p.sampler_name, model)
+    except Exception:  # noqa: BLE001 — the sampler stays as the host made it
+        pass
+
+
 def _blend_region(before, after, opacity: int):
     """Mix a region's result with the picture before that region, `opacity`
     percent of the result. Outside the mask the two pictures are already
@@ -5328,11 +5409,17 @@ class AfterDetailerScript(scripts.Script):
             # And the model the pass starts with, for _unapplied_lora_note.
             pass_model = _pass_model()
             anima_reference = _anima_reference_off(p2)
+            references = _save_references(p)
+            waiting = getattr(pass_model, "ini_latent", None)
+            # For before_process_batch().
+            p._ad_pass_ran = True
             try:
                 try:
                     processed = process_images(p2)
                 finally:
                     _anima_reference_restore(anima_reference)
+                    _restore_references(references)
+                    _drop_waiting_crop(waiting)
             except NansException as e:
                 msg = f"[-] ADetailer: 'NansException' occurred with {ordinal(n + 1)} settings.\n{e}"
                 print(msg, file=sys.stderr)
@@ -5541,6 +5628,14 @@ class AfterDetailerScript(scripts.Script):
         # WebUI that never calls this hook loses nothing: postprocess_image()
         # takes them out for the image itself.
         start_resolved_prompts(p)
+        # The passes of the batch before may have changed what the WebUI keeps
+        # for the whole job, or made it load the main model again just now.
+        # Not for the first batch: the Batch tab of img2img uses `p` again.
+        if getattr(p, "_ad_pass_ran", False):
+            p._ad_pass_ran = False
+            if kwargs.get("batch_number"):
+                _rebind_img2img_sampler(p)
+                _restore_references(getattr(p, "_ad_references", None))
 
     @rich_traceback
     def postprocess_image(self, p, pp: PPImage, *args_):
