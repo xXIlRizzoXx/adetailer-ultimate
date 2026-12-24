@@ -254,3 +254,155 @@ def test_script_control_is_allowed_only_during_the_pass(monkeypatch, saved, fail
     allowed = {_ALLOW: True} if saved else {}
     assert during == [{"another option": 1, **allowed}]
     assert data == {"another option": 1, **saved}
+
+
+# "Run ADetailer on an image" and its folder batch start the pass from a p
+# without a script runner, and AUTOMATIC1111 runs no script on such a pass.
+_OPENPOSE = "control_v11p_sd15_openpose [cab727d4]"
+
+
+class _Script:
+    def __init__(self, title, args_from, args_to):
+        self._title, self.args_from, self.args_to = title, args_from, args_to
+        self.filename = f"{title.lower()}.py"
+
+    def title(self):
+        return self._title
+
+
+def _update_cn_script(p, units, unit_count=3):
+    """What sd-webui-controlnet's update_cn_script_in_processing does: nothing
+    without its script, else its units, filled up to the number in Settings."""
+    runner = p.scripts
+    args = list(p.script_args_value)
+    script = next(
+        (s for s in getattr(runner, "alwayson_scripts", ()) if s.title() == "ControlNet"),
+        None,
+    )
+    if script is not None and len(args) >= script.args_from:
+        units = units + ["off"] * (unit_count - len(units))
+        args[script.args_from : script.args_to] = units
+        script.args_to = script.args_from + len(units)
+    p.script_args = args
+
+
+def _run_on_image(monkeypatch, scripts_img2img, unit_count=3):
+    """The ControlNet backend and get_i2i_p as in Run ADetailer on an image."""
+    from collections.abc import Sequence
+    from copy import copy
+    from typing import Any
+
+    from PIL import Image
+
+    from adetailer.args import BUILTIN_SCRIPT, SCRIPT_DEFAULT, ADetailerArgs
+    from tests.test_pipeline import _A1111I2I, _i2i_script, _standalone_shell
+
+    class Img2Img(_A1111I2I):
+        # AUTOMATIC1111 keeps the list under both names.
+        @property
+        def script_args(self):
+            return self.script_args_value
+
+        @script_args.setter
+        def script_args(self, value):
+            self.script_args_value = value
+
+    backend = _load_backend(monkeypatch)
+    sys.modules["modules"].scripts = SimpleNamespace(scripts_img2img=scripts_img2img)
+    ext = backend.ControlNetExt()
+    ext.cn_available = True
+    ext.external_cn = SimpleNamespace(
+        ControlNetUnit=lambda **kwargs: kwargs,
+        ControlMode=SimpleNamespace(BALANCED="Balanced"),
+        update_cn_script_in_processing=lambda p, units: _update_cn_script(
+            p, units, unit_count
+        ),
+    )
+    script = _i2i_script(
+        Img2Img,
+        methods={
+            "disable_controlnet_units", "script_filter", "script_args_copy",
+            "update_controlnet_args",
+        },
+        controlnet_type="standard", opts=SimpleNamespace(data={}),
+        copy=copy, Sequence=Sequence, Any=Any, Path=Path,
+        SCRIPT_DEFAULT=SCRIPT_DEFAULT, BUILTIN_SCRIPT=BUILTIN_SCRIPT,
+    )
+    del script.script_filter  # the real one
+    script.controlnet_ext = ext
+
+    def i2i(model, p=None):
+        args = ADetailerArgs(ad_model="face_yolov8n.pt", ad_controlnet_model=model)
+        return script.get_i2i_p(
+            p or _standalone_shell(), args, Image.new("RGB", (64, 64))
+        )
+
+    return i2i
+
+
+def _main_runner():
+    scripts = [_Script("Seed", 0, 2), _Script("ControlNet", 2, 5), _Script("Other", 5, 6)]
+    return SimpleNamespace(alwayson_scripts=scripts, callback_map={"script_process": (3, [])})
+
+
+@pytest.mark.parametrize("unit_count", [1, 3, 5])  # also changed without a restart
+def test_run_on_an_image_uses_the_controlnet_model_of_the_tab(monkeypatch, capsys, unit_count):
+    main = _main_runner()
+    listed, cache = list(main.alwayson_scripts), dict(main.callback_map)
+    i2i = _run_on_image(monkeypatch, main, unit_count)
+
+    for _ in range(2):  # two tabs, or two files of a folder
+        pass_p = i2i(_OPENPOSE)
+        controlnet = listed[1]
+        # The WebUI's own script, as in a generation, and no other one.
+        assert pass_p.scripts.alwayson_scripts == [controlnet]
+        assert pass_p.scripts.callback_map == {}
+        units = pass_p.script_args[controlnet.args_from : controlnet.args_to]
+        assert units[0]["model"] == _OPENPOSE
+        assert units[0]["enabled"] is True
+        assert units[0]["module"] == "openpose_full"
+        assert all(unit == "off" for unit in units[1:])
+        # The main generation's runner and the places of its scripts stay.
+        assert main.alwayson_scripts == listed
+        assert main.callback_map == cache
+        assert [(s.args_from, s.args_to) for s in listed] == [(0, 2), (2, 5), (5, 6)]
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("model", ["None", "Passthrough"])
+def test_run_on_an_image_without_a_controlnet_model_runs_no_script(monkeypatch, capsys, model):
+    pass_p = _run_on_image(monkeypatch, _main_runner())(model)
+    assert pass_p.scripts is None
+    assert pass_p.script_args == []
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "main",
+    [
+        None,
+        SimpleNamespace(alwayson_scripts=[_Script("Seed", 0, 2)], callback_map={}),
+        # A panel that was never built: the script has no place yet.
+        SimpleNamespace(alwayson_scripts=[_Script("ControlNet", None, None)], callback_map={}),
+    ],
+)
+def test_run_on_an_image_says_that_the_controlnet_script_is_missing(monkeypatch, capsys, main):
+    pass_p = _run_on_image(monkeypatch, main)(_OPENPOSE)
+    assert pass_p.scripts is None
+    assert f"without the ControlNet model {_OPENPOSE!r}" in capsys.readouterr().err
+
+
+def test_a_generation_keeps_its_own_script_runner_for_controlnet(monkeypatch):
+    from tests.test_pipeline import _txt2img_p
+
+    listed = [_Script("ControlNet", 1, 4)]
+    runner = SimpleNamespace(alwayson_scripts=listed, callback_map={})
+    p = _txt2img_p(scripts=runner, script_args=["seed", None, None, None])
+
+    # img2img's runner has other places: only Run ADetailer on an image uses it.
+    pass_p = _run_on_image(monkeypatch, _main_runner())(_OPENPOSE, p)
+
+    assert pass_p.scripts.alwayson_scripts == listed
+    assert pass_p.script_args[0] == "seed"
+    assert pass_p.script_args[1]["model"] == _OPENPOSE
+    assert pass_p.script_args[2:] == ["off", "off"]

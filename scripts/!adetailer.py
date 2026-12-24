@@ -3307,8 +3307,9 @@ class AfterDetailerScript(scripts.Script):
         # chosen one instead. The host puts its own back at the end of
         # process_images (pause_total_tqdm also drops the default it seeded),
         # so _paste_region_back (no script runner:
-        # "Run ADetailer on an image") uses the host's own; a Forge ControlNet
-        # tab gets a runner there, so the host's overlay uses the chosen one.
+        # "Run ADetailer on an image") uses the host's own; a tab with a
+        # ControlNet model gets a runner there, so the host's overlay uses the
+        # chosen one.
         upscaler = (getattr(opts, "data", None) or {}).get("ad_crop_upscaler")
         if (
             isinstance(upscaler, str)
@@ -6216,6 +6217,15 @@ class AfterDetailerScript(scripts.Script):
                     # the job's own.
                     if isinstance(getattr(copy_p, "extra_result_images", None), list):
                         copy_p.extra_result_images = []
+                    # And its own count of the files Forge Neo's ControlNet has
+                    # taken from its batch folder, one step back: this extra
+                    # process() reads again the file of the image just made,
+                    # and p's next image gets the file it gets without ADetailer.
+                    taken = getattr(p, "_cnet_batch_dir_idx", None)
+                    if isinstance(taken, dict):
+                        copy_p._cnet_batch_dir_idx = {
+                            unit: max(n - 1, 0) for unit, n in taken.items()
+                        }
                     p.scripts.before_process(copy_p)
                     p.scripts.process(copy_p)
                 # After Image Stitch's own process(), run just above.

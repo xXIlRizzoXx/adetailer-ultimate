@@ -1047,3 +1047,51 @@ def test_detection_works_with_an_ultralytics_without_that_function(tmp_path, mon
     monkeypatch.setitem(sys.modules, "ultralytics.utils.downloads", SimpleNamespace())
     assert ultralytics_predict(str(model), Image.new("RGB", (4, 4))).class_names == ["face"]
     assert set(opened) == {str(model)}
+
+
+def _drawn_with_an_old_font(monkeypatch, error):
+    """A detection of `faces` whose names cannot be drawn: plot() stops with
+    `error` unless names and scores are left out. Returns the plot() calls."""
+    calls = []
+
+    def plot(self, **options):
+        calls.append(options)
+        if error is not None and (options.get("labels", True) or options.get("conf", True)):
+            raise error
+        return np.full((4, 6, 3), (10, 20, 30), np.uint8)
+
+    _fake_yolo(monkeypatch, [0.0, 1.0], {0: "\u8138", 1: "d\u0142o\u0144"})
+    monkeypatch.setattr(_FakeResult, "plot", plot)
+    return calls
+
+
+_NOT_LATIN = UnicodeEncodeError("latin-1", "\u8138", 0, 1, "ordinal not in range(256)")
+
+
+@pytest.mark.parametrize("model", ["hand.pt", "yolov8s-world.pt"])
+def test_a_name_the_font_cannot_draw_does_not_lose_the_detections(monkeypatch, model):
+    # Pillow before 10.1 (AUTOMATIC1111) without a network: its built-in font
+    # has only Latin-1 letters, and Ultralytics' picture stopped the pass.
+    calls = _drawn_with_an_old_font(monkeypatch, _NOT_LATIN)
+
+    result = ultralytics_predict(model, Image.new("RGB", (6, 4)))
+
+    assert result.class_names == ["\u8138", "d\u0142o\u0144"]
+    assert len(result.bboxes) == len(result.masks) == len(result.confidences) == 2
+    # The boxes only, never None: the script reads None as "nothing found".
+    assert result.preview.size == (6, 4)
+    assert result.preview.getpixel((0, 0)) == (30, 20, 10)
+    assert calls == [{}, {"labels": False, "conf": False}]
+
+
+def test_the_picture_of_the_detections_keeps_its_names_when_they_can_be_drawn(monkeypatch):
+    calls = _drawn_with_an_old_font(monkeypatch, None)
+    assert ultralytics_predict("hand.pt", Image.new("RGB", (6, 4))).preview.size == (6, 4)
+    assert calls == [{}]
+
+
+def test_another_error_while_drawing_the_detections_is_not_hidden(monkeypatch):
+    calls = _drawn_with_an_old_font(monkeypatch, RuntimeError("broken install"))
+    with pytest.raises(RuntimeError, match="broken install"):
+        ultralytics_predict("hand.pt", Image.new("RGB", (6, 4)))
+    assert calls == [{}]

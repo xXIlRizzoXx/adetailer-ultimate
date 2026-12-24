@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+from copy import copy
 from functools import lru_cache
 from pathlib import Path
 
@@ -33,6 +34,30 @@ if controlnet_path is not None:
         target_path = str(sd_webui_controlnet_path.parent)
         if target_path not in sys.path:
             sys.path.append(target_path)
+
+
+def _give_controlnet_runner(p):
+    """Give a pass without a script runner ("Run ADetailer on an image" and its
+    folder batch) one with the ControlNet script only, as Forge's backend does:
+    the WebUI runs no script on a pass without a runner. Returns the script, or
+    None when the WebUI has no ControlNet script."""
+    from modules import scripts
+
+    main = getattr(scripts, "scripts_img2img", None)
+    for script in getattr(main, "alwayson_scripts", None) or []:
+        if script.title().lower() == "controlnet" and script.args_to is not None:
+            break
+    else:
+        return None
+    # The script itself, not a copy, as in a generation: it keeps the hook it
+    # puts on the model, and takes it off at its next run after an error.
+    runner = copy(main)
+    runner.callback_map = {}
+    runner.alwayson_scripts = [script]
+    p.scripts = runner
+    # Its units go in the places it has in the WebUI's list of arguments.
+    p.script_args_value = [None] * script.args_to
+    return script
 
 
 class ControlNetExt:
@@ -85,6 +110,18 @@ class ControlNetExt:
             )
         ]
 
+        script = None
+        if getattr(p, "scripts", True) is None:
+            script = _give_controlnet_runner(p)
+            if script is None:
+                print(
+                    "[-] ADetailer: the WebUI's ControlNet script was not found: "
+                    f"this pass runs without the ControlNet model {model!r}.",
+                    file=sys.stderr,
+                )
+                return
+            args_to = script.args_to
+
         try:
             self.external_cn.update_cn_script_in_processing(p, cn_units)
         except AttributeError as e:
@@ -92,6 +129,11 @@ class ControlNetExt:
                 raise
             msg = "[-] Adetailer: ControlNet option not available in WEBUI version lower than 1.6.0 due to updates in ControlNet"
             raise RuntimeError(msg) from e
+        finally:
+            # ControlNet writes there how many units it was given: the script
+            # is the main generation's too, with its other scripts after it.
+            if script is not None:
+                script.args_to = args_to
 
 
 def get_cn_model_dirs() -> list[Path]:

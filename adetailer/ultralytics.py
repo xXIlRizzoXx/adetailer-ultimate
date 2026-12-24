@@ -587,7 +587,14 @@ def ultralytics_predict(
         except (AttributeError, TypeError):
             pass
 
-    preview = pred[0].plot()
+    # Without a network and its Unicode font, Ultralytics draws the names with
+    # Pillow's built-in font, which before Pillow 10.1 (AUTOMATIC1111) has no
+    # letters outside Latin-1: the regions are already found, so draw them
+    # without names and scores instead of losing the whole pass.
+    try:
+        preview = pred[0].plot()
+    except UnicodeError:
+        preview = pred[0].plot(labels=False, conf=False)
     preview = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
     preview = Image.fromarray(preview)
 

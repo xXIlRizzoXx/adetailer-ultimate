@@ -26321,3 +26321,90 @@ def test_problems_and_fixes_explains_the_values_of_a_preset_that_are_not_valid()
     ):
         assert words in point, words
     assert "\n### Preset Library\n" in _public_docs()["README.md"]
+
+
+class _FolderControlNet:
+    """Forge Neo's ControlNet with a batch folder: process() takes the next
+    file for each unit, and the count is kept on p."""
+
+    units = (0, 1)
+
+    def __init__(self):
+        self.in_use = None
+
+    def process(self, p):
+        if not hasattr(p, "_cnet_batch_dir_idx"):
+            p._cnet_batch_dir_idx = {}
+        self.in_use = []
+        for unit in self.units:
+            i = p._cnet_batch_dir_idx.pop(unit, 0)
+            p._cnet_batch_dir_idx[unit] = i + 1
+            self.in_use.append(i)
+
+
+def _folder_controlnet_job(tmp_path, process):
+    script = _soft_inpaint_postprocess_script(tmp_path, lambda *_args, **_kwargs: True)
+    runner = SimpleNamespace(
+        alwayson_scripts=[], postprocess=lambda *_args: None,
+        before_process=lambda *_args: None, process=process,
+    )
+    p = SimpleNamespace(
+        batch_index=0, batch_size=1, seed=1, scripts=runner, extra_generation_params={}
+    )
+
+    def detail():
+        script.postprocess_image(p, SimpleNamespace(image=Image.new("RGB", (8, 8))), True)
+
+    return p, detail
+
+
+def test_every_photo_of_the_batch_tab_keeps_its_own_controlnet_file(tmp_path):
+    # Forge Neo's img2img Batch tab gives every photo the same p. The extra
+    # process() after the detailer took a file too: photo 2 got the control
+    # map of photo 3, photo 3 the one of photo 5.
+    controlnet = _FolderControlNet()
+    p, detail = _folder_controlnet_job(tmp_path, controlnet.process)
+    used = []
+    for _photo in range(4):
+        controlnet.process(p)
+        used.append(controlnet.in_use)
+        detail()
+    assert used == [[0, 0], [1, 1], [2, 2], [3, 3]]
+
+
+def test_batch_count_keeps_the_controlnet_file_of_the_first_image(tmp_path):
+    # process() runs once for the whole job: every image uses the same file.
+    controlnet = _FolderControlNet()
+    p, detail = _folder_controlnet_job(tmp_path, controlnet.process)
+    controlnet.process(p)
+    for _image in range(3):
+        assert controlnet.in_use == [0, 0]
+        detail()
+    assert p._cnet_batch_dir_idx == {0: 1, 1: 1}
+
+
+def test_a_webui_without_a_controlnet_folder_count_gets_none(tmp_path):
+    seen = []
+    p, detail = _folder_controlnet_job(tmp_path, lambda q: seen.append(vars(q).copy()))
+    detail()
+    assert len(seen) == 1
+    assert "_cnet_batch_dir_idx" not in seen[0]
+    assert not hasattr(p, "_cnet_batch_dir_idx")
+
+
+def test_the_documents_say_what_a_controlnet_folder_does_to_the_main_images():
+    # They said that the main image is not affected.
+    docs = _public_docs()
+    for name in ("README.md", "CHANGELOG.md"):
+        assert "The main image is not affected" not in docs[name], name
+        line = _doc_line(
+            name, "- **On Forge Neo, with the tab's ControlNet model on \"Passthrough\""
+        )
+        assert "The main images are affected too" in line or "the main images are affected too" in line
+
+
+def test_the_faq_says_what_a_name_the_default_font_cannot_write_does():
+    faq = _readme_section("### Does it upload my images?", "### Is a detector file safe?")
+    assert "Pillow older than 10.1" in faq
+    assert "shows the boxes without names and scores" in faq
+    assert "`UnicodeEncodeError`" in faq
