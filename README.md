@@ -552,6 +552,7 @@ Still open in v26.2.0+plus.10, with what to do meanwhile. The notes of each beta
 - **Styles can still be applied twice in three rare cases.** With a blank or `[PROMPT]` ADetailer prompt, the selected Styles still reach the detailer pass twice with a Style that itself holds a wildcard or a `{a|b}` variant, with a Style that has `{prompt}` in it twice, and when an extension adds text after the styled prompt, such as the Magic Prompt of Dynamic Prompts. Write the tab's own prompt instead: it gets the styles once.
 - **On Forge Neo, a tab's checkpoint that does not load can still make the whole generation fail** in the cases that the skip of beta 2 does not recognise, and its picture is not saved: see [Notes on plus.10 beta 2](#notes-on-plus10-beta-2) for those cases and what to do.
 - **No console line does not prove that every LoRA was applied:** the line for a LoRA that the WebUI did not apply has limits, listed in [LoRAs in the detailer prompt](#loras-in-the-detailer-prompt).
+- **On AUTOMATIC1111, the ✨ button of the gallery and Shift+Enter in the prompt can use the value a slider had just before you let it go**, also on the other WebUIs with Gradio 3, such as reForge's main branch. After a quick drag, or fast typing in a field of the tab, the last step may not reach the WebUI. Generate and Ctrl+Enter always send the values shown. Before ✨ or Shift+Enter, wait a moment, change the value once more (for example with the arrows of the slider's number box) and wait a moment again; the parameters saved in the picture tell the value used.
 - **On Forge and Forge Neo, "Run ADetailer on an image" keeps 28 steps, CFG scale 7 and the first sampler until ADetailer has seen the main model loaded**, also after "Reload UI" in Settings, which makes ADetailer forget the models it had seen loaded, when the model is of a family that the header of its file does not tell (such as Z-Image, Qwen-Image, Lumina, Wan, Anima or Flux.2 Klein), a file in another format (a Flux model in GGUF) or a Flux model in Nunchaku (SVDQ) format. Make one generation with that model before the run (with ADetailer on, outside manual mode; with ADetailer off, right before the run), or run it twice: once a run has loaded the model with its own files, the next run takes the preset; or tick the tab's "Use separate ..." options: see [Run ADetailer on an image](#run-adetailer-on-an-image).
 
 More symptoms, with what to do, are in [Problems and fixes](#problems-and-fixes).
@@ -1625,6 +1626,7 @@ Save the whole preset library as a file, to back it up or move it to another com
 - 🟢 Files saved as "Unicode" (UTF-16), for example by Notepad or Windows PowerShell, import too (see also [Your data](#your-data)).
 - 🟢 A file that cannot be read as a preset file imports nothing, says "no presets imported (file empty, invalid, or all names skipped)" and leaves the library as it was. In plus.7.4 and beta 1 some damaged files made Import fail without a message or emptied every preset list: import only preset files from sources you trust.
 - 🟢 On Forge and Forge Neo, importing the same file again shows its message again.
+- If `user_presets.json` is damaged, or another program is using it, Export exports nothing and says that the file could not be read, and so does Load: correct the file, or try again (after plus.10, *in development*; covered by the offline tests only). Up to plus.10, Export then saves a file without presets and says "✅ Exported 0 preset(s)", and Load says "not found": your presets are still in the file, so do not take that export for a backup.
 - A preset moved to another WebUI may name a detector, checkpoint or sampler that WebUI does not have: from plus.8, Load says so (see [Preset Library](#preset-library)).
 - 🟢 From the stable release of plus.9, an image or an HTML tag in a preset appears as typed in its preview and in the status of Load, so your browser does not load it. In plus.8 and the betas, picking a preset from someone else's library could make your browser contact another server.
 - "Overwrite on conflict" starts unticked; to change that, see [Startup defaults for the panel's checkboxes](#startup-defaults-for-the-panels-checkboxes).
@@ -1969,6 +1971,7 @@ Good to know:
 - From plus.9, Settings → ADetailer → "Enable ADetailer at startup" does the same for "Enable ADetailer" without Settings → Defaults: set it to txt2img, img2img or Both and reload the UI. Any choice but Off wins over the value kept here for those tabs.
 - 🟢 From plus.8, a folder path typed in "Or batch a whole folder" is never saved as a startup default. Before, it could be, and every single-image run of "Run ADetailer on an image" then detailed the whole folder.
 - The choices of the box "Guide: several subjects, one LoRA each" (from plus.10) are not kept there either: they start from their defaults every time.
+- The preset selected in the "Preset library" is not kept there after plus.10 *(in development; covered by the offline tests only)*, and one already kept is ignored. Up to plus.10, Apply keeps it too, and every start shows it as selected although the tab has not loaded it: select `(none)` in every tab before you click View changes.
 
 ## Upstream options
 
@@ -2243,6 +2246,11 @@ Entries marked 🟢 "fixed in plus.8" still happen in plus.7.4 and in beta 1: th
 
 - The mask holds the painted area in its transparency, as a mask from the Inpaint upload tab, an inpaint Batch mask folder or the API can, and ADetailer read only its brightness; with other such masks it also detailed faces outside the painted area. Use a black-and-white mask without transparency, white where the picture is inpainted. From plus.8 the mask is read as the WebUI reads it.
 
+**On AUTOMATIC1111 a tab is skipped, with "ValidationError when validating 1st arguments" in the console**
+
+- One of the menus "ADetailer sampler", "ADetailer scheduler", "ControlNet model" and "ControlNet module" of the tab is empty: on WebUIs with Gradio 3 this happens when you type in it to search and then click elsewhere. Up to plus.10, Generate then skips the whole tab, also with "Use separate sampler" off: pick an entry in that menu again.
+- Fixed after plus.10 *(in development; covered by the offline tests only)*: an empty menu counts as "Use same sampler", "Use same scheduler" or "None", and an empty "ControlNet module" as the default one of the model. In an API request, a `null` there still stops the tab with that line.
+
 **"Nothing detected" or "No detections"**
 
 - Run the Detection preview on the same picture to see what the detector finds.
@@ -2310,7 +2318,8 @@ Entries marked 🟢 "fixed in plus.8" still happen in plus.7.4 and in beta 1: th
 **On Forge or Forge Neo, "Distilled CFG Scale" is missing from the parameters of a Flux image, or an SDXL image has one**
 
 - Up to plus.10, this happens when the last tab that worked has its own checkpoint of another type: the WebUI looks at the model loaded when it saves the image. The image itself is right. On Forge Neo a hires fix with a Hires checkpoint of another type does the same on an image that ADetailer does not detail; that one is the WebUI's own.
-- Fixed after plus.10 *(in development; covered by the offline tests only)*.
+- On Forge Neo up to 2.33 the "Shift" line of models like Z-Image goes wrong in the same way; from 2.34 it is right.
+- Both are fixed after plus.10 *(in development; covered by the offline tests only)*.
 
 **A style LoRA shows up on faces and hands**
 
@@ -2529,6 +2538,11 @@ Entries marked 🟢 "fixed in plus.8" still happen in plus.7.4 and in beta 1: th
 **On AUTOMATIC1111 with "Token merging ratio" set, the images after the first one of Batch count are different and slower**
 
 - Up to plus.10, a detailer pass takes the token merging off the main model, and the WebUI puts it back only at the next Generate. Use Batch count 1, or set the ratio to 0.
+- Fixed after plus.10 *(in development; covered by the offline tests only)*.
+
+**With Tiling on, only the first image of Batch count tiles**
+
+- On AUTOMATIC1111, up to plus.10, this happens after a tab with its own checkpoint or VAE, because the WebUI loads the main model again without Tiling; on Forge Neo with an SD 1.5 or SDXL main model too, also after a tab with its own text encoder. Use Batch count 1, or detail without them.
 - Fixed after plus.10 *(in development; covered by the offline tests only)*.
 
 **On Forge Neo, a tab with "Use separate VAE" fails on every image (🟢 fixed in plus.8)**

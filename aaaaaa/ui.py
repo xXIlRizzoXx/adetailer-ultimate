@@ -28,6 +28,7 @@ from adetailer.presets import (
     get_preset_names,
     import_presets_json,
     is_valid_name,
+    library_unreadable,
     rename_preset,
     save_preset,
     take_recovery_note,
@@ -566,10 +567,30 @@ def suffix(n: int, c: str = " ") -> str:
     return "" if n == 0 else c + ordinal(n + 1)
 
 
+# What an emptied dropdown of a tab counts as. Gradio 3 empties one left with a
+# search text in it (a click outside the menu) and sends None, which
+# ADetailerArgs refuses: the whole tab was skipped, also with the option the
+# dropdown belongs to off. Only here: a null in an API request stays an error.
+_EMPTIED_DROPDOWNS = {
+    "ad_sampler": "Use same sampler",
+    "ad_scheduler": "Use same scheduler",
+    "ad_controlnet_model": "None",
+}
+
+
+def _emptied_value(attr: str, cn_model_name: str | None = None):
+    if attr == "ad_controlnet_module":
+        # The model's default, as when the model is picked.
+        return on_cn_model_update(cn_model_name)["value"]
+    return _EMPTIED_DROPDOWNS.get(attr)
+
+
 def on_widget_change(state: dict, value: Any, *, attr: str):
     if "is_api" in state:
         state = state.copy()
         state.pop("is_api")
+    if value is None:
+        value = _emptied_value(attr, state.get("ad_controlnet_model"))
     state[attr] = value
     return state
 
@@ -578,7 +599,9 @@ def on_generate_click(
     state: dict, *values: Any, mode: str = "txt2img", tab_index: int = 0
 ):
     for attr, value in zip(ALL_ARGS.attrs, values):
-        state[attr] = value  # noqa: PERF403
+        if value is None:
+            value = _emptied_value(attr, state.get("ad_controlnet_model"))  # noqa: PLW2901
+        state[attr] = value
     state["is_api"] = ()
     # Best-effort persistence: stash the just-clicked values so they come
     # back as the defaults at next WebUI start. The (mode, tab_index)
@@ -944,10 +967,13 @@ def _sync_class_dropdown(selected: list[str] | None, exclude: bool, model: str):
 
 
 def on_cn_model_update(
-    cn_model_name: str, current_module: str | None = None, keep_none: bool = False
+    cn_model_name: str | None,
+    current_module: str | None = None,
+    keep_none: bool = False,
 ):
     # The model list matches its type in any case (OpenPoseXL2): so does this.
-    cn_model_name = cn_model_name.lower().replace("inpaint_depth", "depth")
+    # None: an emptied dropdown (_EMPTIED_DROPDOWNS).
+    cn_model_name = (cn_model_name or "None").lower().replace("inpaint_depth", "depth")
     cn_model_name = cn_model_name.replace("any-test", "anytest")
     cn_model_name = cn_model_name.replace("any_test", "anytest")
     for t in cn_module_choices:
@@ -1545,13 +1571,17 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                     return None, "⚠️ ADetailer run isn't available here."
                 from adetailer.args import ADetailerArgs
 
-                arg_vals = flat[num_models * 5 :]
+                arg_vals = dict(zip(list(ALL_ARGS.attrs), flat[num_models * 5 :]))
                 try:
+                    for attr in [a for a, v in arg_vals.items() if v is None]:
+                        arg_vals[attr] = _emptied_value(
+                            attr, arg_vals.get("ad_controlnet_model")
+                        )
                     # is_api's pre-validator resolves the () sentinel to False
                     # (a plain False would be inverted to True); () is exactly
                     # what a real UI generation pass sends, so this is parity.
                     args_obj = ADetailerArgs(
-                        **dict(zip(list(ALL_ARGS.attrs), arg_vals)),
+                        **arg_vals,
                         is_api=(),
                     )
                 except Exception as e:  # noqa: BLE001
@@ -3212,7 +3242,10 @@ def _wire_presets(
                 preset = get_preset(selected)
                 if not preset:
                     return [
-                        f"⚠️ Preset '{selected}' not found.",
+                        "⚠️ The preset file could not be read, so nothing was "
+                        "loaded: check user_presets.json in the extension folder."
+                        if library_unreadable()
+                        else f"⚠️ Preset '{selected}' not found.",
                         *(gr.update() for _ in range(n_attrs)),
                         gr.update(),
                     ]
@@ -3801,6 +3834,13 @@ def one_ui_group(
             scale=4,
             elem_id=eid("ad_preset_dropdown"),
         )
+        # A selection, not a setting: kept out of the host's ui-config.json,
+        # as "Reset every tab" below, or every start showed a preset the tab
+        # had not loaded.
+        try:
+            preset_dropdown.do_not_save_to_config = True
+        except Exception:  # noqa: BLE001 — never break UI build over a flag
+            pass
         preset_load_btn = gr.Button(
             value="\U0001F4C2 Load",
             elem_id=eid("ad_preset_load"),
@@ -3947,12 +3987,19 @@ def one_ui_group(
         import tempfile
         from pathlib import Path
 
+        if _DownloadButton is None and _export_js_key is None:
+            return gr.update(), _do_export_status()
+        if library_unreadable():
+            # Not an empty backup reported as a good one. The front-end step
+            # finds nothing to download.
+            return gr.update(), (
+                "⚠️ The preset file could not be read, so nothing was exported: "
+                "check user_presets.json in the extension folder."
+            )
         if _DownloadButton is None:
             # Gradio 3 fallback Button: a path would become its label. Leave
             # the button as it is; the library goes in the status for
             # _EXPORT_BLOB_JS, when that step can run.
-            if _export_js_key is None:
-                return gr.update(), _do_export_status()
             import base64
 
             token = base64.b64encode(export_presets_json().encode("utf-8")).decode(

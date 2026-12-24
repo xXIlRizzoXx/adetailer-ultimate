@@ -683,6 +683,116 @@ def test_token_merging_is_left_to_a_webui_that_does_it_itself(monkeypatch, case)
     assert "ADetailer resolved prompt" not in job.p.extra_generation_params
 
 
+# ── AUTOMATIC1111, Forge Neo: Tiling ────────────────────────────────────────
+
+
+def _tiling_host(monkeypatch, webui, *, tiling=True, reloads=True):
+    """A main job whose model process_images() made tile, once, before its
+    first batch. `reloads`: each pass loads the tab's own checkpoint, so the
+    WebUI loads the main one again before the next batch, without tiling.
+    (the job, batch(n), whether the model loaded tiles, the calls)."""
+    calls = []
+    made = lambda **more: _Model(tiling_enabled=False, **more)  # noqa: E731
+
+    def apply_circular_forge(model, enable=False):
+        calls.append(enable)
+        model.tiling_enabled = enable
+
+    if webui == "AUTOMATIC1111":
+        # The weights change inside the same model; undo_hijack() stops tiling.
+        hijack = SimpleNamespace(circular_enabled=False)
+
+        def apply_circular(enable):
+            calls.append(enable)
+            hijack.circular_enabled = enable
+
+        hijack.apply_circular = apply_circular
+        reload = lambda: setattr(hijack, "circular_enabled", False)  # noqa: E731
+        tiles = lambda: hijack.circular_enabled  # noqa: E731
+        apply = apply_circular
+        model = made()
+        monkeypatch.setitem(
+            sys.modules, "modules.sd_hijack", SimpleNamespace(model_hijack=hijack)
+        )
+        monkeypatch.delitem(sys.modules, "modules_forge.utils", raising=False)
+    else:
+        # A new model each time. An empty sd_hijack, as classic Forge has one.
+        empty = SimpleNamespace(apply_circular=lambda _enable: None)
+        reload = lambda: setattr(job.p, "sd_model", made(forge_objects=object()))  # noqa: E731
+        tiles = lambda: job.p.sd_model.tiling_enabled  # noqa: E731
+        apply = lambda enable: apply_circular_forge(job.p.sd_model, enable)  # noqa: E731
+        model = made(forge_objects=object())
+        monkeypatch.setitem(
+            sys.modules, "modules.sd_hijack", SimpleNamespace(model_hijack=empty)
+        )
+        monkeypatch.setitem(
+            sys.modules, "modules_forge.utils",
+            SimpleNamespace(apply_circular_forge=apply_circular_forge),
+        )
+
+    job = _Host([_tab()])
+    job.start()
+    job.p.sd_model = model
+    job.p.tiling = tiling
+    apply(tiling)
+
+    def batch(n):
+        if n and reloads:
+            reload()
+        _host_before_process_batch(job, n)
+
+    return job, batch, tiles, calls
+
+
+@pytest.mark.parametrize("webui", ["AUTOMATIC1111", "Forge Neo"])
+@pytest.mark.parametrize("tiling", [True, False])
+@pytest.mark.parametrize("reloads", [True, False])
+def test_tiling_stays_on_for_the_next_batches(monkeypatch, webui, tiling, reloads):
+    # After a tab with its own checkpoint the main model came back without
+    # tiling: only the first image of Batch count had no seams.
+    job, batch, tiles, _calls = _tiling_host(
+        monkeypatch, webui, tiling=tiling, reloads=reloads
+    )
+    seen = []
+    for n in range(3):
+        batch(n)
+        seen.append(tiles())
+        job.image_parameters()
+    assert seen == [tiling] * 3
+
+
+@pytest.mark.parametrize("webui", ["AUTOMATIC1111", "Forge Neo"])
+@pytest.mark.parametrize("case", ["no function", "fails", "no field", "no pass", "first batch"])
+def test_tiling_that_cannot_or_need_not_be_put_back_never_stops_the_batch(
+    monkeypatch, webui, case
+):
+    job, _batch, _tiles, calls = _tiling_host(monkeypatch, webui)
+    if case in ("no function", "fails"):
+        def broken(*_args):
+            msg = "no such layer"
+            raise RuntimeError(msg)
+
+        hijack = SimpleNamespace(apply_circular=broken) if case == "fails" else SimpleNamespace()
+        utils = SimpleNamespace(apply_circular_forge=broken) if case == "fails" else SimpleNamespace()
+        monkeypatch.setitem(
+            sys.modules, "modules.sd_hijack", SimpleNamespace(model_hijack=hijack)
+        )
+        if webui == "Forge Neo":
+            monkeypatch.setitem(sys.modules, "modules_forge.utils", utils)
+    if case == "no field":
+        del job.p.tiling
+    if case != "no pass":
+        job.p._ad_pass_ran = True
+    job.p.extra_generation_params["ADetailer resolved prompt"] = "green eyes"
+    calls.clear()
+
+    _host_before_process_batch(job, 0 if case == "first batch" else 1)
+
+    assert calls == []
+    # The rest of the hook ran.
+    assert "ADetailer resolved prompt" not in job.p.extra_generation_params
+
+
 # ── Forge, Forge Neo: "Distilled CFG Scale" in the parameters ───────────────
 
 
@@ -793,6 +903,65 @@ def test_a_distilled_cfg_adetailer_did_not_write_is_left_alone(monkeypatch, case
     host.load(True)
     _host_before_process_batch(host.job, 1)
     assert host.job.p.extra_generation_params == own
+
+
+_FLUX, _SDXL, _ZIMAGE = (True, False), (False, False), (False, True)
+
+
+class _ShiftHost(_DistilledHost):
+    """The same up to Forge Neo 2.33, which writes the Shift the same way.
+    A model is (uses the Distilled CFG, uses the Shift). ``new``: Forge Neo
+    2.34 on, where the main sampling writes the Shift in the extra
+    parameters and the line does not look at the model for it."""
+
+    def __init__(self, monkeypatch, main, tabs, *, new=False, **p):
+        super().__init__(monkeypatch, main, tabs, **p)
+        self.new = new
+
+    def load(self, uses):
+        distilled, shift = uses
+        self.data.sd_model = SimpleNamespace(
+            use_distilled_cfg_scale=distilled, use_shift=shift
+        )
+
+    def line(self):
+        params = {"CFG scale": 1}
+        if self.data.sd_model.use_distilled_cfg_scale:
+            params[_KEY] = self.job.p.distilled_cfg_scale
+        if self.data.sd_model.use_shift and not self.new:
+            params["Shift"] = self.job.p.distilled_cfg_scale
+        return _host_line({**params, **self.job.p.extra_generation_params})
+
+    def batch(self, n, images=1):
+        if self.new and self.main[1]:
+            self.job.p.extra_generation_params["Shift"] = 4.5
+        return super().batch(n, images)
+
+
+@pytest.mark.parametrize("new", [False, True])
+@pytest.mark.parametrize("main", [_FLUX, _SDXL, _ZIMAGE])
+@pytest.mark.parametrize(
+    "tabs", [[_FLUX], [_SDXL], [_ZIMAGE], [None, _ZIMAGE], [_ZIMAGE, None], [_SDXL, _FLUX]]
+)
+def test_the_shift_saved_is_the_one_of_the_main_model(monkeypatch, main, tabs, new):
+    # On Forge Neo up to 2.33 a Z-Image picture detailed with an SDXL
+    # checkpoint lost its Shift, and an SDXL one detailed with Z-Image said
+    # one it never used. With Flux in the tab the Z-Image picture lost both
+    # lines, and pasting reads either into the same slider.
+    host = _ShiftHost(monkeypatch, main, tabs, new=new)
+    host.load(main)
+    host.job.start()
+    for n in range(2):
+        before, after = host.batch(n, images=2)
+        for line in [before, *after, *host.steps]:
+            assert line.count(f"{_KEY}: 4.5") == main[0]
+            assert line.count("Shift: 4.5") == main[1]
+    # The next X/Y/Z cell shares the dict: only what the WebUI wrote stays.
+    host.load(main)
+    host.job.start()
+    extra = host.job.p.extra_generation_params
+    assert _KEY not in extra
+    assert ("Shift" in extra) == (new and main[1])
 
 
 def test_a_webui_without_distilled_cfg_saves_the_same_parameters(monkeypatch):

@@ -43,6 +43,7 @@ def callbacks():
         "_do_export", "_do_export_status", "_format_preset_preview",
         "_sync_preset_choices", "_model_choices", "_sync_model_choices",
         "_added_model_update", "_md_safe", "_without_hash", "_same_model",
+        "on_widget_change", "on_generate_click", "_emptied_value",
     }
     functions = [
         node for node in ast.walk(source)
@@ -52,7 +53,7 @@ def callbacks():
             and any(
                 getattr(t, "id", "") in {
                     "_CLASS_FILTER_DEFAULTS", "_PRESET_DROPDOWNS", "_MODEL_DROPDOWNS",
-                    "_PREVIEW_TEXTS",
+                    "_PREVIEW_TEXTS", "_EMPTIED_DROPDOWNS",
                 }
                 for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
             )
@@ -78,6 +79,8 @@ def callbacks():
         "get_preset_names": lambda: ["saved"],
         "take_recovery_note": lambda: "",
         "export_presets_json": lambda: '{"saved": {}}',
+        "library_unreadable": lambda: False,
+        "save_tab_state": lambda _mode, _tab, _state: False,
         "cn_module_choices": {
             "inpaint": ["inpaint_global_harmonious", "inpaint_only", "inpaint_only+lama"],
             "openpose": ["openpose", "openpose_face", "openpose_full"],
@@ -640,6 +643,76 @@ def test_export_on_gradio_3_sends_the_library_to_save_in_the_browser(
     assert base64.b64decode(match.group(2)).decode("utf-8") == (
         '{"saved": {"prompt": "caf\\u00e9 -->"}}'
     )
+
+
+def _presets_file(monkeypatch, tmp_path, case):
+    """The real preset library in a folder of its own, in the state `case`."""
+    from adetailer import presets
+
+    path = tmp_path / "library" / "user_presets.json"
+    path.parent.mkdir()
+    monkeypatch.setattr(presets, "_PRESETS_FILE", path)
+    if case != "missing":
+        path.write_text('{"faces": {"ad_prompt": "smiling"}}', encoding="utf-8")
+    if case == "damaged":
+        path.write_text('{"faces": {"ad_prompt": "smiling"} "hands": {}}', encoding="utf-8")
+    if case == "locked":
+        def locked(_self):
+            raise PermissionError(13, "used by another program")
+
+        monkeypatch.setattr(Path, "read_bytes", locked)
+    return {
+        name: getattr(presets, name)
+        for name in ("export_presets_json", "get_preset_names", "get_preset", "library_unreadable")
+        if hasattr(presets, name)
+    }
+
+
+@pytest.mark.parametrize("gradio_4", [True, False])
+@pytest.mark.parametrize("case", ["damaged", "locked", "missing", "good"])
+def test_export_never_gives_an_empty_backup_of_a_library_it_cannot_read(
+    callbacks, tmp_path, monkeypatch, gradio_4, case
+):
+    # "✅ Exported 0 preset(s)" and a file with only {} in it, as if the
+    # presets were gone, while the file was there and could not be read.
+    callbacks.update(_presets_file(monkeypatch, tmp_path, case))
+    out = tmp_path / "temp"
+    out.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(out))
+    callbacks["_DownloadButton"] = object if gradio_4 else None
+    callbacks["_export_js_key"] = None if gradio_4 else "_js"
+    callbacks["_EXPORT_MARK"] = "adetailer-export:"
+
+    button, status = callbacks["_do_export"]()
+
+    if case in ("damaged", "locked"):
+        assert button == {}  # nothing to download
+        assert "Exported" not in status
+        assert "adetailer-export:" not in status
+        assert "nothing was exported" in status
+        assert "user_presets.json" in status
+        assert list(out.iterdir()) == []
+        return
+    count = 1 if case == "good" else 0
+    assert f"✅ Exported **{count}** preset(s)." in status
+    assert ("adetailer-export:" in status) is not gradio_4
+    assert len(list(out.iterdir())) == gradio_4
+
+
+@pytest.mark.parametrize("case", ["damaged", "locked", "missing", "good"])
+def test_load_says_when_the_library_cannot_be_read(callbacks, tmp_path, monkeypatch, case):
+    callbacks.update(_presets_file(monkeypatch, tmp_path, case))
+    preset_widgets = [tuple(Component() for _ in range(10))]
+    callbacks["_wire_presets"](
+        [widgets()], preset_widgets, [Component()], Component(), 1, {"faces.pt": "faces.pt"},
+    )
+
+    status, *updates = preset_widgets[0][1].callback("faces")
+
+    assert ("could not be read" in status) is (case in ("damaged", "locked"))
+    assert ("not found" in status) is (case == "missing")
+    if case != "good":
+        assert updates == [{}] * (len(ALL_ARGS.attrs) + 1)
 
 
 def test_only_a_gradio_3_export_button_that_cannot_save_is_marked():
@@ -2711,6 +2784,92 @@ def test_folder_box_is_never_saved_as_a_startup_default():
     }
     assert "w.ad_apply_same_folder.do_not_save_to_config" not in flagged
     assert "w.ad_apply_save.do_not_save_to_config" not in flagged
+
+
+def test_the_selected_preset_is_never_saved_as_a_startup_default():
+    # Settings -> Defaults -> Apply saved the preset selected in the list too:
+    # every start then showed one the tab had not loaded, and Delete would
+    # have removed it. "Overwrite on conflict" keeps its documented default.
+    path = Path(__file__).resolve().parents[1] / "aaaaaa" / "ui.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    group = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "one_ui_group"
+    )
+    body, i = next(
+        (node.body, i)
+        for node in ast.walk(group)
+        if isinstance(getattr(node, "body", None), list)
+        for i, stmt in enumerate(node.body)
+        if isinstance(stmt, ast.Assign)
+        and ast.unparse(stmt.targets[0]) == "preset_dropdown"
+    )
+    namespace = {
+        "gr": SimpleNamespace(
+            Dropdown=lambda **kw: SimpleNamespace(**kw), Button=lambda **kw: SimpleNamespace(**kw)
+        ),
+        "eid": str, "suffix": str, "n": 0, "PRESET_NONE": "(none)", "initial_presets": [],
+    }
+    exec(compile(ast.Module(body=body[i : i + 2], type_ignores=[]), str(path), "exec"), namespace)
+    assert getattr(namespace["preset_dropdown"], "do_not_save_to_config", False) is True
+    assert "preset_import_overwrite.do_not_save_to_config" not in ast.unparse(tree)
+
+
+# AUTOMATIC1111 (Gradio 3): a click outside a dropdown with a search text in
+# it empties the menu, and None comes in place of its value.
+_EMPTIED = {
+    "ad_sampler": "Use same sampler",
+    "ad_scheduler": "Use same scheduler",
+    "ad_controlnet_model": "None",
+    "ad_controlnet_module": "openpose",  # the model's default
+}
+
+
+@pytest.mark.parametrize("emptied", [*_EMPTIED, "all"])
+@pytest.mark.parametrize("by", ["change", "generate"])
+@pytest.mark.parametrize("ticked", [False, True])
+def test_a_dropdown_emptied_by_a_search_does_not_cost_the_tab(callbacks, emptied, by, ticked):
+    # The whole tab was skipped, also with "Use separate sampler" off.
+    from adetailer.args import ADetailerArgs
+
+    values = {
+        attr: field.default for attr, field in ADetailerArgs.__fields__.items()
+        if attr in ALL_ARGS.attrs
+    }
+    values.update(
+        ad_model="face_yolov8n.pt", ad_use_sampler=ticked, ad_sampler="Euler a",
+        ad_scheduler="Karras", ad_controlnet_model="control_openpose [abc]",
+        ad_controlnet_module="openpose_face",
+    )
+    gone = list(_EMPTIED) if emptied == "all" else [emptied]
+    state = dict(values)
+    if by == "change":
+        for attr in gone:
+            state = callbacks["on_widget_change"](state, None, attr=attr)
+    else:
+        given = {**values, **dict.fromkeys(gone)}
+        state = callbacks["on_generate_click"]({}, *(given[a] for a in ALL_ARGS.attrs))
+
+    args = ADetailerArgs(**state)
+    assert not args.need_skip()
+    expected = {**values, **{attr: _EMPTIED[attr] for attr in gone}}
+    if "ad_controlnet_model" in gone and "ad_controlnet_module" in gone:
+        expected["ad_controlnet_module"] = "None"  # no model, no preprocessor
+    assert {attr: getattr(args, attr) for attr in _EMPTIED} == {
+        attr: expected[attr] for attr in _EMPTIED
+    }
+
+
+def test_an_emptied_detector_menu_or_text_is_left_as_it_comes(callbacks):
+    # Without a detector the tab must not run, and only the dropdowns above
+    # have a choice that means "as without it".
+    for attr in ("ad_model", "ad_prompt", "ad_checkpoint"):
+        assert callbacks["on_widget_change"]({}, None, attr=attr) == {attr: None}
+
+
+def test_the_preprocessor_menu_is_hidden_when_the_controlnet_model_is_emptied(callbacks):
+    update = callbacks["on_cn_model_update"](None, "openpose_full")
+    assert update == {"visible": False, "choices": ["None"], "value": "None"}
 
 
 def test_preset_save_delete_rename_keep_other_tabs_selection(callbacks, monkeypatch):

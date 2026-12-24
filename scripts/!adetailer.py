@@ -2311,40 +2311,75 @@ def _token_merging_again(p) -> None:
         pass
 
 
-_DISTILLED_CFG_KEY = "Distilled CFG Scale"
+def _tiling_again(p) -> None:
+    """The WebUI applies Tiling to the main model once, before the first
+    batch; loaded again after a tab with its own checkpoint, the model came
+    back without it. Both functions do nothing when it is already right, so
+    this is not only for a model that `_pass_model()` sees change: on
+    AUTOMATIC1111 the weights change inside the same one. Forge's first: its
+    classic version has an empty `apply_circular` too."""
+    try:
+        if not getattr(p, "tiling", None):
+            return
+        forge = getattr(sys.modules.get("modules_forge.utils"), "apply_circular_forge", None)
+        if forge is not None:
+            forge(p.sd_model, p.tiling)
+            return
+        hijack = getattr(sys.modules.get("modules.sd_hijack"), "model_hijack", None)
+        if hijack is not None:
+            hijack.apply_circular(p.tiling)
+    except Exception:  # noqa: BLE001 — without it, as before
+        pass
+
+
+# The line of the parameters: what the model has when it uses it. Forge Neo
+# up to 2.33 writes "Shift" as it writes the other one; from 2.34 the main
+# sampling puts it in the extra parameters itself.
+_DISTILLED_CFG_KEYS = {
+    "Distilled CFG Scale": "use_distilled_cfg_scale",
+    "Shift": "use_shift",
+}
+
+
+def _distilled_cfg_uses(model) -> dict[str, bool]:
+    """Which of those lines `model` has; a WebUI without one is left out."""
+    uses = {key: getattr(model, name, None) for key, name in _DISTILLED_CFG_KEYS.items()}
+    return {key: bool(value) for key, value in uses.items() if value is not None}
 
 
 def _drop_distilled_cfg(script, params) -> None:
     """Take out what _keep_distilled_cfg wrote: the next images, batches and
     X/Y/Z cells share the dict."""
     if params is not None and getattr(script, "_ad_distilled_params", None) is params:
-        params.pop(_DISTILLED_CFG_KEY, None)
+        for key in script._ad_distilled_written:
+            params.pop(key, None)
         script._ad_distilled_params = None
 
 
 def _keep_distilled_cfg(script, p) -> None:
-    """Forge / Forge Neo write "Distilled CFG Scale" in the image's parameters
-    when the model loaded at that moment uses it, and after a tab with its own
-    checkpoint that is still the tab's. When the two models differ, the
-    main generation's value (or none) goes in the extra parameters, which win
-    over the WebUI's own. With hires fix classic Forge remembers the first
-    pass by itself."""
+    """Forge / Forge Neo write "Distilled CFG Scale" (and "Shift") in the
+    image's parameters when the model loaded at that moment uses it, and after
+    a tab with its own checkpoint that is still the tab's. When the two models
+    differ, the main generation's value (or none) goes in the extra
+    parameters, which win over the WebUI's own. With hires fix classic Forge
+    remembers the first pass by itself."""
     try:
         params = p.extra_generation_params
         _drop_distilled_cfg(script, params)
-        main = getattr(p, "_ad_main_distilled", None)
-        loaded = getattr(_pass_model(), "use_distilled_cfg_scale", None)
-        if (
-            main is None
-            or loaded is None
-            or bool(main) == bool(loaded)
-            or _DISTILLED_CFG_KEY in params
-            or getattr(p, "_ad_standalone", False)
-            or hasattr(p, "firstpass_use_distilled_cfg_scale")
-        ):
+        if getattr(p, "_ad_standalone", False) or hasattr(p, "firstpass_use_distilled_cfg_scale"):
             return
-        params[_DISTILLED_CFG_KEY] = p.distilled_cfg_scale if main else None
-        script._ad_distilled_params = params
+        main = getattr(p, "_ad_main_distilled", None) or {}
+        loaded = _distilled_cfg_uses(_pass_model())
+        value = p.distilled_cfg_scale
+        written = {
+            key: value if uses else None
+            for key, uses in main.items()
+            if key not in params and loaded.get(key, uses) != uses
+        }
+        if written:
+            params.update(written)
+            script._ad_distilled_params = params
+            script._ad_distilled_written = list(written)
     except Exception:  # noqa: BLE001 — the WebUI's own line, as before
         pass
 
@@ -5868,8 +5903,8 @@ class AfterDetailerScript(scripts.Script):
                 _save_stitched_references(p, pass_model)
             # Read by before_process_batch(); here for a pass outside a job
             # or a WebUI that never calls it.
-            if getattr(p, "_ad_main_distilled", None) is None:
-                p._ad_main_distilled = getattr(pass_model, "use_distilled_cfg_scale", None)
+            if not getattr(p, "_ad_main_distilled", None):
+                p._ad_main_distilled = _distilled_cfg_uses(pass_model)
             # For before_process_batch().
             p._ad_pass_ran = True
             stitched_undo = _stitched_references_in_pass(p, p2)
@@ -6106,7 +6141,7 @@ class AfterDetailerScript(scripts.Script):
         # The main model, loaded just now: at the first pass the checkpoint of
         # the hires fix can still be the one loaded.
         if p is not None:
-            p._ad_main_distilled = getattr(_pass_model(), "use_distilled_cfg_scale", None)
+            p._ad_main_distilled = _distilled_cfg_uses(_pass_model())
         # The passes of the batch before may have changed what the WebUI keeps
         # for the whole job, or made it load the main model again just now.
         # Not for the first batch: the Batch tab of img2img uses `p` again.
@@ -6117,6 +6152,7 @@ class AfterDetailerScript(scripts.Script):
             if kwargs.get("batch_number"):
                 _rebind_img2img_sampler(p)
                 _token_merging_again(p)
+                _tiling_again(p)
                 _restore_references(getattr(p, "_ad_references", None))
                 if model_changed:
                     _restore_stitched_references(p)

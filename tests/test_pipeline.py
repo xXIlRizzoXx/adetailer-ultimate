@@ -80,6 +80,7 @@ _FAMILY_WARNING_ASSIGNS = {
 _MODEL_CHANGE_FUNCTIONS = {
     "_image_stitch", "_save_stitched_references", "_restore_stitched_references",
     "_forget_stitched_references", "_drop_distilled_cfg", "_keep_distilled_cfg",
+    "_distilled_cfg_uses",
     "_loaded_model_key", "_stitched_references_in_pass",
     # And the "stop after this image" request, hidden while a pass starts.
     "_finish_despite_stop",
@@ -106,7 +107,7 @@ def _load_runtime(**host_globals):
             getattr(target, "id", "")
             in ("_PROMPT_TOKEN_RE", "_WILDCARD_TOKEN_RE", "_DYNAMIC_PROMPTS_MARKS",
                 "_LORA_NAME_RE", "_MODEL_OVERRIDES", "_REFERENCE_STATE",
-                "_DISTILLED_CFG_KEY", *_FAMILY_WARNING_ASSIGNS)
+                "_DISTILLED_CFG_KEYS", *_FAMILY_WARNING_ASSIGNS)
             for target in node.targets
         ):
             selected.append(node)
@@ -830,12 +831,12 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         host_globals.setdefault("copy", copy)
     if {"process", "_postprocess_image_inner", "postprocess_image", "before_process_batch"} & set(methods):
         functions = {*functions, *_MODEL_CHANGE_FUNCTIONS}
-        assigns = {*assigns, "_DISTILLED_CFG_KEY"}
+        assigns = {*assigns, "_DISTILLED_CFG_KEYS"}
     # And the hook of the next batch, which looks at what the passes changed.
     if "before_process_batch" in methods:
         functions = {
             *functions, "_restore_references", "_rebind_img2img_sampler",
-            "_token_merging_again", "_pass_model", "_encode_waiting_photo",
+            "_token_merging_again", "_tiling_again", "_pass_model", "_encode_waiting_photo",
         }
         assigns = {*assigns, "_REFERENCE_STATE"}
     # And the hook that learns the main model's family when the generation starts.
@@ -26575,3 +26576,24 @@ def test_the_faq_says_what_a_name_the_default_font_cannot_write_does():
     assert "Pillow older than 10.1" in faq
     assert "shows the boxes without names and scores" in faq
     assert "`UnicodeEncodeError`" in faq
+
+
+def test_the_docs_say_when_the_gallery_button_misses_the_last_change():
+    # Gradio 3 drops a change made while the one before is on its way, and only
+    # Generate sends every field again: the hires button of the gallery and
+    # Shift+Enter could use a value next to the one shown, without a word.
+    lead = (
+        "- **On AUTOMATIC1111, the ✨ button of the gallery and Shift+Enter in the prompt "
+        "can use the value a slider had just before you let it go"
+    )
+    docs = _public_docs()
+    development = docs["CHANGELOG.md"].split("\n" + _IN_DEVELOPMENT_HEADING)[1].split("\n## ")[0]
+    known = _readme_section("### Known issues\n", "\nMore symptoms, with what to do")
+    for text in (development, known):
+        entry = next(line for line in text.splitlines() if line.startswith(lead))
+        assert "Gradio 3" in entry
+        assert "reForge's main branch" in entry
+        assert "Generate and Ctrl+Enter always send the values shown." in entry
+    # What to do is not one more picture made with Generate.
+    entry = next(line for line in known.splitlines() if line.startswith(lead))
+    assert "change the value once more" in entry

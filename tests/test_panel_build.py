@@ -7,14 +7,18 @@ only show in a running WebUI, without ADetailer. Skipped without Gradio.
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+from adetailer.args import ALL_ARGS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,10 +54,11 @@ fake("modules.sd_schedulers", schedulers=[])
 fake(
     "controlnet_ext", __path__=[str(root / "controlnet_ext")],
     controlnet_exists=True, controlnet_type="standard",
-    get_cn_models=lambda: ["control_inpaint [abc]"],
+    get_cn_models=lambda: ["control_inpaint [abc]", "control_openpose [def]"],
 )
 
 from adetailer import persistence, presets
+from adetailer.args import ALL_ARGS
 
 # Not the presets and the settings remembered in this folder.
 persistence._STATE_FILE = scratch / "user_state.json"
@@ -61,17 +66,64 @@ presets._PRESETS_FILE = scratch / "user_presets.json"
 
 from aaaaaa import ui
 
-models = ["face_yolov8n.pt", "yolov8x-worldv2.pt", "mediapipe_face_full"]
-panels = []
-with warnings.catch_warnings(record=True) as caught:
-    warnings.simplefilter("always")
+# Every tab's widgets: one_ui_group gives them first.
+tabs = {}
+one_ui_group = ui.one_ui_group
+
+
+def spy(**kwargs):
+    group = one_ui_group(**kwargs)
+    tabs["img2img" if kwargs["is_img2img"] else "txt2img", kwargs["n"]] = group[0]
+    return group
+
+
+ui.one_ui_group = spy
+
+
+def wiring(demo, config, components):
+    # What changes and saves each tab's state: the component each function
+    # listens to, the ones it reads, its fixed arguments and the tab whose
+    # state it reads and writes.
+    names = {c["id"]: c["props"].get("elem_id") for c in config["components"]}
+    states = [c._id for c in components[2:]]
+    found = {"on_generate_click": [], "on_widget_change": []}
+    for i, dep in enumerate(config["dependencies"]):
+        fn = demo.fns[dep.get("id", i)].fn
+        name = getattr(getattr(fn, "func", None), "__name__", "")
+        if name not in found:
+            continue
+        state, *values = dep["inputs"]
+        # Gradio 3: [id]; Gradio 4: [[id, event]].
+        targets = [t[0] if isinstance(t, (list, tuple)) else t for t in dep["targets"]]
+        found[name].append({
+            **fn.keywords,
+            "targets": [names[t] for t in targets],
+            "values": [names[v] for v in values],
+            "state": states.index(state),
+            "writes": [states.index(o) for o in dep["outputs"]],
+            **({} if name == "on_generate_click" else {
+                "gives": fn({"is_api": (), "other": 1}, "new"),
+            }),
+        })
+    return found
+
+
+models = [
+    "face_yolov8n.pt", "yolov8x-worldv2.pt", "mediapipe_face_full", "hand_yolov8n.pt",
+]
+
+
+def build():
+    panels = []
     for is_img2img in (False, True):
         with gr.Blocks() as demo:
             info = ui.WebuiInfo(
-                ad_model_list=models, sampler_names=["Euler a"],
-                scheduler_names=["Karras"], t2i_button=gr.Button("txt2img"),
-                i2i_button=gr.Button("img2img"), checkpoints_list=["model"],
-                vae_list=["Automatic"], model_mapping=dict.fromkeys(models, ""),
+                ad_model_list=models, sampler_names=["Euler a", "Euler", "Heun"],
+                scheduler_names=["Karras", "Simple"],
+                t2i_button=gr.Button("txt2img", elem_id="txt2img_generate"),
+                i2i_button=gr.Button("img2img", elem_id="img2img_generate"),
+                checkpoints_list=["model", "detail"], vae_list=["Automatic", "sharp"],
+                text_encoders_list=["one", "two"], model_mapping=dict.fromkeys(models, ""),
                 main_prompt=gr.Textbox(),
             )
             components, _infotext_fields = ui.adui(2, is_img2img, info, script=None)
@@ -81,10 +133,72 @@ with warnings.catch_warnings(record=True) as caught:
             "components": len(components),
             "ids": [i for i in ids if i],
             "listeners": len(config["dependencies"]),
+            "wiring": wiring(demo, config, components),
         })
-    guide = ui.build_guide_blocks()
+    return panels
+
+
+# Two values of each field that has only a few: which of them the tabs get.
+# The two tabs of a panel differ, and so does a tab from the other panel's.
+PICK = (0, 1, 1, 0)
+
+
+def remembered(i, attr, widget, k):
+    # A value for field number i in tab number k (0-3) that the panel keeps.
+    if attr == "ad_model":
+        return ["hand_yolov8n.pt", "face_yolov8n.pt"][PICK[k]]
+    if attr in ("ad_controlnet_model", "ad_controlnet_module"):
+        kind = ["openpose", "inpaint"][PICK[k]]
+        if attr == "ad_controlnet_model":
+            return next(m for m in ui.get_cn_models() if kind in m)
+        return ui.cn_module_choices[kind][-1]
+    if isinstance(widget, gr.Checkbox):
+        return bool(PICK[k]) if i % 2 else not PICK[k]
+    if isinstance(widget, gr.Slider):
+        steps = round((widget.maximum - widget.minimum) / widget.step)
+        value = widget.minimum + widget.step * ((i + (3 * k if steps > 9 else k)) % (steps + 1))
+        return round(value, 4)
+    choices = getattr(widget, "choices", None)
+    if choices:
+        choices = [c[1] if isinstance(c, (list, tuple)) else c for c in choices]
+        return choices[-1 - PICK[k]]
+    return f"{attr} {k}"
+
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    panels = build()
+    saved = {
+        f"{mode}:{n}": {
+            attr: remembered(i, attr, getattr(w, attr), k)
+            for i, attr in enumerate(ALL_ARGS.attrs)
+        }
+        for k, ((mode, n), w) in enumerate(tabs.items())
+    }
+    factory = {
+        f"{mode}:{n}": {attr: getattr(w, attr).value for attr in ALL_ARGS.attrs}
+        for (mode, n), w in tabs.items()
+    }
+    persistence._STATE_FILE.write_text(json.dumps(saved), encoding="utf-8")
+    build()
+    restored = {
+        f"{mode}:{n}": {attr: getattr(w, attr).value for attr in ALL_ARGS.attrs}
+        for (mode, n), w in tabs.items()
+    }
+    unflagged = [
+        [mode, n, attr]
+        for (mode, n), w in tabs.items()
+        for attr in (*ALL_ARGS.attrs, "ad_model_classes_dropdown")
+        if getattr(getattr(w, attr), "do_not_save_to_config", False) is not True
+    ]
+    persistence._STATE_FILE.unlink()
+guide = ui.build_guide_blocks()
 print("RESULT" + json.dumps({
     "panels": panels,
+    "saved": saved,
+    "factory": factory,
+    "restored": restored,
+    "unflagged": unflagged,
     "guide": isinstance(guide, gr.Blocks),
     # Gradio 3 only warns about an argument it does not know; Gradio 4 stops.
     "unknown arguments": [
@@ -95,10 +209,11 @@ print("RESULT" + json.dumps({
 """
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("gradio") is None, reason="Gradio is not installed"
-)
-def test_the_panel_builds_with_the_gradio_of_the_webui(tmp_path):
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    if importlib.util.find_spec("gradio") is None:
+        pytest.skip("Gradio is not installed")
+    tmp_path = tmp_path_factory.mktemp("panel")
     env = {
         **os.environ,
         "GRADIO_ANALYTICS_ENABLED": "False",
@@ -115,8 +230,10 @@ def test_the_panel_builds_with_the_gradio_of_the_webui(tmp_path):
         cwd=tmp_path, timeout=300, check=False,
     )
     assert result.returncode == 0, result.stderr[-4000:]
-    built = json.loads(result.stdout.split("RESULT")[1])
+    return json.loads(result.stdout.split("RESULT")[1])
 
+
+def test_the_panel_builds_with_the_gradio_of_the_webui(built):
     txt2img, img2img = built["panels"]
     for panel in (txt2img, img2img):
         assert panel["components"] == 2 + 2  # Enable, Skip img2img, the two tabs
@@ -125,3 +242,76 @@ def test_the_panel_builds_with_the_gradio_of_the_webui(tmp_path):
     assert txt2img["listeners"] == img2img["listeners"] > 0
     assert built["guide"]
     assert built["unknown arguments"] == []
+
+
+def _field(mode, tab, attr):
+    return f"script_{mode}_adetailer_{attr}" + ("" if tab == 0 else "_2nd")
+
+
+@pytest.mark.parametrize(("panel", "mode"), [(0, "txt2img"), (1, "img2img")])
+def test_every_field_of_a_tab_reaches_its_own_generation(built, panel, mode):
+    # Nothing looked at where the panel's listeners lead: with the fields in
+    # another order, or the tabs on the other Generate button, every test
+    # passed and each option took another one's value.
+    wired = built["panels"][panel]["wiring"]
+
+    assert wired["on_generate_click"] == [
+        {
+            "mode": mode, "tab_index": tab, "targets": [f"{mode}_generate"],
+            "values": [_field(mode, tab, attr) for attr in ALL_ARGS.attrs],
+            "state": tab, "writes": [tab],
+        }
+        for tab in range(2)
+    ]
+    assert wired["on_widget_change"] == [
+        {
+            "attr": attr, "targets": [_field(mode, tab, attr)],
+            "values": [_field(mode, tab, attr)], "state": tab, "writes": [tab],
+            "gives": {"other": 1, attr: "new"},
+        }
+        for tab in range(2) for attr in ALL_ARGS.attrs
+    ]
+
+
+def test_remembered_settings_come_back_in_their_own_field_tab_and_panel(built):
+    saved, restored = built["saved"], built["restored"]
+    assert list(saved) == ["txt2img:0", "txt2img:1", "img2img:0", "img2img:1"]
+    for attr in ALL_ARGS.attrs:
+        a, b, c, d = (tab[attr] for tab in saved.values())
+        # A value of another tab, of the other panel or the factory one shows.
+        assert a != b
+        assert (a, b) != (c, d)
+        assert a != c
+        assert b != d
+        assert [tab[attr] for tab in built["factory"].values()] != [a, b, c, d]
+    for mask in (saved, restored):
+        assert all(t["ad_mask_min_ratio"] != t["ad_mask_max_ratio"] for t in mask.values())
+    assert restored == saved
+
+
+def test_the_webui_never_freezes_a_remembered_field(built):
+    # Without the flag the WebUI's ui-config.json puts its own values over the
+    # remembered ones at every start.
+    assert built["unflagged"] == []
+
+
+# The two steps in between, without Gradio.
+def test_a_changed_field_is_written_in_the_state_and_the_fields_keep_their_order():
+    path = ROOT / "aaaaaa" / "ui.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    nodes = [
+        node for node in tree.body
+        if getattr(node, "name", "") in ("on_widget_change", "Widgets")
+    ]
+    assert len(nodes) == 2
+    namespace = {"ALL_ARGS": ALL_ARGS, "SimpleNamespace": SimpleNamespace}
+    module = ast.Module(body=[tree.body[0], *nodes], type_ignores=[])
+    exec(compile(module, str(path), "exec"), namespace)
+
+    given = {"is_api": (), "ad_prompt": "old", "ad_confidence": 0.3}
+    state = namespace["on_widget_change"](given, "smile", attr="ad_prompt")
+    assert state == {"ad_prompt": "smile", "ad_confidence": 0.3}
+    assert given == {"is_api": (), "ad_prompt": "old", "ad_confidence": 0.3}
+
+    w = namespace["Widgets"](**{attr: attr for attr in reversed(ALL_ARGS.attrs)}, other=1)
+    assert w.tolist() == list(ALL_ARGS.attrs)

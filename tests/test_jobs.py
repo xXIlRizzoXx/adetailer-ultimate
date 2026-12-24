@@ -307,26 +307,31 @@ def test_the_listener_count_leaves_out_the_plain_methods_of_the_same_name(source
     assert _listener_calls(source) == []
 
 
-def _wired_apply(monkeypatch, script, upright=False):
+def _wired_apply(monkeypatch, script, upright=False, attrs=("ad_model",)):
     """Execute the actual callback wiring, omitting only WebUI import side effects.
     `upright`: with the real _apply_exif_orientation and _gray16_to_8bit, not
-    two that do nothing."""
+    two that do nothing. `attrs`: the tab's fields."""
     args_module = ModuleType("adetailer.args")
     args_module.ADetailerArgs = SimpleNamespace
     monkeypatch.setitem(sys.modules, "adetailer.args", args_module)
     tree = ast.parse(_UI_PATH.read_text(encoding="utf-8"))
     body = ast.parse("from __future__ import annotations").body
-    names = {"_wire_detection_previews"}
+    names = {"_wire_detection_previews", "_emptied_value"}
     if upright:
         names |= {"_apply_exif_orientation", "_gray16_to_8bit"}
     body.extend(
         node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
+        if (isinstance(node, ast.FunctionDef) and node.name in names)
+        or (
+            isinstance(node, ast.Assign)
+            and getattr(node.targets[0], "id", "") == "_EMPTIED_DROPDOWNS"
+        )
     )
     namespace = {
-        "ALL_ARGS": SimpleNamespace(attrs=("ad_model",)),
+        "ALL_ARGS": SimpleNamespace(attrs=attrs),
         "_apply_exif_orientation": lambda image: image,
         "_gray16_to_8bit": lambda image: image,
+        "on_cn_model_update": lambda model: {"value": f"default of {model}"},
         "wrap_adetailer_job": wrap_adetailer_job,
         "wrap_adetailer_detection": wrap_adetailer_detection,
     }
@@ -353,6 +358,43 @@ def _wired_apply(monkeypatch, script, upright=False):
         [widget], SimpleNamespace(model_mapping={}), 1, script
     )
     return widget.callback
+
+
+@pytest.mark.parametrize("folder", [False, True])
+def test_a_run_on_an_image_reads_an_emptied_dropdown_as_its_off_choice(
+    host, monkeypatch, tmp_path, folder
+):
+    # AUTOMATIC1111 (Gradio 3) sends None for a dropdown left with a search
+    # text in it: "Couldn't read this tab's settings", also with the option off.
+    image = Image.new("RGB", (8, 8), "white")
+    image.save(tmp_path / "a.png")
+    got = []
+
+    def detail(picture, args, save, tab=0):
+        got.append(vars(args))
+        return picture, "✅ ADetailer pass complete."
+
+    attrs = (
+        "ad_model", "ad_prompt", "ad_sampler", "ad_scheduler",
+        "ad_controlnet_model", "ad_controlnet_module",
+    )
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail), attrs=attrs)
+    detector = ("face.pt", "", "", False, 0.3)
+    where = (None, str(tmp_path)) if folder else (image, "")
+    callback(*where, False, False, *detector, "face.pt", "smile", None, None, "openpose", None)
+    callback(*where, False, False, *detector, "face.pt", "smile", "Euler", "Karras", None, None)
+
+    base = {"ad_model": "face.pt", "ad_prompt": "smile", "is_api": ()}
+    assert got == [
+        {
+            **base, "ad_sampler": "Use same sampler", "ad_scheduler": "Use same scheduler",
+            "ad_controlnet_model": "openpose", "ad_controlnet_module": "default of openpose",
+        },
+        {
+            **base, "ad_sampler": "Euler", "ad_scheduler": "Karras",
+            "ad_controlnet_model": "None", "ad_controlnet_module": "default of None",
+        },
+    ]
 
 
 @pytest.mark.parametrize("cancel_after_first", [False, True])

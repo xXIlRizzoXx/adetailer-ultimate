@@ -390,3 +390,25 @@ def test_a_file_system_that_cannot_sync_still_saves(preset_file, monkeypatch):
     assert presets.save_preset("face", {"ad_prompt": "x"})
     assert presets.get_preset("face") == {"ad_prompt": "x"}
     assert not preset_file.with_suffix(".json.tmp").exists()
+
+
+@pytest.mark.parametrize(
+    ("content", "unreadable"),
+    [(None, False), ("{}", False), ('{"faces": {}}', False), ('{"faces": {}', True), ("[]", True)],
+)
+def test_the_library_says_whether_it_can_be_read(preset_file, content, unreadable):
+    # A missing file is an empty library, not one that cannot be read.
+    if content is not None:
+        preset_file.write_text(content, encoding="utf-8")
+    assert presets.library_unreadable() is unreadable
+    assert presets.get_preset_names() == (["faces"] if content == '{"faces": {}}' else [])
+
+
+def test_a_locked_library_cannot_be_read(preset_file, monkeypatch):
+    preset_file.write_text('{"faces": {}}', encoding="utf-8")
+
+    def locked(_self):
+        raise PermissionError(13, "used by another program")
+
+    monkeypatch.setattr(type(preset_file), "read_bytes", locked)
+    assert presets.library_unreadable() is True
