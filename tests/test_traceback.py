@@ -1,8 +1,10 @@
 """The error report built by rich_traceback; no WebUI is needed."""
 
 import io
+import re
 import sys
 from traceback import format_exception
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from rich.console import Console
@@ -32,6 +34,66 @@ def test_error_report_keeps_the_error_when_a_prompt_has_class_blocks(monkeypatch
         process(object(), True, False, tab)
     assert "[CLASS=hand] [SKIP] [/CLASS]" in str(exc.value)
     assert "[CLASS=hand]extra fingers[/CLASS]" in str(exc.value)
+
+
+class _Txt2Img:
+    pass
+
+
+class _Img2Img:
+    pass
+
+
+@pytest.mark.parametrize("kind", [_Txt2Img, _Img2Img])
+def test_error_report_shows_the_inputs_of_the_generation(monkeypatch, kind):
+    # The table is built while the real error is handled: an error of its own
+    # in there would take the place of the panel people paste in a report.
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(ad_traceback, "sys_info", lambda: {"Platform": "test"})
+    shared = SimpleNamespace(
+        opts=SimpleNamespace(sd_model_checkpoint="model_a.safetensors", sd_vae="vae_b.pt")
+    )
+    processing = ModuleType("modules.processing")
+    processing.StableDiffusionProcessingTxt2Img = _Txt2Img
+    processing.StableDiffusionProcessingImg2Img = _Img2Img
+    modules = ModuleType("modules")
+    modules.processing, modules.shared = processing, shared
+    monkeypatch.setitem(sys.modules, "modules", modules)
+    monkeypatch.setitem(sys.modules, "modules.processing", processing)
+    monkeypatch.setitem(sys.modules, "modules.shared", shared)
+    inputs = {
+        "prompt": "a cat, [CLASS=face]smile[/CLASS]",
+        "negative_prompt": "blurry",
+        "n_iter": 3,
+        "batch_size": 2,
+        "width": 832,
+        "height": 1216,
+        "sampler_name": "Euler a",
+    }
+    p = kind()
+    vars(p).update(inputs)
+    hires = {"enable_hr": False, "hr_upscaler": ""}  # img2img has neither
+    if kind is _Txt2Img:
+        hires = {"enable_hr": True, "hr_upscaler": "Latent"}
+        vars(p).update(hires)
+
+    @ad_traceback.rich_traceback
+    def postprocess_image(self, p, pp):
+        msg = "CUDA out of memory"
+        raise RuntimeError(msg)
+
+    with pytest.raises(RuntimeError, match="CUDA out of memory") as exc:
+        postprocess_image(object(), p, object())
+
+    text = str(exc.value)
+    assert "Inputs" in text
+    rows = [[c.strip() for c in re.split("[\u2502|]", line)] for line in text.splitlines()]
+    shown = {row[2]: row[3] for row in rows if len(row) > 4}
+    models = {"checkpoint": "model_a.safetensors", "vae": "vae_b.pt", "unet": "------"}
+    expected = {**inputs, **hires, **models}
+    assert {key: shown.get(key) for key in expected} == {
+        key: str(value) for key, value in expected.items()
+    }
 
 
 def test_error_report_shows_prompts_as_typed():

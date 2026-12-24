@@ -107,29 +107,52 @@ def test_offset_clips_at_image_edges(bbox, x, y, expected):
 
 
 @pytest.mark.parametrize("merge_invert", ["None", "Merge", "Merge and Invert"])
-def test_offset_drops_off_canvas_masks_and_keeps_source_indices(merge_invert):
+@pytest.mark.parametrize(
+    ("gone", "shift"),
+    [
+        ((8, 4, 9, 5), {"x_offset": 2}),
+        ((3, 0, 4, 1), {"y_offset": 2}),
+        ((3, 8, 4, 9), {"y_offset": -2}),
+    ],
+)
+def test_offset_drops_off_canvas_masks_and_keeps_source_indices(merge_invert, gone, shift):
     masks = [Image.new("L", (10, 10), 0) for _ in range(2)]
-    ImageDraw.Draw(masks[0]).rectangle((8, 4, 9, 5), fill=255)
+    ImageDraw.Draw(masks[0]).rectangle(gone, fill=255)
     ImageDraw.Draw(masks[1]).rectangle((3, 4, 4, 5), fill=255)
 
-    processed, groups = mask_preprocess(
-        masks, x_offset=2, merge_invert=merge_invert
-    )
+    processed, groups = mask_preprocess(masks, merge_invert=merge_invert, **shift)
 
     assert len(processed) == 1
     assert groups == [[1]]
 
 
-def test_offset_drops_all_off_canvas_masks():
+@pytest.mark.parametrize("shift", [{"x_offset": 10}, {"y_offset": 10}, {"y_offset": -10}])
+def test_offset_drops_all_off_canvas_masks(shift):
     mask = Image.new("L", (10, 10), 255)
 
-    assert mask_preprocess([mask], x_offset=10) == ([], [])
+    assert mask_preprocess([mask], **shift) == ([], [])
 
 
 def _box_mask(box):
     mask = Image.new("L", (10, 10), 0)
     ImageDraw.Draw(mask).rectangle(box, fill=255)
     return mask
+
+
+@pytest.mark.parametrize(
+    ("x", "y", "expected"),
+    [
+        (2, 0, (5, 4, 7, 6)),
+        (0, 2, (3, 2, 5, 4)),  # a positive y goes up
+        (0, -2, (3, 6, 5, 8)),
+        (2, 2, (5, 2, 7, 4)),
+    ],
+)
+def test_each_offset_moves_the_mask_also_on_its_own(x, y, expected):
+    processed, groups = mask_preprocess([_box_mask((3, 4, 4, 5))], x_offset=x, y_offset=y)
+
+    assert [mask.getbbox() for mask in processed] == [expected]
+    assert groups == [[0]]
 
 
 @pytest.mark.parametrize(

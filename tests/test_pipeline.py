@@ -3523,16 +3523,37 @@ def test_inpaint_indices_accept_preview_labels_and_warn_when_unreadable(
 
     script = _class_prompt_script()
     pred = _detections(["face", "face", "hand"])
-    args = ADetailerArgs(ad_model="faces.pt", ad_inpaint_indices=spec)
+    pred.confidences = [0.9, 0.8, 0.7]
+    found = dict(zip(map(tuple, pred.bboxes), zip(pred.confidences, pred.class_names)))
+    args = ADetailerArgs(ad_model="faces.pt", ad_inpaint_indices=spec, ad_dilate_erode=0)
 
     masks = script.pred_preprocessing(SimpleNamespace(), pred, args)
 
     assert pred.bboxes == kept
-    assert len(masks) == len(kept)
+    # Each one with its own mask, score and class.
+    assert [mask.getbbox() for mask in masks] == [tuple(box) for box in kept]
+    assert pred.confidences == [found[tuple(box)][0] for box in kept]
+    assert pred.class_names == [found[tuple(box)][1] for box in kept]
     out = capsys.readouterr().out
     assert ("has no usable number" in out) is warned
     assert ("matched none" in out) is (kept == [])
     assert out.isascii()
+
+
+def test_a_detection_picked_by_number_gets_the_prompt_of_its_own_class():
+    from adetailer.args import ADetailerArgs
+
+    script = _class_prompt_script()
+    pred = _detections(["face", "face", "hand"])
+    args = ADetailerArgs(ad_model="faces.pt", ad_inpaint_indices="3", ad_class_guard=True)
+
+    masks = script.pred_preprocessing(SimpleNamespace(), pred, args)
+    p2 = SimpleNamespace(prompt=_CLASS_PROMPT, negative_prompt="blurry")
+    script._apply_inline_class_prompts(p2, pred, 0, len(masks), False)
+    script._apply_auto_class_guard(p2, args, pred, 0, len(masks))
+
+    assert p2.prompt == "hand, detailed, five fingers"
+    assert p2.negative_prompt == "blurry, face"
 
 
 _BOTH_FACES = (0, 0, 512, 200)
@@ -3625,6 +3646,26 @@ def test_whole_picture_inpaint_redraws_only_the_painted_detection(mode, scale):
     pred = _detections(found)
     masks = script.pred_preprocessing(p, pred, args)
     assert len(masks) == (1 if mode == "Merge" else 3)
+
+
+@pytest.mark.parametrize(
+    ("offsets", "expected"),
+    [
+        ({"ad_y_offset": 5}, (10, 5, 110, 105)),  # a positive y goes up
+        ({"ad_y_offset": -40}, (10, 50, 110, 150)),
+        ({"ad_x_offset": 40}, (50, 10, 150, 110)),
+        ({"ad_x_offset": 40, "ad_y_offset": 5}, (50, 5, 150, 105)),
+    ],
+)
+def test_each_mask_offset_of_the_tab_moves_the_mask(offsets, expected):
+    from adetailer.args import ADetailerArgs
+
+    script = _class_prompt_script()
+    args = ADetailerArgs(ad_model="faces.pt", ad_dilate_erode=0, **offsets)
+
+    masks = script.pred_preprocessing(SimpleNamespace(), _detections(["face"]), args)
+
+    assert [mask.getbbox() for mask in masks] == [expected]
 
 
 def test_merge_looks_at_the_painted_area_after_the_offset():
@@ -5751,6 +5792,25 @@ def _nan_standalone(tmp_path):
         return script.run_detailer_on_image(image, args, save=False)
 
     return run, image
+
+
+@pytest.mark.parametrize("use_bbox_mask", [False, True])
+def test_use_bbox_as_mask_of_the_tab_reaches_the_detector(tmp_path, use_bbox_mask):
+    from adetailer.args import ADetailerArgs
+
+    run, image = _nan_standalone(tmp_path)
+    script = _script_of(run)
+    seen = []
+
+    def predict(*_args, **kwargs):
+        seen.append(kwargs["use_bbox_mask"])
+        return SimpleNamespace(preview=None)
+
+    script._postprocess_image_inner.__func__.__globals__["ultralytics_predict"] = predict
+    args = ADetailerArgs(ad_model="person-seg.pt", ad_use_bbox_mask=use_bbox_mask)
+    script.run_detailer_on_image(image, args, save=False)
+
+    assert seen == [use_bbox_mask]
 
 
 def test_standalone_run_reports_a_nan_error_instead_of_nothing_detected(tmp_path):

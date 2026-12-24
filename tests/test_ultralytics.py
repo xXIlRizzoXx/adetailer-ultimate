@@ -951,6 +951,46 @@ def test_plain_preview_is_skipped_by_an_old_plot(tmp_path, monkeypatch):
     assert result.preview_plain is None
 
 
+class _OutlinedResult(_FakeResult):
+    """A box, and an outline smaller than it, of a 20x20 image. Like
+    Ultralytics' own, plot() draws the outline while the result has it."""
+
+    def __init__(self):
+        super().__init__({0: "person"}, [0.0])
+        self.boxes.xyxy = torch.tensor([[2.0, 2.0, 14.0, 14.0]])
+        data = torch.zeros(1, 20, 20)
+        data[0, 5:9, 6:10] = 1
+        self.masks = SimpleNamespace(data=data)
+
+    def plot(self, **_kwargs):
+        return np.full((20, 20, 3), 0 if self.masks is None else 255, np.uint8)
+
+
+@pytest.mark.parametrize(
+    ("use_bbox_mask", "region", "drawn"),
+    [
+        (False, (6, 5, 10, 9), 255),  # the outline
+        (True, (2, 2, 15, 15), 0),  # its box, edges included
+    ],
+)
+def test_use_bbox_as_mask_takes_the_box_instead_of_the_outline(
+    tmp_path, monkeypatch, use_bbox_mask, region, drawn
+):
+    module = ModuleType("ultralytics")
+    module.YOLO = lambda _path: lambda _image, **_kwargs: [_OutlinedResult()]
+    monkeypatch.setitem(sys.modules, "ultralytics", module)
+
+    result = ultralytics_predict(
+        str(tmp_path / "person-seg.pt"),
+        Image.new("RGB", (20, 20)),
+        use_bbox_mask=use_bbox_mask,
+    )
+
+    assert [mask.getbbox() for mask in result.masks] == [region]
+    # The preview shows the outline only when it is what gets inpainted.
+    assert result.preview.getpixel((0, 0)) == (drawn,) * 3
+
+
 def _fake_ultralytics_downloads(monkeypatch, *, found=True):
     """Ultralytics as it opens a .pt: attempt_download_asset() takes the
     apostrophes out of the path and gives a YOLOv5 file its "u" name before it

@@ -427,6 +427,39 @@ def test_reset_every_tab_gives_each_tab_its_own_updates(callbacks):
     assert class_values == [[], [], []]
 
 
+@pytest.mark.parametrize("reset_all", [False, True])
+@pytest.mark.parametrize("tab", [0, 1])
+def test_reset_answers_every_output_and_only_the_reset_tabs_lose_their_preset(
+    callbacks, tab, reset_all
+):
+    tabs = 3
+    preset_widgets = [tuple(Component() for _ in range(10)) for _ in range(tabs)]
+    callbacks["_wire_presets"](
+        [widgets() for _ in range(tabs)], preset_widgets,
+        [Component() for _ in range(tabs)], Component(), tabs,
+    )
+    button = preset_widgets[tab][6]
+
+    result = button.callback(reset_all)
+
+    # With fewer values than outputs Gradio stops with an error and the button
+    # does nothing.
+    assert len(result) == len(button.outputs)
+    note = f"\U0001F195 {'All tabs' if reset_all else 'Tab'} reset to defaults."
+
+    def only_reset_tabs(value):
+        return [value if reset_all or t == tab else {} for t in range(tabs)]
+
+    assert result[:tabs] == only_reset_tabs(note)
+    assert result[tabs : 2 * tabs] == only_reset_tabs({"value": "(none)"})
+    assert result[2 * tabs : 3 * tabs] == only_reset_tabs("")  # the name box
+    # The clipboard is one for all the tabs.
+    assert result[3 * tabs] == (-1, [])
+    assert result[3 * tabs + 1 : 4 * tabs + 1] == [
+        {"value": "\U0001F4E5 Paste settings", "interactive": False}
+    ] * tabs
+
+
 def test_reset_leaves_extra_tabs_disabled_like_a_fresh_setup(callbacks):
     # A fresh build starts only the first tab enabled. Reset used the schema
     # default (enabled) for every tab, so all extra tabs came back ticked.
@@ -2918,8 +2951,15 @@ def test_preset_save_delete_rename_keep_other_tabs_selection(callbacks, monkeypa
     delete = preset_widgets[1][3].callback
     assert chosen(delete("eyes", "(none)", "hands")) == ["eyes", "(none)", "hands"]
     # Deleting "eyes" in tab 2 clears it there and in tab 1, which showed it.
-    assert chosen(delete("eyes", "eyes", "hands")) == ["(none)", "(none)", "hands"]
+    result = delete("eyes", "eyes", "hands")
+    assert "Deleted 'eyes'" in result[0]
+    assert chosen(result) == ["(none)", "(none)", "hands"]
     assert "eyes" not in disk
+    # The file cannot be written: said, and no tab changes.
+    callbacks["delete_preset"] = lambda _name: False
+    result = delete("faces", "hands", "hands")
+    assert "Could not delete preset 'hands'" in result[0]
+    assert chosen(result) == ["faces", "hands", "hands"]
     # Every tab that showed the renamed preset follows its new name.
     rename_cb = preset_widgets[1][2].callback
     assert chosen(rename_cb("hand", "hands", "hands", "faces")) == [

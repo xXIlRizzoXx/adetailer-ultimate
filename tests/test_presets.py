@@ -59,6 +59,24 @@ def test_an_exported_library_imports_whole_into_an_empty_one(
     assert presets.load_presets() == library
 
 
+def test_delete_and_rename_change_the_file_and_only_the_named_preset(preset_file):
+    face, hand = {"ad_prompt": "face"}, {"ad_prompt": "hand"}
+    assert presets.save_preset("faces", face)
+    assert presets.save_preset("hands", hand)
+
+    # A name already taken: the other preset must not be replaced.
+    assert presets.rename_preset("faces", "hands") == (False, "'hands' already exists")
+    assert presets.load_presets() == {"faces": face, "hands": hand}
+
+    assert presets.rename_preset("faces", "eyes") == (True, "ok")
+    assert presets.load_presets() == {"eyes": face, "hands": hand}
+
+    assert presets.delete_preset("eyes")
+    assert presets.load_presets() == {"hands": hand}
+    assert not presets.delete_preset("eyes")
+    assert presets.load_presets() == {"hands": hand}
+
+
 @pytest.mark.parametrize("operation", ["save", "delete", "rename", "import"])
 def test_failed_writes_are_not_reported_as_success(
     preset_file, monkeypatch, operation

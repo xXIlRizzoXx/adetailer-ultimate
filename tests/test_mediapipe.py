@@ -1107,6 +1107,150 @@ def test_iris_is_simply_not_found_without_iris_landmarks(monkeypatch, groups, co
     assert result.class_names == ["eyes"]
 
 
+# The face mesh corners of the fake faces below: the outline of the face, its
+# eyes (the right one is on the left of the image) and its mouth.
+_LIPS = [(61, 146), (146, 91), (91, 181), (181, 61)]
+_MESH_CORNERS = [
+    ((10, 152, 234, 454), 0, 0, 30),
+    ((33, 7, 163, 144), -12, -8, 4),
+    ((263, 249, 390, 373), 12, -8, 4),
+    ((61, 146, 91, 181), 0, 15, 5),
+]
+
+
+def _mesh_face(cx, cy, count):
+    """The landmarks, 0..1 as MediaPipe gives them, of a face around pixel
+    (cx, cy) of a 200x100 image. Half a pixel in, as they are cut to integers."""
+    points = [(cx, cy)] * count
+    for ids, dx, dy, r in _MESH_CORNERS:
+        x, y = cx + dx, cy + dy
+        for i, xy in zip(ids, ((x - r, y - r), (x + r, y - r), (x + r, y + r), (x - r, y + r))):
+            points[i] = xy
+    return [SimpleNamespace(x=(x + 0.5) / 200, y=(y + 0.5) / 100) for x, y in points]
+
+
+@pytest.fixture(params=["tasks", "solutions"])
+def _fake_face_mesh(request, monkeypatch, _clean_feature_cache):
+    """A fake MediaPipe, with the current or the legacy API, that finds two
+    faces and a third one with every landmark on the same pixel."""
+    count = 478 if request.param == "tasks" else 468
+    dot = [SimpleNamespace(x=0.5, y=0.5)] * count
+    faces = [_mesh_face(40, 40, count), _mesh_face(150, 60, count), dot]
+    if request.param == "tasks":
+        _fake_connections(monkeypatch, **_ALL_GROUPS, FACE_LANDMARKS_LIPS=_LIPS)
+        fake_mp = sys.modules["mediapipe"]
+        fake_mp.Image = lambda image_format, data: data
+        fake_mp.ImageFormat = SimpleNamespace(SRGB="srgb")
+
+        def detect(data):
+            assert data.shape == (100, 200, 3)
+            return SimpleNamespace(face_landmarks=faces)
+
+        landmarker = SimpleNamespace(detect=detect)
+    else:
+
+        class FaceMesh:
+            def __init__(self, static_image_mode, max_num_faces, min_detection_confidence):
+                assert static_image_mode
+                assert min_detection_confidence == 0.4
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return None
+
+            def process(self, data):
+                assert data.shape == (100, 200, 3)
+                found = [SimpleNamespace(landmark=face) for face in faces]
+                return SimpleNamespace(multi_face_landmarks=found)
+
+        fake_mp = ModuleType("mediapipe")
+        fake_mp.solutions = SimpleNamespace(
+            face_mesh=SimpleNamespace(
+                FaceMesh=FaceMesh,
+                FACEMESH_LEFT_EYE=_LEFT_EYE,
+                FACEMESH_RIGHT_EYE=_RIGHT_EYE,
+                FACEMESH_LIPS=_LIPS,
+            )
+        )
+        monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+        for name in ("mediapipe.tasks", "mediapipe.tasks.python"):
+            monkeypatch.setitem(sys.modules, name, None)
+        landmarker = None
+    monkeypatch.setattr(detector, "_get_face_landmarker", lambda *_: landmarker)
+
+
+@pytest.mark.usefixtures("_fake_face_mesh")
+def test_face_mesh_finds_each_face_where_it_is():
+    # mediapipe_predict swallows every error: a detector that is broken, or
+    # that mixes up x and y, only looks like "nothing detected" or a mask in
+    # the wrong place.
+    result = mediapipe_predict("mediapipe_face_mesh", Image.new("RGB", (200, 100)), 0.4)
+
+    assert result.bboxes == [[10, 10, 71, 71], [120, 30, 181, 91]]
+    assert [mask.getbbox() for mask in result.masks] == [tuple(b) for b in result.bboxes]
+    # The whole face, not its outline.
+    assert [m.getpixel(c) for m, c in zip(result.masks, [(40, 40), (150, 60)])] == [255, 255]
+    assert result.confidences == [1.0, 1.0]
+    assert result.preview.size == (200, 100)
+
+
+@pytest.mark.usefixtures("_fake_face_mesh")
+def test_face_mesh_eyes_only_covers_the_two_eyes_of_each_face():
+    result = mediapipe_predict(
+        "mediapipe_face_mesh_eyes_only", Image.new("RGB", (200, 100)), 0.4
+    )
+
+    assert result.bboxes == [[24, 28, 57, 37], [134, 48, 167, 57]]
+    assert [mask.getbbox() for mask in result.masks] == [tuple(b) for b in result.bboxes]
+    for mask, (cx, cy) in zip(result.masks, [(40, 40), (150, 60)]):
+        # Both eyes, but neither what is between them nor the mouth.
+        spots = [(cx - 12, cy - 8), (cx + 12, cy - 8), (cx, cy - 8), (cx, cy + 15)]
+        assert [mask.getpixel(spot) for spot in spots] == [255, 255, 0, 0]
+    assert result.confidences == [1.0, 1.0]
+    assert result.preview.size == (200, 100)
+
+
+@pytest.mark.parametrize(
+    ("model", "selection"), [("mediapipe_face_short", 0), ("mediapipe_face_full", 1)]
+)
+def test_the_legacy_face_detector_puts_the_box_on_the_face(monkeypatch, model, selection):
+    box = SimpleNamespace(xmin=0.1, ymin=0.2, width=0.3, height=0.5)
+    face = SimpleNamespace(
+        score=[0.7], location_data=SimpleNamespace(relative_bounding_box=box)
+    )
+
+    class FaceDetection:
+        def __init__(self, model_selection, min_detection_confidence):
+            assert (model_selection, min_detection_confidence) == (selection, 0.4)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def process(self, data):
+            assert data.shape == (100, 200, 3)
+            return SimpleNamespace(detections=[face])
+
+    fake_mp = ModuleType("mediapipe")
+    fake_mp.solutions = SimpleNamespace(
+        face_detection=SimpleNamespace(FaceDetection=FaceDetection),
+        drawing_utils=SimpleNamespace(draw_detection=lambda *_: None),
+    )
+    monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+    monkeypatch.setattr(detector, "_get_face_detector", lambda *_: None)
+
+    result = mediapipe_predict(model, Image.new("RGB", (200, 100)), 0.4)
+
+    assert result.bboxes == [pytest.approx([20, 20, 80, 70])]
+    assert result.masks[0].getpixel((50, 45)) == 255
+    assert result.confidences == [0.7]
+    assert result.preview.size == (200, 100)
+
+
 def _fake_requests(monkeypatch, body=None, error=None):
     """A stand-in for requests.get that serves `body` (or raises `error`);
     returns the list of URLs asked for. urllib, the fallback, fails too, so

@@ -864,6 +864,45 @@ def test_preview_detects_on_the_device_generation_uses(
     assert devices == [device] * (2 if combine else 1)
 
 
+@pytest.mark.parametrize("excluding", [False, True])
+@pytest.mark.parametrize("combine", [False, True])
+@pytest.mark.parametrize(
+    "detectors",
+    [("face.pt", "mediapipe_face_features"), ("mediapipe_face_features", "face.pt")],
+)
+def test_preview_filters_the_classes_like_generation(
+    host, monkeypatch, detectors, combine, excluding
+):
+    # The numbers of the preview are the ones to type in "Inpaint only these
+    # detections", so it must leave out the classes generation leaves out: the
+    # excluded ones count only with "Exclude selected (NOT)" ticked.
+    seen = []
+
+    def seen_by(name):
+        def predict(*_args, **kwargs):
+            seen.append((name, kwargs["classes"], kwargs["exclude_classes"]))
+            return SimpleNamespace(bboxes=[], confidences=[], masks=[], preview=None)
+
+        return predict
+
+    mediapipe = ModuleType("adetailer.mediapipe")
+    mediapipe.mediapipe_predict = seen_by("mediapipe_face_features")
+    monkeypatch.setitem(sys.modules, "adetailer.mediapipe", mediapipe)
+    callback = _wired_preview(monkeypatch, seen_by("face.pt"))
+    # The two tabs have other classes, and NOT ticked in one only.
+    callback(
+        Image.new("RGB", (8, 8), "white"), combine,
+        detectors[0], "eyes", "hand", excluding, 0.3,
+        detectors[1], "nose", "mouth", not excluding, 0.3, detectors[0],
+    )
+
+    expected = [
+        (detectors[0], "eyes", "hand" if excluding else ""),
+        (detectors[1], "nose", "" if excluding else "mouth"),
+    ]
+    assert seen == expected[: 2 if combine else 1]
+
+
 @pytest.mark.parametrize("second_tab_runs", [False, True])
 def test_combined_preview_reports_a_failed_detector(host, monkeypatch, second_tab_runs):
     # With "Combine all tabs", a tab whose detector failed (a model file removed
