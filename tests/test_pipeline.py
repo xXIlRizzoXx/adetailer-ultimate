@@ -7763,6 +7763,7 @@ def test_a_lora_named_in_another_class_block_still_reaches_the_region(
     [
         ("<lora:wash (ink):1>", "pink lips, eyes", ", ink"),
         ("<lora:x (man):1>", "woman face", ", man"),
+        ("<lora:x (man):1>", "mannequin face", ", man"),
         ("<lora:x (a+b!):1>", "eyes", ", a+b!"),
         # There as whole words, whatever the case, the weight or the phrase
         # around it.
@@ -26145,6 +26146,19 @@ def test_the_picture_outside_the_mask_follows_the_overlay_setting(tmp_path, over
     _sizes, before, after, _masks = _whole_picture_job(tmp_path, own="flux2", overlay=overlay)
     assert after.size == before.size
     assert (after.getpixel((900, 900)) == before.getpixel((900, 900))) is overlay
+
+
+@pytest.mark.parametrize(
+    ("blur", "redrawn", "kept"), [(0, (), (97, 80, 40)), (4, (97,), (80, 40)), (16, (97, 80), (40,))]
+)
+def test_the_blurred_edge_of_the_mask_stays_as_the_pass_drew_it(tmp_path, blur, redrawn, kept):
+    # The mask starts at x=100, and the WebUI blurs its edge outwards: with
+    # the pixels from before the pass there, the face gets a hard border.
+    _sizes, before, after, _masks = _whole_picture_job(tmp_path, own="flux2", ad_mask_blur=blur)
+    assert after.size == before.size
+    for x in (*redrawn, *kept):
+        same = after.getpixel((x, 200)) == before.getpixel((x, 200))
+        assert same is (x in kept), x
 
 
 _PAINTED = {"image_mask": Image.new("L", (1024, 1024), 255), "init_images": ["photo"]}

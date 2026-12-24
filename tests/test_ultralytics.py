@@ -1057,6 +1057,28 @@ def test_a_detector_is_opened_with_the_path_it_has(tmp_path, monkeypatch, file):
     assert asked == []
 
 
+@pytest.mark.parametrize("file", ["it's here/hand.pt", "anna's_hand.pt", "hand_yolov5s.pt"])
+def test_a_detection_alone_opens_the_detector_with_the_path_it_has(tmp_path, monkeypatch, file):
+    # With its .names.json next to it, reading the class names never opens the
+    # detector: nothing but the detection itself keeps its path.
+    _downloads, asked, opened = _fake_ultralytics_downloads(monkeypatch)
+    model = tmp_path / file
+    model.parent.mkdir(exist_ok=True)
+    model.write_bytes(b"x")
+    model.with_suffix(".names.json").write_text('["face", "hand"]', encoding="utf-8")
+    get_model_class_names.cache_clear()
+    try:
+        assert get_model_class_names(str(model)) == ["face", "hand"]
+        assert opened == []
+        result = ultralytics_predict(str(model), Image.new("RGB", (4, 4)))
+    finally:
+        get_model_class_names.cache_clear()
+
+    assert result.class_names == ["face"]
+    assert set(opened) == {str(model)}
+    assert asked == []
+
+
 def test_what_is_not_a_file_is_still_looked_up_by_ultralytics(tmp_path, monkeypatch):
     # A text model it downloads, its own YOLOv5 weights, a path in quotes.
     from adetailer.ultralytics import _open_files_by_their_own_path

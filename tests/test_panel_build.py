@@ -2,7 +2,8 @@
 
 The other tests run the functions of aaaaaa/ui.py one by one with a fake
 Gradio: a wrong name, or an argument one Gradio version does not know, would
-only show in a running WebUI, without ADetailer. Skipped without Gradio.
+only show in a running WebUI, without ADetailer. It starts from ui() of the
+script, as the WebUI does. Skipped without Gradio.
 """
 
 from __future__ import annotations
@@ -25,11 +26,13 @@ ROOT = Path(__file__).resolve().parents[1]
 # In a process of its own: Gradio, aaaaaa.ui and the fake WebUI modules do not
 # stay loaded for the other tests.
 BUILD = r"""
+import ast
 import json
+import symtable
 import sys
 import warnings
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 root, scratch = map(Path, sys.argv[1:])
 sys.path.insert(0, str(root))
@@ -113,24 +116,72 @@ models = [
 ]
 
 
+# AfterDetailerScript.ui, which the WebUI calls for the panel: the script itself
+# needs the whole WebUI, so its function runs with a stand-in for each name.
+source = (root / "scripts" / "!adetailer.py").read_text(encoding="utf-8")
+script_class = next(
+    n for n in ast.parse(source).body if getattr(n, "name", "") == "AfterDetailerScript"
+)
+script_ui = next(n for n in script_class.body if getattr(n, "name", "") == "ui")
+script_ui = compile(ast.Module(body=[script_ui], type_ignores=[]), "!adetailer.py", "exec")
+script_names = {
+    s.get_name() for s in symtable.symtable(source, "!adetailer.py", "exec").get_symbols()
+    if s.is_assigned() or s.is_imported()
+}
+
+
+def named(attr, *names):
+    return [SimpleNamespace(**{attr: name}) for name in names]
+
+
+def script_globals(is_img2img):
+    def checkpoint_tiles(use_short=False):
+        return ["model", "detail"]
+
+    return {
+        "WebuiInfo": ui.WebuiInfo,
+        "adui": ui.adui,
+        "opts": SimpleNamespace(data={"ad_max_models": 2}),
+        "model_mapping": dict.fromkeys(models, ""),
+        "all_samplers": named("name", "Euler a", "Euler", "Heun"),
+        "schedulers": named("label", "Karras", "Simple"),
+        "modules": SimpleNamespace(
+            sd_models=SimpleNamespace(
+                # An old WebUI's has no use_short.
+                checkpoint_tiles=(lambda: ["model", "detail"]) if is_img2img else checkpoint_tiles
+            ),
+            shared_items=SimpleNamespace(sd_vae_items=lambda: ["Automatic", "sharp"]),
+        ),
+        "txt2img_submit_button": gr.Button("txt2img", elem_id="txt2img_generate"),
+        "img2img_submit_button": gr.Button("img2img", elem_id="img2img_generate"),
+        "txt2img_prompt_box": gr.Textbox(elem_id="txt2img_prompt"),
+        "img2img_prompt_box": gr.Textbox(elem_id="img2img_prompt"),
+        "refresh_model_mapping": lambda: models,
+        "_get_forge_text_encoders": lambda: ["one", "two"],
+        "_scheduler_endings": lambda: [["Karras"], ["Simple"]],
+        "_lora_names": lambda: [],
+        "_lora_aliases": lambda: {},
+        "_reads_lyco_tags": lambda: False,
+        "_sort_order_settings": lambda: ("None", "None"),
+        "_strip_host_comments": lambda text: text,
+    }
+
+
 def build():
     panels = []
     for is_img2img in (False, True):
         with gr.Blocks() as demo:
-            info = ui.WebuiInfo(
-                ad_model_list=models, sampler_names=["Euler a", "Euler", "Heun"],
-                scheduler_names=["Karras", "Simple"],
-                t2i_button=gr.Button("txt2img", elem_id="txt2img_generate"),
-                i2i_button=gr.Button("img2img", elem_id="img2img_generate"),
-                checkpoints_list=["model", "detail"], vae_list=["Automatic", "sharp"],
-                text_encoders_list=["one", "two"], model_mapping=dict.fromkeys(models, ""),
-                main_prompt=gr.Textbox(),
-            )
-            components, _infotext_fields = ui.adui(2, is_img2img, info, script=None)
+            names = script_globals(is_img2img)
+            # A name the script no longer has must not live on in this list.
+            assert set(names) <= script_names, set(names) - script_names
+            exec(script_ui, names)
+            script = SimpleNamespace()
+            components = names["ui"](script, is_img2img)
         config = demo.get_config_file()
         ids = [c["props"].get("elem_id") for c in config["components"]]
         panels.append({
             "components": len(components),
+            "infotext": len(script.infotext_fields),
             "ids": [i for i in ids if i],
             "listeners": len(config["dependencies"]),
             "wiring": wiring(demo, config, components),
@@ -237,6 +288,7 @@ def test_the_panel_builds_with_the_gradio_of_the_webui(built):
     txt2img, img2img = built["panels"]
     for panel in (txt2img, img2img):
         assert panel["components"] == 2 + 2  # Enable, Skip img2img, the two tabs
+        assert panel["infotext"] > 100
         assert len(panel["ids"]) > 100
         assert len(panel["ids"]) == len(set(panel["ids"]))
     assert txt2img["listeners"] == img2img["listeners"] > 0
