@@ -989,7 +989,12 @@ def _fake_ultralytics_downloads(monkeypatch, *, found=True):
 
 @pytest.mark.parametrize(
     "file",
-    ["it's here/hand.pt", "anna's_hand.pt", "it's here/anna's_hand.pt", "hand_yolov5s.pt", "hand.pt"],
+    [
+        "it's here/hand.pt", "anna's_hand.pt", "it's here/anna's_hand.pt", "hand_yolov5s.pt", "hand.pt",
+        # Named after YOLOv5 or YOLOv3, but not weights that Ultralytics renames.
+        "it's here/yolov5n-face.pt", "it's here/yolov5_hand.pt", "it's here/yolov5su.pt",
+        "it's here/yolov3_face.pt", "it's here/yolov3-tiny-face.pt",
+    ],
 )
 def test_a_detector_is_opened_with_the_path_it_has(tmp_path, monkeypatch, file):
     # Ultralytics takes the apostrophes out of the path it is given: with one
@@ -1036,6 +1041,23 @@ def test_what_is_not_a_file_is_still_looked_up_by_ultralytics(tmp_path, monkeypa
         (str(own), "ultralytics/assets", {}),
         (gone, "ultralytics/assets", {}),
     ]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["yolov5n.pt", "yolov5x.pt", "yolov5s6.pt", "yolov3.pt", "yolov3-tiny.pt", "yolov3-spp.pt"],
+)
+def test_the_old_official_weights_still_go_through_ultralytics(tmp_path, monkeypatch, name):
+    # It gives them the name of its newer "u" weights, and downloads those.
+    from adetailer.ultralytics import _open_files_by_their_own_path
+
+    downloads, asked, _opened = _fake_ultralytics_downloads(monkeypatch)
+    (tmp_path / name).write_bytes(b"x")
+    _open_files_by_their_own_path()
+
+    downloads.attempt_download_asset(tmp_path / name)
+
+    assert [file for file, _repo, _kwargs in asked] == [str(tmp_path / name)]
 
 
 def test_detection_works_with_an_ultralytics_without_that_function(tmp_path, monkeypatch):

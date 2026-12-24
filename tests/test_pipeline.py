@@ -601,15 +601,19 @@ def test_stop_after_this_image_finishes_the_detailing_of_the_image(when, sequent
     assert host.state.interrupted is False
 
 
-@pytest.mark.parametrize("second", ["init", "sample"])
-def test_a_second_interrupt_during_the_pass_stops_at_once(second):
-    host = _StopHost(lambda *step: step == (1, second) and host.interrupt())
+@pytest.mark.parametrize("sequential", [False, True])
+@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("second", ["init", "init end", "load", "sample"])
+def test_a_second_interrupt_during_the_pass_stops_at_once(second, n, sequential):
+    # Also while the host loads the LoRAs and encodes the prompts, with the
+    # request hidden: the click was taken for a first one and got lost.
+    host = _StopHost(lambda *step: step == (n, second) and host.interrupt())
     host.interrupt()
     run, pp, before = host.detailer(n_masks=2)
 
-    assert run() is False
+    assert run("face,hand" if sequential else "", sequential) is False
     assert (host.state.interrupted, host.state.stopping_generation) == (True, True)
-    assert len(host.passes) == 1
+    assert len(host.passes) == n
     assert pp.image.tobytes() == before.tobytes()
 
 
@@ -821,6 +825,9 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         functions = {*functions, "_back_from_vae_size", "_back_to_overlay_size"}
         host_globals.setdefault("Image", Image)
         host_globals.setdefault("is_img2img_inpaint", lambda _p: False)
+    # And an X/Y/Z Prompt S/R cell, which asks what a blank part pastes back as.
+    if "_record_xyz_prompt_sr" in methods:
+        host_globals.setdefault("copy", copy)
     if {"process", "_postprocess_image_inner", "postprocess_image", "before_process_batch"} & set(methods):
         functions = {*functions, *_MODEL_CHANGE_FUNCTIONS}
         assigns = {*assigns, "_DISTILLED_CFG_KEY"}
@@ -5196,6 +5203,32 @@ _INLINE_PROMPT_ASSIGNS = {
             ("( <lora:detail:1>:1.2)", "blurry"),
             ("(five fingers <lora:detail:1>:1.2)", "blurry"),
         ),
+        # BREAK and AND between the blocks separate prompts, they are not text.
+        (
+            "[CLASS=hand] five fingers [/CLASS] BREAK [CLASS=eyes] iris [/CLASS]",
+            "[CLASS=hand] extra fingers [/CLASS]\nBREAK\n[CLASS=eyes] red [/CLASS]", "",
+            ("portrait, smiling", "blurry"),
+            ("five fingers BREAK", "extra fingers BREAK"),
+        ),
+        (
+            "[CLASS=hand]five fingers[/CLASS] AND [CLASS=eyes]iris[/CLASS]",
+            "[CLASS=hand]extra fingers[/CLASS] AND", "detailed",
+            ("portrait, smiling, detailed", "blurry"),
+            ("five fingers AND , detailed", "extra fingers AND"),
+        ),
+        (
+            "([CLASS=hand]five fingers[/CLASS] BREAK [CLASS=eyes]iris[/CLASS]:1.2)", "", "",
+            ("portrait, smiling", "blurry"), ("(five fingers BREAK :1.2)", "blurry"),
+        ),
+        # Unchanged: with other text, and words that only look like them.
+        (
+            "detailed BREAK [CLASS=hand]five fingers[/CLASS]", "", "",
+            ("detailed BREAK", "blurry"), ("detailed BREAK five fingers", "blurry"),
+        ),
+        (
+            "[CLASS=hand]five fingers[/CLASS] and", "[CLASS=hand]extra[/CLASS] BREAKFAST", "",
+            ("and", "BREAKFAST"), ("five fingers and", "extra BREAKFAST"),
+        ),
     ],
 )
 def test_a_prompt_of_only_class_blocks_keeps_the_main_prompt(
@@ -8651,6 +8684,34 @@ def test_an_sr_that_leaves_only_a_comment_saves_the_prompt_the_pass_used():
     )
     assert cell[0] == ["a girl, "]
     assert [part.strip() for part in pasted[0]] == ["a girl,"]
+
+
+@pytest.mark.parametrize("main_too", [False, True])
+@pytest.mark.parametrize("word", ["blue eyes", "hat"])
+@pytest.mark.parametrize("field", ["ad_prompt", "ad_negative_prompt"])
+@pytest.mark.parametrize("typed", ["{}", "red [SEP] {}", "{} [SEP] red"])
+@pytest.mark.parametrize(
+    ("strip", "comment"),
+    [("automatic1111", "# old: smile\n"), ("neo", "// old\n"), ("neo", "/* old */")],
+)
+def test_an_sr_cell_saves_a_part_that_is_only_a_comment_as_a_blank_one(  # noqa: PLR0913, PLR0917
+    strip, comment, typed, field, word, main_too
+):
+    # Such a part counts as blank and takes the main prompt, with the "(AD
+    # 1st)" replacement on it: only the comment was saved, which pastes back
+    # as the main prompt without the replacement.
+    saved = {}
+    cell, pasted = _sr_cell(
+        {"ad_prompt": "sharp", field: typed.format(comment)}, (word, "green eyes"),
+        main_too=main_too, main="a woman, blue eyes", negative="blurry, blue eyes",
+        strip=_a1111_strip_comments if strip == "automatic1111" else _neo_strip_comments,
+        saved=saved,
+    )
+
+    assert pasted == cell
+    key = "ADetailer prompt" if field == "ad_prompt" else "ADetailer negative prompt"
+    # The comment stays where it still gives the pass's text.
+    assert ("old" in saved[key]) is (main_too or word == "hat")
 
 
 @pytest.mark.parametrize("main_too", [False, True])
@@ -12597,6 +12658,7 @@ def test_each_image_of_an_xyz_prompt_search_replace_cell_records_its_own_prompt(
     runtime = _load_script(
         methods=_INLINE_PROMPT_METHODS | {
             "process", "extra_params", "_record_xyz_prompt_sr", "postprocess_image",
+            "postprocess",
         },
         functions=_INLINE_PROMPT_FUNCTIONS | {"search_and_replace_prompt"},
         assigns=_INLINE_PROMPT_ASSIGNS,
@@ -12660,6 +12722,27 @@ def test_each_image_of_an_xyz_prompt_search_replace_cell_records_its_own_prompt(
         assert script.get_prompt(own, pasted) == script.get_prompt(p, ADetailerArgs(**tab))
     # The pass still gets the tab prompt as typed, and replaces it itself.
     assert passes == [""] * len(expected)
+
+    # When the job is over the X/Y/Z plot script writes its grid's parameters
+    # with this dict and the prompt and seed of the first image: the ADetailer
+    # prompt in it was the last image's. Not with the stand-in result that
+    # postprocess_image() gives the scripts, which has no images.
+    last = dict(p.extra_generation_params)
+    script.postprocess(copy(p), SimpleNamespace(images=[]))
+    assert p.extra_generation_params == last
+    script.postprocess(p, SimpleNamespace(images=[object()] * len(expected)))
+    assert p.extra_generation_params == {**last, "ADetailer prompt": expected[0]}
+    # A key that the first image did not have goes too, and the next cell, a
+    # copy of p with this same dict, starts anew.
+    p.all_prompts, p.batch_index = as_saved([""] * len(expected)), 0
+    script.postprocess_image(p, image, True, False, {})
+    assert "ADetailer prompt" not in p.extra_generation_params
+    p.all_prompts = as_saved(resolved)
+    p.iteration = 1
+    script.postprocess_image(p, image, True, False, {})
+    assert p.extra_generation_params["ADetailer prompt"] == expected[0]
+    script.postprocess(p, SimpleNamespace(images=[object()]))
+    assert "ADetailer prompt" not in p.extra_generation_params
 
 
 def test_the_readme_says_how_to_stop_a_standalone_or_folder_run():
@@ -13586,12 +13669,19 @@ _EXTRA_FOLDERS = [
     # A space inside a name stays, and an empty entry is left to get_models.
     ("my models | y | ", ("my models", "y", "")),
     ("", ("",)),
+    # Windows' "Copy as path" puts each path, or the whole text, in quotes.
+    ('"x"', ("x",)),
+    ('"my models" | "y"|z', ("my models", "y", "z")),
+    ('"x | y"', ("x", "y")),
+    ('""', ("",)),
+    # An apostrophe can be part of the name.
+    ("it's here'|y", ("it's here'", "y")),
 ]
 
 
 @pytest.mark.parametrize(("setting", "folders"), _EXTRA_FOLDERS)
-def test_spaces_around_the_extra_folders_are_ignored(tmp_path, setting, folders):
-    # "D:/faces | E:/hands": neither folder was read, without a word.
+def test_spaces_and_quotes_around_the_extra_folders_are_ignored(tmp_path, setting, folders):
+    # "D:/faces | E:/hands", or a path in quotes: not read, without a word.
     get_models, _calls = _detector_folders([])
     host = {
         "get_models": get_models, "adetailer_dir": tmp_path,
@@ -16918,6 +17008,56 @@ def test_detector_runs_on_cpu_when_the_whole_webui_does(flags, system, expect):
     )
 
     assert runtime.AfterDetailerScript.get_ultralytics_device() == expect
+
+
+@pytest.mark.parametrize(
+    ("device", "flags", "expect"),
+    [
+        (("cuda", 1), {}, ("cuda", 1)),
+        (("cuda", 1), {"device_id": "1", "use_cpu": []}, ("cuda", 1)),
+        # The first card, or the only one, and what is not an NVIDIA card.
+        (("cuda",), {}, ""),
+        (("cuda", 0), {}, ""),
+        (("cpu",), {}, ""),
+        (("xpu", 1), {}, ""),
+        # The flags that keep the detector on the CPU win.
+        (("cuda", 1), {"lowvram": True}, "cpu"),
+        (("cuda", 1), {"use_cpu": ["adetailer"]}, "cpu"),
+        # No such attribute, or no such module.
+        ((), {}, ""),
+        (None, {}, ""),
+    ],
+)
+def test_the_detector_runs_on_the_card_the_webui_was_started_on(
+    monkeypatch, device, flags, expect
+):
+    # AUTOMATIC1111's --device-id: Ultralytics took the first card for "".
+    # The torch.device itself: older Ultralytics versions read the text
+    # "cuda:1" as CUDA_VISIBLE_DEVICES and still work on the first card.
+    import torch
+
+    monkeypatch.delitem(sys.modules, "modules.devices", raising=False)
+    if device is not None:
+        devices = ModuleType("modules.devices")
+        if device:
+            devices.device = torch.device(*device)
+        monkeypatch.setitem(sys.modules, "modules.devices", devices)
+    cmd_opts = SimpleNamespace(**flags)
+    runtime = _load_script(
+        methods={"get_ultralytics_device"},
+        shared=SimpleNamespace(cmd_opts=cmd_opts),
+        cmd_opts=cmd_opts,
+        platform=SimpleNamespace(system=lambda: "Windows"),
+    )
+
+    found = runtime.AfterDetailerScript.get_ultralytics_device()
+
+    if isinstance(expect, tuple):
+        assert found is devices.device
+        assert found == torch.device(*expect)
+    else:
+        assert found == expect
+        assert isinstance(found, str)
 
 
 # Settings -> ADetailer -> "Max inpaint size, pixels per side (0 = no limit)".
@@ -25982,6 +26122,33 @@ def test_an_img2img_inpaint_gets_its_picture_back_at_its_size(
     assert before.size == (1024, 1024)
     assert after.size == result
     assert after.info == {"parameters": "the pass's"}
+
+
+@pytest.mark.parametrize(
+    ("full_res", "soft", "separate", "result"),
+    [
+        (False, True, (512, 512), (1024, 1024)),
+        (True, True, (512, 768), (1024, 1024)),
+        (True, True, (512, 512), (512, 512)),
+        # Off, or a WebUI without it: nothing is laid over the result.
+        (False, False, (512, 512), (512, 512)),
+        (False, None, (512, 512), (512, 512)),
+    ],
+)
+def test_soft_inpainting_lays_the_original_over_with_the_overlay_off(
+    tmp_path, full_res, soft, separate, result
+):
+    # Its script gives the WebUI its own overlay, at the size of the original,
+    # without looking at "Overlay original for inpaint". It writes this key
+    # in the parameters of an inpaint job it works on.
+    params = {} if soft is None else {"Soft inpainting enabled": soft}
+    _sizes, _before, after, _masks = _whole_picture_job(
+        tmp_path, size=(1024, 1024), overlay=False,
+        p={**_PAINTED, "inpaint_full_res": full_res, "extra_generation_params": params},
+        ad_use_inpaint_width_height=True, ad_inpaint_width=separate[0],
+        ad_inpaint_height=separate[1],
+    )
+    assert after.size == result
 
 
 # Forge Neo 2.34 took the img2img values of its presets out of Settings: they

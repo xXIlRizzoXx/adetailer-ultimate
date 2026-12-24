@@ -183,7 +183,8 @@ safe_mkdir(adetailer_dir)
 extra_models_dirs = shared.opts.data.get("ad_extra_models_dir", "")
 model_mapping = get_models(
     adetailer_dir,
-    *(d.strip() for d in extra_models_dirs.split("|")),
+    # Without the quotes of Windows' "Copy as path".
+    *(d.strip().strip('"').strip() for d in extra_models_dirs.split("|")),
     huggingface=not no_huggingface,
 )
 # Reload UI runs this file again but keeps the adetailer package: drop the
@@ -221,7 +222,7 @@ def refresh_model_mapping() -> list[str]:
     """
     try:
         extra = shared.opts.data.get("ad_extra_models_dir", "")
-        extra_dirs = (d.strip() for d in str(extra or "").split("|"))
+        extra_dirs = (d.strip().strip('"').strip() for d in str(extra or "").split("|"))
         fresh = get_models(adetailer_dir, *extra_dirs, huggingface=False)
     except Exception as e:  # noqa: BLE001 - never cost the caller its result
         print(f"[-] ADetailer: couldn't read the detector folders again ({e}).")
@@ -1744,7 +1745,12 @@ def _back_to_overlay_size(p, image, size: "tuple[int, int]"):
     keeps the size the tab gave it."""
     if image.size == size or not is_img2img_inpaint(p):
         return image
-    if not getattr(opts, "overlay_inpaint", True):
+    # Soft Inpainting lays the original over it also with the option off. The
+    # script writes this key when it is on in an inpaint job.
+    params = getattr(p, "extra_generation_params", None) or {}
+    if not getattr(opts, "overlay_inpaint", True) and not params.get(
+        "Soft inpainting enabled"
+    ):
         return image
     if is_inpaint_only_masked(p) and image.width * size[1] == image.height * size[0]:
         return image
@@ -2233,9 +2239,11 @@ def _finish_despite_stop(p2):
     The host reads it before each batch, so the pass would give back no
     picture, although the detailing is part of that image: hide the request
     from that check only, between the end of p2.init() and p2.sample(). In
-    the sampling it is there again, so a second click stops at once. Returns
-    what takes the hooks off `p2`, which is used again for the next region,
-    or None on a WebUI without that request."""
+    the sampling it is there again, so a second click stops at once. One made
+    while it is hidden (the host loads the LoRAs and encodes the prompts
+    there) looks like a first click to the host: undo() makes it the
+    interrupt it is. Returns what takes the hooks off `p2`, which is used
+    again for the next region, or None on a WebUI without that request."""
     host_init, host_sample = getattr(p2, "init", None), getattr(p2, "sample", None)
     if not hasattr(state, "stopping_generation") or not callable(host_sample):
         return None
@@ -2251,6 +2259,8 @@ def _finish_despite_stop(p2):
     def undo():
         nonlocal hidden
         if hidden:
+            if state.stopping_generation:  # asked again meanwhile
+                state.interrupted = True
             hidden, state.stopping_generation = False, True
         for name, hook in (("init", init), ("sample", sample)):
             if vars(p2).get(name) is not hook:
@@ -2935,7 +2945,7 @@ class AfterDetailerScript(scripts.Script):
         return params
 
     @staticmethod
-    def get_ultralytics_device() -> str:
+    def get_ultralytics_device() -> Any:
         # Forge Neo (>= neo-2.x) ships a slimmer `cmd_opts` Namespace that
         # doesn't expose `use_cpu`: fall back to an empty list when the
         # attribute is missing (or None) so the check just no-ops.
@@ -2958,6 +2968,15 @@ class AfterDetailerScript(scripts.Script):
         vram_args = ["lowvram", "medvram", "medvram_sdxl", "novram"]
         if any(getattr(cmd_opts, vram, False) for vram in vram_args):
             return "cpu"
+
+        # AUTOMATIC1111's --device-id: the card the WebUI works on, where ""
+        # is the first one. The torch.device itself, not its name: older
+        # Ultralytics versions turn "cuda:1" into CUDA_VISIBLE_DEVICES, too
+        # late to count, and still take the first card.
+        device = getattr(sys.modules.get("modules.devices"), "device", None)
+        index = getattr(device, "index", None) or 0
+        if getattr(device, "type", None) == "cuda" and index > 0:
+            return device
 
         return ""
 
@@ -4797,7 +4816,9 @@ class AfterDetailerScript(scripts.Script):
                 if "[class=" not in raw.lower():
                     continue
                 own = _resolve_inline_class_prompt(raw, cls)
-                left = re.sub(r"\[SKIP\]|[\s,]", "", own, flags=re.IGNORECASE)
+                # BREAK and AND (in capitals) separate prompts: not text.
+                left = re.sub(r"\b(?:BREAK|AND)\b", "", own)
+                left = re.sub(r"\[SKIP\]|[\s,]", "", left, flags=re.IGNORECASE)
                 # A weight or group whose only content was a dropped block,
                 # "(:1.2)" or "()", is not text either.
                 left = _drop_empty_tokens(
@@ -5126,19 +5147,24 @@ class AfterDetailerScript(scripts.Script):
             return out
 
         # A part is kept with its comments only when, without them, it gives
-        # the pass's text (or nothing, as typed); else (an empty [PROMPT=...]
-        # that took the line break ending a comment, or a text the S/R removed
-        # next to one) it is saved as the pass used it.
-        def checked(parts: list[str], used: list[str], typed: str) -> list[str]:
+        # the pass's text (or nothing, as typed, and `blank`, what a blank part
+        # pastes back as, is that text); else (an empty [PROMPT=...] that took
+        # the line break ending a comment, a text the S/R removed next to one,
+        # or the main prompt with the S/R on it) it is saved as the pass used it.
+        def checked(
+            parts: list[str], used: list[str], typed: str, blank: str
+        ) -> list[str]:
             raw = re.split(r"\s*\[SEP\]\s*", typed or "")
             if not len(parts) == len(used) == len(raw):
                 return parts
 
             def same(part: str, segment: str, own: str) -> bool:
                 left = _strip_host_comments(part).split()
-                return left == segment.split() or not (
-                    left or _strip_host_comments(own).strip()
-                )
+                if left == segment.split():
+                    return True
+                if left or _strip_host_comments(own).strip():
+                    return False
+                return segment.split() == blank.split()
 
             return [a if same(a, b, c) else b for a, b, c in zip(parts, used, raw)]
 
@@ -5208,12 +5234,23 @@ class AfterDetailerScript(scripts.Script):
                 p, bare, keep_comments=True
             )
             used_positive_prompt, used_negative_prompt = self.get_prompt(p, bare)
+            pasted = copy(p)  # without the axis
+            pasted._ad_xyz_prompt_sr = []
+            blank_positive, blank_negative = self.get_prompt(
+                pasted, bare.copy(update={"ad_prompt": "", "ad_negative_prompt": ""})
+            )
             replaced_positive_prompt = as_typed(
-                checked(replaced_positive_prompt, used_positive_prompt, positive),
+                checked(
+                    replaced_positive_prompt, used_positive_prompt, positive,
+                    blank_positive[0],
+                ),
                 "ad_prompt", bare,
             )
             replaced_negative_prompt = as_typed(
-                checked(replaced_negative_prompt, used_negative_prompt, negative),
+                checked(
+                    replaced_negative_prompt, used_negative_prompt, negative,
+                    blank_negative[0],
+                ),
                 "ad_negative_prompt", bare,
             )
             tab.ad_prompt = join(replaced_positive_prompt, tab.ad_prompt)
@@ -6128,13 +6165,18 @@ class AfterDetailerScript(scripts.Script):
             record = [tab.copy() for tab in arg_list]
             self._record_xyz_prompt_sr(p, record)
             written = self.extra_params(record)
+            own = {}
             for n in range(len(record)):
                 for name in ("ADetailer prompt", "ADetailer negative prompt"):
                     key = name + suffix(n)
+                    own[key] = written.get(key)
                     if key in written:
                         p.extra_generation_params[key] = written[key]
                     else:
                         p.extra_generation_params.pop(key, None)
+            if get_i(p) == 0:
+                # For postprocess(): None where the first image has no key.
+                p._ad_xyz_first_prompts = own
         params_txt_content = self.read_params_txt()
         _verbose_gen_header(p, arg_list)
 
@@ -6301,6 +6343,15 @@ class AfterDetailerScript(scripts.Script):
         # after the job with the first image's prompt and seed.
         if getattr(processed, "images", None):
             end_resolved_prompts(p)
+            # And an X/Y/Z Prompt S/R cell's own prompts, written for each
+            # image: those of the first one, as the grid's prompt and seed.
+            first = getattr(p, "_ad_xyz_first_prompts", None)
+            if first and get_i(p) > 0:
+                for key, value in first.items():
+                    if value is None:
+                        p.extra_generation_params.pop(key, None)
+                    else:
+                        p.extra_generation_params[key] = value
             # Skip img2img: the host copied the size, steps and sampler of the
             # throwaway pass from p into the result, whose JSON is the "info"
             # of an API answer and what Save writes in log.csv. p keeps them

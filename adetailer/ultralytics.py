@@ -153,6 +153,10 @@ def _disable_ultralytics_events() -> None:
             continue
 
 
+# The old official weights that Ultralytics swaps for its newer "u" ones.
+_RENAMED_WEIGHTS = re.compile(r"yolov5[nsmlx]6?\.pt|yolov3(-tiny|-spp)?\.pt")
+
+
 def _open_files_by_their_own_path() -> None:
     """Make Ultralytics open a file that exists with the path it is given.
 
@@ -160,9 +164,10 @@ def _open_files_by_their_own_path() -> None:
     the file, so no YOLO detector loaded from a folder such as "it's here",
     and it can give a "hand_yolov5s.pt" the "u" name of its own YOLOv5
     weights. Anything that is not a file (a text model it downloads), and
-    those weights themselves, still go through its own function. Put in place
-    once and left there: two threads can load a detector at the same time.
-    Best-effort, as above: without that function nothing changes.
+    those weights themselves (_RENAMED_WEIGHTS), still go through its own
+    function. Put in place once and left there: two threads can load a
+    detector at the same time. Best-effort, as above: without that function
+    nothing changes.
     """
     import importlib
 
@@ -175,7 +180,7 @@ def _open_files_by_their_own_path() -> None:
         def attempt_download_asset(file, *args, **kwargs):
             try:
                 path = Path(file)
-                if path.is_file() and not path.name.startswith(("yolov3", "yolov5")):
+                if path.is_file() and not _RENAMED_WEIGHTS.fullmatch(path.name):
                     return str(file)
             except Exception:  # noqa: BLE001 — not a path
                 pass
@@ -226,7 +231,7 @@ def _job_id() -> tuple | None:
         return None
 
 
-def _detector_key(model_path: str | Path, device: str) -> tuple | None:
+def _detector_key(model_path: str | Path, device: Any) -> tuple | None:
     """The file as it is now and the device; None if the file cannot be read
     (then the detector is loaded as before and its own error is raised)."""
     try:
@@ -303,7 +308,7 @@ def _start_watch(owner: tuple) -> None:
     ).start()
 
 
-def _load_detector(YOLO, model_path: str | Path, device: str, keep: bool) -> tuple[Any, Any]:  # noqa: N803
+def _load_detector(YOLO, model_path: str | Path, device: Any, keep: bool) -> tuple[Any, Any]:  # noqa: N803
     """(model, its own detection size if it is a kept one, else None).
 
     With `keep`, inside a WebUI job and on the job's thread, the model loaded
@@ -412,7 +417,7 @@ def ultralytics_predict(
     model_path: str | Path,
     image: Image.Image,
     confidence: float = 0.3,
-    device: str = "",
+    device: Any = "",  # a text, or a torch.device
     classes: str = "",
     exclude_classes: str = "",
     use_bbox_mask: bool = False,
