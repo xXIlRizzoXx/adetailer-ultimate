@@ -26671,3 +26671,123 @@ def test_the_docs_say_when_the_gallery_button_misses_the_last_change():
     # What to do is not one more picture made with Generate.
     entry = next(line for line in known.splitlines() if line.startswith(lead))
     assert "change the value once more" in entry
+
+
+# Debugging round 3 of plus.11: what the documents left out.
+
+
+@pytest.mark.parametrize("only_selected", [True, False])
+def test_run_on_an_image_runs_no_script_of_other_extensions(tmp_path, only_selected):
+    # Its p has no script runner, so the WebUI calls no script: a wildcard or
+    # a variant in the tab's prompt reaches the model as written. If this
+    # changes, so do the README's lines checked by the next test.
+    from collections.abc import Sequence
+    from typing import Any
+
+    from adetailer.args import BUILTIN_SCRIPT, SCRIPT_DEFAULT, ADetailerArgs
+
+    shells = []
+    run, run_args = _detector_note_runtime(tmp_path, SimpleNamespace(preview=None))
+    run._postprocess_image_inner = lambda p, *_args, **_kwargs: shells.append(p) or False
+    run.run_detailer_on_image(Image.new("RGB", (64, 64)), run_args, save=False)
+    assert len(shells) == 1
+
+    script = _i2i_script(
+        methods={"disable_controlnet_units", "script_filter", "script_args_copy"},
+        controlnet_type="standard", copy=copy, Sequence=Sequence, Any=Any,
+        opts=SimpleNamespace(data={"ad_only_selected_scripts": only_selected}),
+        SCRIPT_DEFAULT=SCRIPT_DEFAULT, BUILTIN_SCRIPT=BUILTIN_SCRIPT,
+    )
+    del script.script_filter  # the real one
+    args = ADetailerArgs(ad_model="face_yolov8n.pt", ad_prompt="{green|blue} eyes")
+    drawing = [
+        SimpleNamespace(filename=f"extensions/words/scripts/{name}.py")
+        for name in ("dynamic_prompting", "wildcards", "negpip")
+    ]
+    generation = _txt2img_p(
+        scripts=SimpleNamespace(alwayson_scripts=drawing, callback_map={}), script_args=[]
+    )
+    photo = Image.new("RGB", (64, 64))
+    assert script.get_i2i_p(shells[0], args, photo).scripts is None
+    assert script.get_i2i_p(generation, args, photo).scripts.alwayson_scripts == drawing
+
+
+def test_the_readme_says_run_on_an_image_runs_no_script_of_other_extensions():
+    # It said that the listed scripts "also run in the detailer pass", so a
+    # whole folder could be redrawn with "{green|blue} eyes" as its prompt.
+    run = _readme_section("### Run ADetailer on an image\n", "\n### ")
+    lead = "- The scripts of other extensions do not run here"
+    note = next((line for line in run.splitlines() if line.startswith(lead)), "")
+    for words in (
+        "nor in a folder batch",
+        '"Script names to apply to ADetailer"',
+        "`{green|blue}`",
+        "`__eyecolor__`",
+        "reaches the model as written",
+        # What to do, and the script that does run.
+        'use img2img with "Skip img2img"',
+        "ControlNet model",
+    ):
+        assert words in note, words
+    link = "(#run-adetailer-on-an-image)"
+    folder = _readme_section("### Batch a whole folder\n", "\n### ")
+    assert any(
+        "scripts of other extensions do not run here either" in line and link in line
+        for line in folder.splitlines()
+    )
+    setting = _doc_line("README.md", "| Script names to apply to ADetailer (separated by comma) |")
+    assert 'Not in "Run ADetailer on an image" and its folder batch' in setting
+    assert link in setting
+    faq = _readme_section("### Can the ADetailer prompt keep what a wildcard picked", "\n### ")
+    assert '"Run ADetailer on an image" and its folder batch draw no wildcard' in faq
+
+
+def test_the_known_issues_say_that_plus10_finds_no_preset_on_forge_neo_234():
+    # The only entry on this told to generate first or to run twice, which
+    # changes nothing there: plus.10 reads options that 2.34 does not have.
+    known = _readme_section("### Known issues\n", "\nMore symptoms, with what to do")
+    entries = [line for line in known.splitlines() if line.startswith("- **")]
+    entry = next((line for line in entries if "Forge Neo 2.34" in line), "")
+    assert '"Run ADetailer on an image" does not find the presets of Forge Neo' in entry
+    assert "28 steps and CFG scale 7" in entry
+    assert "20 steps, CFG scale 1, Euler and Simple" in entry
+    assert "Making a generation first or running it twice does not help there" in entry
+    assert 'tick the tab\'s "Use separate ..." options and set the values of your preset' in entry
+    assert "fixed after plus.10 *(in development; covered by the offline tests only)*" in entry
+    # The entry on the models not seen yet stays the last one.
+    assert entries.index(entry) == len(entries) - 2
+    # The two summaries of plus.10 promised those values on every Forge Neo.
+    for start in ("🟢 **plus.10 is out**", "**v26.2.0+plus.10**, released on"):
+        line = next(
+            line for line in _public_docs()["README.md"].splitlines() if line.startswith(start)
+        )
+        head = line.split("takes the img2img values of Forge Neo's preset")[0]
+        assert head.removesuffix("now ").endswith(
+            "on Forge Neo up to 2.33 (for 2.34, see [Known issues](#known-issues)) it "
+        ), start
+
+
+def test_the_readme_says_when_an_img2img_inpaint_keeps_the_size_chosen():
+    # The size comes back only when the original is laid over the result: see
+    # test_an_img2img_inpaint_gets_its_picture_back_at_its_size and
+    # test_soft_inpainting_lays_the_original_over_with_the_overlay_off.
+    note = _doc_line("README.md", "goes back to the size it started from")
+    rule = note.split("goes back to the size it started from")[1].split(" Up to plus.10")[0]
+    table = _doc_line("README.md", "except in img2img inpainting")
+    exception = table.split("except in img2img inpainting")[1].split(". From plus.8")[0]
+    for words in (rule, exception):
+        assert '"Overlay original for inpaint"' in words
+        assert "Soft inpainting" in words
+    assert "otherwise the picture keeps the size chosen" in rule
+
+
+def test_the_readme_does_not_give_the_stable_release_what_comes_after_it():
+    # The chapter began with "All of it is in the stable release", above lines
+    # on fixes made after plus.10.
+    chapter = _readme_section("## Using each feature\n", "\n## ")
+    intro, features = chapter.split("\n### ", 1)
+    assert "Every option below sits in each ADetailer tab" in intro
+    if "in development" in features:
+        assert "in development" in intro
+        assert "not released yet" in intro
+        assert "none right now" not in intro

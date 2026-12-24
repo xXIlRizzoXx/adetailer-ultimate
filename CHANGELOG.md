@@ -119,6 +119,8 @@ Changes made after v26.2.0+plus.10 on the way to plus.11. They are not on the Re
 - **The install steps name the box of Forge Neo.** In "Install from URL" the address goes in "URL for extension's git repository", which on Forge Neo is called "GitHub Repository URL".
 - **The README says not to put a comma in a class name.** The comma separates the names in the class filter and in `[CLASS=…]`, so a class named `hand, left` in a `.names.json` file selects `hand` and `left`, or, when none of the pieces is a class, every class. The rules of that file now say so. The program is unchanged.
 - **The README says where a size can go down to a multiple of 16.** The parts on the Size saved by "Run ADetailer on an image", "Scale inpaint to bbox", "Max inpaint size", "Skip img2img" and "Use separate width/height" now name the new rule of Forge and Forge Neo (the first entry of this section).
+- **The README says that "Run ADetailer on an image" and its folder batch do not run the scripts of other extensions.** It has always been so, but the README said without exceptions that the scripts of "Script names to apply to ADetailer" also run in the detailer pass, while there a wildcard or a `{a|b}` variant of Dynamic Prompts reaches the model as written, the same for every picture of a folder. It now says so, with what to do instead. The program is unchanged.
+- **The README's "Known issues" name Forge Neo 2.34.** With that version plus.10 finds no preset for "Run ADetailer on an image" (fixed above, under "Fixed: Forge Neo"), and the advice given there, to make a generation first or to run it twice, does not help: only the tab's "Use separate ..." options do.
 
 **Known issue, also in v26.2.0+plus.10**
 
