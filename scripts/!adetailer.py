@@ -6301,8 +6301,11 @@ class AfterDetailerScript(scripts.Script):
         # takes them out for the image itself.
         start_resolved_prompts(p)
         _drop_distilled_cfg(self, getattr(p, "extra_generation_params", None))
-        # The main model, loaded just now: at the first pass the checkpoint of
-        # the hires fix can still be the one loaded.
+        # The main model, which the WebUI has just loaded: at the first pass the
+        # checkpoint of the hires fix can still be the one loaded. Not so on
+        # Forge Neo with the gallery's hires button and a "Hires Checkpoint"
+        # other than the main one: it does not load the main model then, and
+        # this is the one left loaded, the same that it names in "Model".
         if p is not None:
             p._ad_main_distilled = _distilled_cfg_uses(_pass_model())
         # The passes of the batch before may have changed what the WebUI keeps

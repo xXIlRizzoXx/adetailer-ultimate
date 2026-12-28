@@ -2329,7 +2329,7 @@ Entries marked 🟢 "fixed in plus.8" still happen in plus.7.4 and in beta 1: th
 
 - Up to plus.10, this happens when the last tab that worked has its own checkpoint of another type: the WebUI looks at the model loaded when it saves the image. The image itself is right. On Forge Neo a hires fix with a Hires checkpoint of another type does the same on an image that ADetailer does not detail; that one is the WebUI's own.
 - On Forge Neo up to 2.33 the "Shift" line of models like Z-Image goes wrong in the same way; from 2.34 it is right.
-- Both are fixed after plus.10 *(in development; covered by the offline tests only)*.
+- Both are fixed after plus.10 *(in development; covered by the offline tests only)*, except in one case on Forge Neo: with the ✨ button of the gallery and a "Hires Checkpoint" other than the main one (or the main one with other "Hires VAE / Text Encoder" files), the main model is not loaded, and both lines can follow the model left loaded, the one that Forge Neo names in "Model". The image itself is right.
 
 **A style LoRA shows up on faces and hands**
 
