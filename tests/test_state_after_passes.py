@@ -695,7 +695,7 @@ class _NeoAgain(_NeoTabs):
         found=True, button=False, refiner=False,
     ):
         """One Generate: what each region was redrawn with, and what the main
-        model holds for each batch. ``found``: ADetailer has regions to
+        picture of each batch was drawn with. ``found``: ADetailer has regions to
         detail. ``button``: the gallery's hires button, which leaves the model
         loaded where it is."""
         self.passes, mains = [], []
@@ -723,8 +723,9 @@ class _NeoAgain(_NeoTabs):
             if not button:
                 self.reload()
             _host_before_process_batch(job, n)
-            mains.append(list(self.data.sd_model.ref_latents))
-            self.encode("a girl", {})
+            # With the prompt in cache, the references are the last ones read.
+            self.encode("a girl", self.cache)
+            mains.append(list(self.dynamic.ref_latents))
             if then:
                 self.load(then, refiner)
             for i in range(images):
@@ -852,6 +853,16 @@ def test_with_the_reference_option_off_the_pictures_are_tried_once_per_load(monk
     neo = _NeoAgain(monkeypatch, [None, _SDXL_TAB, None], encodes=False)
     assert neo.generate(_KLEIN_TAB)[0] == [[]] * 6
     assert neo.tries == 3
+
+
+def test_with_the_reference_option_off_the_next_generation_keeps_its_prompts(monkeypatch):
+    # The same Generate again and again: the prompt cache was emptied by each.
+    neo = _NeoAgain(monkeypatch, [None, None], encodes=False)
+
+    for _ in range(4):
+        assert neo.generate() == ([[]] * 4, [[]])
+
+    assert neo.emptied == 1  # by the first one's own process()
 
 
 @pytest.mark.parametrize("then", [None, _KLEIN_TAB])

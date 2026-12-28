@@ -26,6 +26,10 @@ from aaaaaa.jobs import wrap_adetailer_detection, wrap_adetailer_job
 # the short waits of the lock tests, also when this file runs on its own.
 import adetailer.ultralytics  # noqa: F401, E402
 
+# Imported inside the run on a folder too, where a test has a stand-in for the
+# adetailer.args that it reads.
+import adetailer.subject_guide  # noqa: F401, E402
+
 _UI_PATH = Path(__file__).resolve().parents[1] / "aaaaaa" / "ui.py"
 
 

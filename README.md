@@ -2323,7 +2323,7 @@ Entries marked 🟢 "fixed in plus.8" still happen in plus.7.4 and in beta 1: th
 - Up to plus.10, a tab with its own checkpoint, VAE or text encoder makes the WebUI load the main model again without them, and Image Stitch does not notice. Generate once without the pictures and add them again, or detail without the tab's own checkpoint, VAE and text encoder.
 - Up to plus.10, the regions are also redrawn without the pictures after a hires fix with another checkpoint, VAE or text encoder, or a refiner with another checkpoint. Use the main ones for the hires fix, and no refiner.
 - Fixed after plus.10 *(in development; covered by the offline tests only)*, also for the tabs that work on the main model after such a tab, after such a hires fix or after a refiner. The tab with its own checkpoint, VAE or text encoder, or on the hires checkpoint, still details its regions without the pictures, because they are encoded for the main model, and so does every tab with an Anima main model.
-- After a hires fix with another checkpoint, VAE or text encoder, the hires pass itself is drawn without the pictures and the main pictures of the next images may be left without them, with or without ADetailer: that is the WebUI's own. Using the main ones for the hires fix avoids it.
+- After a hires fix with another checkpoint, VAE or text encoder, or a refiner with another checkpoint, the main pictures of the next images may be left without them, with or without ADetailer, and such a hires pass is itself drawn without them: that is the WebUI's own. Using the main ones for the hires fix, and no refiner, avoids it.
 
 **On Forge or Forge Neo, "Distilled CFG Scale" is missing from the parameters of a Flux image, or an SDXL image has one**
 

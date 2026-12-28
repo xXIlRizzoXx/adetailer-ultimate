@@ -2287,15 +2287,19 @@ def _stitch_again(p, p2):
         # Once for each load of the model: with its reference option off it
         # keeps none. A weak reference, not to hold the model in memory.
         p._ad_stitch_tried = weakref.ref(model)
-        # And at the next Generate Image Stitch encodes them for the main one.
-        p._ad_model_changed = True
         job = copy(p2)
         # The host's empties the whole WebUI's, the main generation's too.
         job.clear_prompt_cache = lambda: None
         stitch.cached_parameters = ()
         try:
             script.process(job, *args)
+            # At the next Generate Image Stitch encodes them for the main one.
+            # Not with the reference option off: that would only empty the
+            # prompt cache, at every Generate.
+            if model.ref_latents:
+                p._ad_model_changed = True
         except Exception:  # noqa: BLE001 — without them, as before
+            p._ad_model_changed = True
             model.ref_latents.clear()
             # Forge Neo up to October 2026 leaves it on after an error.
             sys.modules["backend.args"].dynamic_args.is_referencing = False
