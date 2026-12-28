@@ -5859,6 +5859,39 @@ def test_class_guard_of_face_features_never_negates_the_face_or_its_parts(
     assert len(get_model_class_names(MEDIAPIPE_FACE_FEATURES_MODEL)) == 6
 
 
+@pytest.mark.parametrize(
+    ("weight", "positive"),
+    [
+        (1.0, "hand"), (1.2, "(hand:1.20)"),
+        # Outside the slider: kept in its range. Not a number: no weight.
+        (0.1, "(hand:0.50)"), (5, "(hand:2.00)"), ("x", "hand"), (None, "hand"),
+    ],
+)
+def test_the_class_guard_writes_its_emphasis_on_the_detected_class(weight, positive):
+    from adetailer.classes import build_class_guard
+
+    assert build_class_guard("hand", ["face", "hand"], weight) == (positive, "face")
+
+
+@pytest.mark.parametrize(
+    ("weight", "prompt"),
+    [
+        (1.0, "hand, detailed"), (1.2, "(hand:1.20), detailed"), (0.5, "(hand:0.50), detailed"),
+    ],
+)
+def test_the_class_guard_emphasis_of_the_tab_reaches_the_prompt(weight, prompt):
+    from adetailer.args import ADetailerArgs
+
+    args = ADetailerArgs(
+        ad_model="hands.pt", ad_class_guard=True, ad_class_guard_weight=weight
+    )
+    p2 = SimpleNamespace(prompt="detailed", negative_prompt="blurry")
+
+    _class_prompt_script()._apply_auto_class_guard(p2, args, _detections(["hand"]), 0, 1)
+
+    assert (p2.prompt, p2.negative_prompt) == (prompt, "blurry, face")
+
+
 def test_xyz_prompt_search_replace_writes_the_parameters_before_the_batch_starts():
     # The host sets p.batch_index only after the scripts' process() hook, and
     # the XYZ grid hands every cell a fresh copy of p. Reading the prompt for
@@ -11533,22 +11566,26 @@ def test_the_host_sampler_script_does_not_overwrite_the_detailer_steps_and_sampl
         assert i2i.scheduler == scheduler
 
 
+def _real_preserve_prompts():
+    from contextlib import contextmanager
+
+    helper = _SCRIPT_PATH.parents[1] / "aaaaaa" / "helper.py"
+    body = ast.parse("from __future__ import annotations").body
+    body += [
+        node for node in ast.parse(helper.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name == "preserve_prompts"
+    ]
+    namespace = {"contextmanager": contextmanager, "copy": copy}
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(helper), "exec"), namespace)
+    return namespace["preserve_prompts"]
+
+
 def test_restarting_the_other_scripts_keeps_the_images_template():
     # The copy of p that ADetailer runs the other scripts' process() on shared
     # p's parameters: Dynamic Prompts wrote its "Template" there again, from
     # the prompts it had already resolved, and the images kept that instead
     # of the wildcard template.
-    from contextlib import contextmanager
-
     from aaaaaa.p_method import need_call_postprocess, need_call_process
-
-    @contextmanager
-    def preserve_prompts(p):
-        saved = (list(p.all_prompts), list(p.all_negative_prompts))
-        try:
-            yield
-        finally:
-            p.all_prompts, p.all_negative_prompts = saved
 
     script = _load_script(
         methods={"postprocess_image"},
@@ -11559,7 +11596,7 @@ def test_restarting_the_other_scripts_keeps_the_images_template():
         need_call_postprocess=need_call_postprocess,
         need_call_process=need_call_process,
         Processed=lambda *_args: "dummy",
-        preserve_prompts=preserve_prompts,
+        preserve_prompts=_real_preserve_prompts(),
         CNHijackRestore=nullcontext,
         pause_total_tqdm=nullcontext,
         cn_allow_script_control=nullcontext,
@@ -11589,10 +11626,15 @@ def test_restarting_the_other_scripts_keeps_the_images_template():
         ))
         q.extra_generation_params["Template"] = q.all_prompts[0]
         q.extra_generation_params["Negative Template"] = q.all_negative_prompts[0]
+        # In place too: the copy of p shares its lists.
+        q.all_prompts[0] = q.all_negative_prompts[0] = "resolved"
         q.all_prompts = ["resolved"]
 
+    def postprocess(q, _processed):
+        q.all_prompts[0] = q.all_negative_prompts[0] = "cleared"
+
     runner = SimpleNamespace(
-        postprocess=lambda *_args: None, before_process=lambda *_args: None,
+        postprocess=postprocess, before_process=lambda *_args: None,
         process=process,
     )
     params = {
@@ -11613,6 +11655,7 @@ def test_restarting_the_other_scripts_keeps_the_images_template():
     # The scripts still ran, on parameters of their own that hold p's.
     assert seen == [(False, hires_prompt)]
     assert p.all_prompts == ["a photo of a face, blue eyes"]
+    assert p.all_negative_prompts == ["lowres"]
 
 
 def test_standalone_run_says_how_many_regions_failed_with_a_nan_error(tmp_path):
@@ -11894,17 +11937,7 @@ def test_restarting_the_other_scripts_adds_no_second_controlnet_preview(forge):
     # p.extra_result_images in process(). The copy of p that ADetailer re-arms
     # the scripts on shared that list, so each batch added one more preview
     # to the gallery and the API images. AUTOMATIC1111's p has no such list.
-    from contextlib import contextmanager
-
     from aaaaaa.p_method import need_call_postprocess, need_call_process
-
-    @contextmanager
-    def preserve_prompts(p):
-        saved = (list(p.all_prompts), list(p.all_negative_prompts))
-        try:
-            yield
-        finally:
-            p.all_prompts, p.all_negative_prompts = saved
 
     script = _load_script(
         methods={"postprocess_image"},
@@ -11915,7 +11948,7 @@ def test_restarting_the_other_scripts_adds_no_second_controlnet_preview(forge):
         need_call_postprocess=need_call_postprocess,
         need_call_process=need_call_process,
         Processed=lambda *_args: "dummy",
-        preserve_prompts=preserve_prompts,
+        preserve_prompts=_real_preserve_prompts(),
         CNHijackRestore=nullcontext,
         pause_total_tqdm=nullcontext,
         cn_allow_script_control=nullcontext,
@@ -11967,9 +12000,15 @@ def test_skip_img2img_saves_the_intermediate_step_images(skip):
     # file. Only -ad-before is left out there: it would be the init image.
     script = _manual_mode_script({"ad_manual_mode": False})
     saved = []
-    script.save_image = lambda _p, _image, *, condition, suffix: saved.append(
-        (condition, suffix)
+    script.save_image = lambda _p, image, *, condition, suffix: saved.append(
+        (condition, suffix, image.getpixel((0, 0)))
     )
+
+    def inpaint(_p, pp, _args, n=0):  # noqa: ARG001
+        pp.image = Image.new("RGB", pp.image.size, "red")
+        return True
+
+    script._postprocess_image_inner = inpaint
     p = SimpleNamespace(
         init_images=[Image.new("RGB", (1024, 768))], width=1024, height=768,
         steps=30, sampler_name="DPM++ 2M", extra_generation_params={},
@@ -11979,9 +12018,10 @@ def test_skip_img2img_saves_the_intermediate_step_images(skip):
     pp = SimpleNamespace(image=Image.new("RGB", (p.width, p.height)))
     script.postprocess_image(p, pp, True, skip, {})
 
-    expected = [("ad_save_intermediate_steps", "-ad-step-1")]
+    # -ad-before is the image the detailer started from, not its result.
+    expected = [("ad_save_intermediate_steps", "-ad-step-1", (255, 0, 0))]
     if not skip:
-        expected.append(("ad_save_images_before", "-ad-before"))
+        expected.append(("ad_save_images_before", "-ad-before", (0, 0, 0)))
     assert saved == expected
 
 
@@ -12010,6 +12050,52 @@ def test_skip_img2img_saves_the_step_image_of_each_sequential_class_pass():
     assert [s for c, s in saved if c == "ad_save_previews"] == [
         "-ad-preview-1-1-face", "-ad-preview-1-2-hand",
     ]
+
+
+def test_a_pass_loads_the_detector_with_the_safe_unpickle_check_off():
+    # AUTOMATIC1111 refuses the .pt otherwise, for its class names too.
+    from contextlib import contextmanager
+
+    active, seen = [], []
+
+    @contextmanager
+    def allowed():
+        active.append(True)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def loads(what, answer):
+        def load(*_args, **_kwargs):
+            seen.append((what, bool(active)))
+            return answer
+        return load
+
+    state = SimpleNamespace(
+        interrupted=False, skipped=False, job_count=0,
+        assign_current_image=lambda _image: None,
+    )
+    result = Image.new("RGB", (8, 8), "red")
+    run, _pp, before = _detailer(
+        state, lambda _p: SimpleNamespace(images=[result]), n_masks=1,
+        get_model_class_names=loads("names", ["face", "hand"]),
+        resolve_class_ids=loads("ids", [0]),
+    )
+    run.script._postprocess_image_inner.__func__.__globals__.update(
+        disable_safe_unpickle=allowed,
+        ultralytics_predict=loads("detection", SimpleNamespace(preview=before)),
+    )
+
+    assert run() is True
+    assert seen == [("detection", True)]
+    seen.clear()
+    assert run(classes="face,hand", sequential=True) is True
+    assert seen == [
+        ("names", True), ("ids", True), ("ids", True),
+        ("detection", True), ("detection", True),
+    ]
+    assert active == []
 
 
 @pytest.mark.parametrize(
@@ -13887,6 +13973,43 @@ def test_an_api_request_without_a_controlnet_preprocessor_gets_the_default(tab, 
 
     assert [c["module"] for c in calls] == [expected, expected]
     assert calls[0]["model"] == "control_openpose"
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_the_first_pass_starts_controlnet_and_gives_it_the_tabs_sliders(installed):
+    from adetailer.args import ADetailerArgs
+
+    started, calls = [], []
+
+    class ControlNetExt:
+        cn_available = False
+
+        def init_controlnet(self):
+            started.append(True)
+            self.cn_available = True
+
+        def update_scripts_args(self, _p, **kwargs):
+            calls.append(kwargs)
+
+    script = _load_script(
+        methods={"init_controlnet_ext", "update_controlnet_args"},
+        ControlNetExt=ControlNetExt, controlnet_exists=installed,
+    ).AfterDetailerScript()
+    script.controlnet_ext = None
+    args = ADetailerArgs(
+        ad_model="face_yolov8n.pt", ad_controlnet_model="control_openpose",
+        ad_controlnet_module="openpose_face", ad_controlnet_weight=0.6,
+        ad_controlnet_guidance_start=0.1, ad_controlnet_guidance_end=0.8,
+    )
+
+    for _region in range(2):
+        script.update_controlnet_args(SimpleNamespace(), args)
+
+    assert started == [True] * installed
+    assert calls == [{
+        "model": "control_openpose", "module": "openpose_face", "weight": 0.6,
+        "guidance_start": 0.1, "guidance_end": 0.8,
+    }] * (2 * installed)
 
 
 _INSTALLED = {"face_yolov8n.pt": "face_yolov8n.pt", "hand_yolov8n.pt": "hand_yolov8n.pt"}
@@ -16020,7 +16143,9 @@ def test_standalone_files_are_named_with_the_completed_shell(tmp_path):
     assert vars(shell) == before
 
 
-def _saved_step_image(tmp_path, chosen="", dirs=False, pattern="[date]", dirname="2026-01-02"):
+def _saved_step_image(
+    tmp_path, chosen="", dirs=False, pattern="[date]", dirname="2026-01-02", **extra
+):
     """What save_image hands to the WebUI for the 2nd image of a batch."""
     calls, asked = [], []
 
@@ -16038,7 +16163,7 @@ def _saved_step_image(tmp_path, chosen="", dirs=False, pattern="[date]", dirname
         methods={"save_image"}, get_i=lambda _p: 1,
         opts=SimpleNamespace(
             data={"ad_save_previews": True, "ad_save_images_dir": chosen},
-            samples_format="png", save_to_dirs=dirs, directories_filename_pattern=pattern,
+            samples_format="jpg", save_to_dirs=dirs, directories_filename_pattern=pattern,
         ),
         images=SimpleNamespace(
             save_image=lambda **kwargs: calls.append(kwargs), FilenameGenerator=FilenameGenerator
@@ -16051,14 +16176,21 @@ def _saved_step_image(tmp_path, chosen="", dirs=False, pattern="[date]", dirname
         all_prompts=["first", "second"], prompt="first", outpath_samples=str(tmp_path / "out")
     )
     script.save_image(
-        p, Image.new("RGB", (4, 4)), condition="ad_save_previews", suffix="-ad-preview-1"
+        p, Image.new("RGB", (4, 4)), condition="ad_save_previews", suffix="-ad-preview-1",
+        **extra,
     )
     (call,) = calls
     # The WebUI must not add its own date folder, and names the file with the
     # prompt and the seed of this image of the batch.
     assert (call["save_to_dirs"], call["prompt"], call["seed"]) == (False, "second", 7)
+    # With its parameters, in the WebUI's format unless another one is asked.
+    assert (call["info"], call["extension"]) == ("info", extra.get("extension", "jpg"))
     assert asked == ([(7, "second", ""), pattern or "[prompt_words]"] if dirs else [])
     return Path(call["path"])
+
+
+def test_a_mask_is_saved_as_png_whatever_the_webui_format_is(tmp_path):
+    _saved_step_image(tmp_path, extension="png")
 
 
 @pytest.mark.parametrize("dirs", [False, True])
@@ -25745,7 +25877,7 @@ def test_anima_reference_is_off_when_the_pass_loads_another_model():
     assert data["anima_do_reference"] is True
 
 
-def _fix_p2_runtime(modules, opts_data=None, shared_data=None):
+def _fix_p2_runtime(modules, opts_data=None, shared_data=None, get_i=lambda _p: 0):
     from adetailer.args import InpaintBBoxMatchMode
     from adetailer.opts import dynamic_denoise_strength, optimal_crop_size
 
@@ -25757,7 +25889,7 @@ def _fix_p2_runtime(modules, opts_data=None, shared_data=None):
         opts=SimpleNamespace(data=opts_data or {}),
         shared=SimpleNamespace(opts=SimpleNamespace(data=shared_data or {}), sd_model=None),
         modules=modules,
-        get_i=lambda _p: 0,
+        get_i=get_i,
         InpaintBBoxMatchMode=InpaintBBoxMatchMode,
         dynamic_denoise_strength=dynamic_denoise_strength,
         optimal_crop_size=optimal_crop_size,
@@ -25798,6 +25930,49 @@ def test_fix_p2_gives_each_region_its_seed_and_an_empty_prompt_cache(same_seed, 
         assert filled == ["the prompt before", "its conditioning"]
 
     assert given == seeds
+
+
+@pytest.mark.parametrize(
+    ("iteration", "batch_index", "seeds", "subseeds", "expected"),
+    [
+        (0, 0, [10, 11, 12], [20, 21, 22], (10, 20)),
+        (0, 1, [10, 11, 12], [20, 21, 22], (11, 21)),
+        (1, 0, [10, 11, 12], [20, 21, 22], (12, 22)),
+        # With a Variation strength only the subseed changes.
+        (1, 0, [10, 10, 10], [20, 21, 22], (10, 22)),
+        # More images than seeds: they start again from the first one.
+        (2, 0, [10, 11, 12], [20, 21, 22], (11, 21)),
+        # A host that fills no list: the seed of the job.
+        (0, 1, [], [], (1, 2)),
+        (0, 1, None, None, (1, 2)),
+    ],
+)
+def test_fix_p2_gives_each_image_of_a_batch_its_own_seed(
+    iteration, batch_index, seeds, subseeds, expected
+):
+    from aaaaaa.p_method import get_i
+    from adetailer.args import ADetailerArgs
+
+    script = _fix_p2_runtime(None, get_i=get_i).AfterDetailerScript()
+    p2 = SimpleNamespace(
+        width=512, height=512, denoising_strength=0.4, override_settings={}, sd_model=None,
+    )
+    outer = SimpleNamespace(
+        iteration=iteration, batch_size=2, batch_index=batch_index,
+        seed=1, subseed=2, all_seeds=seeds, all_subseeds=subseeds,
+    )
+
+    given = []
+    for j in range(2):
+        script.fix_p2(
+            outer, p2, SimpleNamespace(image=Image.new("RGB", (512, 512))),
+            ADetailerArgs(ad_model="face_yolov8n.pt"),
+            SimpleNamespace(bboxes=[[0, 0, 100, 100], [200, 0, 300, 100]]), j,
+        )
+        given.append((p2.seed, p2.subseed))
+
+    seed, subseed = expected
+    assert given == [(seed, subseed), (seed + 1, subseed + 1)]
 
 
 @pytest.mark.parametrize(

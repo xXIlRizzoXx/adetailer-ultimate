@@ -57,6 +57,19 @@ def test_dilate_positive_value():
     assert np.array_equal(np.array(result), expect)
 
 
+def test_erode_negative_value():
+    img = Image.new("L", (10, 10), color="black")
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((3, 3, 7, 7), fill="white")
+
+    result = dilate_erode(img, -3)
+
+    assert isinstance(result, Image.Image)
+    expect = np.zeros((10, 10), dtype=np.uint8)
+    expect[4:7, 4:7] = 255
+    assert np.array_equal(np.array(result), expect)
+
+
 def test_offset():
     img = Image.new("L", (10, 10), color="black")
     draw = ImageDraw.Draw(img)
@@ -131,6 +144,26 @@ def test_offset_drops_all_off_canvas_masks(shift):
     mask = Image.new("L", (10, 10), 255)
 
     assert mask_preprocess([mask], **shift) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("merge_invert", "boxes", "groups"),
+    [
+        ("None", [(3, 3, 9, 9), (23, 23, 33, 33)], [[0], [2]]),
+        ("Merge", [(3, 3, 33, 33)], [[0, 2]]),
+    ],
+)
+def test_erosion_drops_a_small_mask_and_keeps_the_source_indices(merge_invert, boxes, groups):
+    masks = [Image.new("L", (40, 40), 0) for _ in range(3)]
+    for mask, box in zip(masks, [(2, 2, 9, 9), (15, 15, 16, 16), (22, 22, 33, 33)]):
+        ImageDraw.Draw(mask).rectangle(box, fill=255)
+
+    processed, kept = mask_preprocess(masks, kernel=-3, merge_invert=merge_invert)
+
+    assert [mask.getbbox() for mask in processed] == boxes
+    assert kept == groups
+    # Nothing is left of the small one on its own.
+    assert mask_preprocess([masks[1]], kernel=-3, merge_invert=merge_invert) == ([], [])
 
 
 def _box_mask(box):

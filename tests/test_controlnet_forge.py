@@ -129,6 +129,17 @@ def _load_backend(monkeypatch, unit_class):
     return loaded["controlnet_ext_forge"]
 
 
+def test_forge_lists_only_the_controlnet_models_the_panel_can_use(monkeypatch):
+    backend = _load_backend(monkeypatch, _Gradio4Unit)
+    backend.global_state.get_all_controlnet_names = lambda: [
+        "None", "Control_V11p_sd15_OpenPose", "ip-adapter_sd15", "control_v11f1e_sd15_tile",
+    ]
+
+    assert backend.get_cn_models() == [
+        "Control_V11p_sd15_OpenPose", "control_v11f1e_sd15_tile",
+    ]
+
+
 def _unit(monkeypatch, unit_class):
     backend = _load_backend(monkeypatch, unit_class)
     ext = backend.ControlNetExt()

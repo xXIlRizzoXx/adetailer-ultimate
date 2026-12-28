@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import os
 import threading
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -244,3 +246,85 @@ def test_pause_total_tqdm_puts_the_webui_upscaler_back_after_the_pass(default, s
         # Between passes, the WebUI's own value is back.
         assert data[key] == ("Lanczos" if saved else default)
     assert data == ({"multiple_tqdm": True, key: "Lanczos"} if saved else {"multiple_tqdm": True})
+
+
+def _helper_function(name: str, **host):
+    body = ast.parse("from __future__ import annotations").body
+    body += [
+        node
+        for node in ast.parse(_HELPER_PATH.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    ]
+    namespace = {
+        "contextmanager": contextmanager, "copy": copy, "os": os, "patch": patch, **host
+    }
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(_HELPER_PATH), "exec"), namespace)
+    return namespace[name]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("variable", [None, "0"])
+@pytest.mark.parametrize(
+    "attributes",
+    [{}, {"disable_safe_unpickle": False}, {"disable_safe_unpickle": True}],
+    ids=["host without the option", "off", "on"],
+)
+def test_detectors_load_with_the_safe_unpickle_check_off(
+    monkeypatch, attributes, variable, fails
+):
+    # AUTOMATIC1111 refuses a YOLO .pt unless the option is on while it loads.
+    # Afterwards the option and the PyTorch variable are as before, also
+    # after an error.
+    name = "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"
+    if variable is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, variable)
+    cmd_opts = SimpleNamespace(**attributes)
+    allowed = _helper_function("disable_safe_unpickle", cmd_opts=cmd_opts)
+
+    with pytest.raises(RuntimeError) if fails else nullcontext(), allowed():
+        assert cmd_opts.disable_safe_unpickle is True
+        assert os.environ[name] == "1"
+        if fails:
+            msg = "simulated load failure"
+            raise RuntimeError(msg)
+
+    assert vars(cmd_opts) == attributes
+    assert os.environ.get(name) == variable
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("in_place", [False, True])
+def test_preserve_prompts_puts_the_prompts_of_the_job_back(in_place, fails):
+    # The other scripts get copy(p): a list they change in place is p's own.
+    p = SimpleNamespace(
+        all_prompts=["a face", "a hand"], all_negative_prompts=["blurry", "lowres"]
+    )
+    preserve = _helper_function("preserve_prompts")
+
+    with pytest.raises(RuntimeError) if fails else nullcontext(), preserve(p):
+        if in_place:
+            given = copy(p)
+            given.all_prompts[1] = given.all_negative_prompts[1] = "changed"
+        else:
+            p.all_prompts, p.all_negative_prompts = ["changed"], ["changed"]
+        if fails:
+            msg = "simulated script failure"
+            raise RuntimeError(msg)
+
+    assert p.all_prompts == ["a face", "a hand"]
+    assert p.all_negative_prompts == ["blurry", "lowres"]
+
+
+def test_copy_extra_params_leaves_out_only_the_callables():
+    # AUTOMATIC1111 keeps "Hires prompt" as a function that reads txt2img
+    # fields: the pass, an img2img job, must not get it.
+    params = {"Hires prompt": lambda _params: "a face", "Hires upscale": 2, "Empty": None}
+    before = dict(params)
+
+    copied = _helper_function("copy_extra_params")(params)
+
+    assert copied == {"Hires upscale": 2, "Empty": None}
+    copied["ADetailer model"] = "face_yolov8n.pt"
+    assert params == before

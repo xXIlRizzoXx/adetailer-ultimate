@@ -299,7 +299,7 @@ def _registered_options(ui, **host):
         gr=gr,
         ADETAILER="ADetailer",
         OptionDiv=None,
-        SCRIPT_DEFAULT="",
+        SCRIPT_DEFAULT="the default scripts",
         BBOX_SORTBY=["None"],
         BBOX_SORTBY_MORE=["Off"],
         INPAINT_BBOX_MATCH_MODES=["Off"],
@@ -341,6 +341,76 @@ def test_folder_options_follow_the_webui_hide_dirs(ui, key, visible):
 @pytest.mark.parametrize("key", ["ad_extra_models_dir", "ad_save_images_dir"])
 def test_folder_options_register_on_a_host_without_hide_dirs(ui, key):
     assert _registered_options(ui)[key].component_args == {}
+
+
+# Settings > ADetailer: the names saved in the user's config.json and the values
+# a new user starts from. A renamed option would lose the saved choice.
+_OPTION_DEFAULTS = {
+    "ad_max_models": 4,
+    "ad_show_guide_tab": False,
+    "ad_verbose_log": False,
+    "ad_extra_models_dir": "",
+    "ad_save_images_dir": "",
+    "ad_save_previews": False,
+    "ad_gallery_previews": False,
+    "ad_hide_live_preview_boxes": False,
+    "ad_save_inpaint_masks": False,
+    "ad_match_region_colors": False,
+    "ad_region_opacity": 100,
+    "ad_save_images_before": False,
+    "ad_save_intermediate_steps": False,
+    "ad_manual_mode": False,
+    "ad_apply_prompt_from_image": False,
+    "ad_apply_keep_transparency": False,
+    "ad_only_selected_scripts": True,
+    "ad_script_names": "the default scripts",  # adetailer.args.SCRIPT_DEFAULT
+    "ad_bbox_sortby": "None",
+    "ad_bbox_sortby_more": "Off",
+    "ad_drop_overlapping_detections": 0.0,
+    "ad_same_seed_for_each_tab": False,
+    "ad_dynamic_denoise_power": 0,
+    "ad_match_inpaint_bbox_size": "Off",
+    "ad_max_inpaint_side": 0,
+    "ad_crop_upscaler": "Use the WebUI's img2img upscaler",
+    "ad_hires_checkpoint": False,
+    "ad_remember_last_settings": True,
+    "ad_enable_at_startup": "Off",
+}
+
+
+def test_every_option_keeps_its_name_and_its_default(ui):
+    options = _registered_options(ui)
+    del options["ad_reset_button"]  # a button, saved nowhere
+
+    defaults = {name: info.default for name, info in options.items()}
+    assert defaults == _OPTION_DEFAULTS
+    # 0 == False: a checkbox and a slider keep their own kind of value.
+    assert {name: type(value) for name, value in defaults.items()} == {
+        name: type(value) for name, value in _OPTION_DEFAULTS.items()
+    }
+
+
+def test_every_option_the_code_reads_is_registered(ui):
+    read = set()
+    for path in [
+        _SCRIPT_PATH, *(_ROOT / "aaaaaa").glob("*.py"), *(_ROOT / "adetailer").glob("*.py"),
+        *(_ROOT / "controlnet_ext").glob("*.py"),
+    ]:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            name = None
+            if (
+                isinstance(node, ast.Call) and node.args
+                and getattr(node.func, "attr", "") == "get"
+                and "opts" in ast.unparse(node.func)
+            ):
+                name = getattr(node.args[0], "value", None)
+            elif isinstance(node, ast.keyword) and node.arg == "condition":  # save_image
+                name = getattr(node.value, "value", None)
+            if str(name).startswith("ad_"):
+                read.add(name)
+
+    assert {"ad_max_models", "ad_remember_last_settings", "ad_save_images_before"} <= read
+    assert read <= set(_registered_options(ui))
 
 
 def _on_ui_tabs(data, apply):

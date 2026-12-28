@@ -9,7 +9,7 @@ import json
 import sys
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Event, Lock
 from types import ModuleType, SimpleNamespace
@@ -888,6 +888,32 @@ def test_preview_detects_on_the_device_generation_uses(
     )
 
     assert devices == [device] * (2 if combine else 1)
+
+
+def test_preview_loads_the_detector_with_the_safe_unpickle_check_off(host, monkeypatch):
+    active, seen = [], []
+
+    @contextmanager
+    def allowed():
+        active.append(True)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def predict(_path, **_kwargs):
+        seen.append(bool(active))
+        return SimpleNamespace(bboxes=[], confidences=[], masks=[], preview=None)
+
+    callback = _wired_preview(monkeypatch, predict)
+    sys.modules["aaaaaa.helper"].disable_safe_unpickle = allowed
+    callback(
+        Image.new("RGB", (8, 8), "white"), True,
+        "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert seen == [True, True]
+    assert active == []
 
 
 @pytest.mark.parametrize("excluding", [False, True])
