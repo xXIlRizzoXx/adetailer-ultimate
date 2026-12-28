@@ -7650,6 +7650,7 @@ def test_the_docs_say_a_controlnet_tab_runs_only_controlnet_on_forge():
     for line in readme.splitlines():
         if "Advanced Model Sampling" in line and "always run" in line:
             assert "ControlNet model" in line, line[:80]
+            assert "Run ADetailer on an image" in line, line[:80]
     known = _readme_section("### Known issues", "More symptoms")
     changelog = _public_docs()["CHANGELOG.md"]
     stable = changelog[: changelog.index("## v26.2.0+plus.9.beta.3")]
@@ -26260,6 +26261,10 @@ def test_docs_say_that_a_whole_picture_goes_to_16_and_back():
         for fact in (
             "a tab with its own checkpoint, VAE or modules",
             "SD 1.5, SDXL or Flux", "outside the mask stays as it was",
+            # Not always: test_the_picture_outside_the_mask_follows_the_overlay_setting.
+            '"Overlay original for inpaint" on',
+            '"For inpainting, overlay the resulting image back onto the original image"',
+            'unless "Use separate width/height" gives the picture another size',
         ):
             assert fact in entry, (doc, fact)
         assert re.search(r"goes back to (its size|the size that the pass)", entry), doc
@@ -27195,6 +27200,11 @@ def test_run_on_an_image_runs_no_script_of_other_extensions(tmp_path, only_selec
         SimpleNamespace(filename=f"extensions/words/scripts/{name}.py")
         for name in ("dynamic_prompting", "wildcards", "negpip")
     ]
+    # The WebUI's own, which every other pass runs whatever the setting says.
+    drawing += [
+        SimpleNamespace(filename=f"extensions-builtin/words/scripts/{name}.py")
+        for name in ("soft_inpainting", "hypertile_script", "advanced_model_sampling_script")
+    ]
     generation = _txt2img_p(
         scripts=SimpleNamespace(alwayson_scripts=drawing, callback_map={}), script_args=[]
     )
@@ -27215,6 +27225,8 @@ def test_the_readme_says_run_on_an_image_runs_no_script_of_other_extensions():
         "`{green|blue}`",
         "`__eyecolor__`",
         "reaches the model as written",
+        # The ones that come with the WebUI are no exception.
+        "HyperTile", "Soft Inpainting", "Advanced Model Sampling", "v-prediction or flow",
         # What to do, and the script that does run.
         'use img2img with "Skip img2img"',
         "ControlNet model",
@@ -27228,6 +27240,9 @@ def test_the_readme_says_run_on_an_image_runs_no_script_of_other_extensions():
     )
     setting = _doc_line("README.md", "| Script names to apply to ADetailer (separated by comma) |")
     assert 'Not in "Run ADetailer on an image" and its folder batch' in setting
+    assert link in setting
+    setting = _doc_line("README.md", "| Apply only selected scripts to ADetailer |")
+    assert 'In "Run ADetailer on an image" and its folder batch' in setting
     assert link in setting
     faq = _readme_section("### Can the ADetailer prompt keep what a wildcard picked", "\n### ")
     assert '"Run ADetailer on an image" and its folder batch draw no wildcard' in faq
@@ -27624,3 +27639,140 @@ def test_dynamic_denoise_looks_at_the_box_of_its_own_region(j, side):
     )
 
     assert p2.denoising_strength == pytest.approx(0.4 * (1 - (side / 1000) ** 2) ** 2)
+
+
+# Debugging round 4 of plus.11: what the documents said without its exceptions.
+
+
+@pytest.mark.parametrize(
+    ("k", "method", "more", "order"),
+    [
+        (0, "Area", "Off", ["eyes", "mouth", "nose", "face"]),
+        # Also with a number that keeps them all.
+        (4, "Area", "Off", ["face", "mouth", "nose", "eyes"]),
+        (2, "Area", "Off", ["face", "mouth"]),
+        (4, "Confidence", "Off", ["eyes", "mouth", "nose", "face"]),
+        # Equal scores: the same order as None.
+        (0, "Area", "Confidence (high to low)", ["eyes", "mouth", "nose", "face"]),
+        (4, "Area", "Confidence (high to low)", ["face", "mouth", "nose", "eyes"]),
+    ],
+)
+def test_mask_only_the_top_k_sets_the_order_when_nothing_else_does(k, method, more, order):
+    # The behaviour is an old one, and changing it would change the pictures of
+    # who uses it: the README's lines checked by the next test describe it.
+    from adetailer.args import ADetailerArgs
+    from adetailer.common import PredictOutput
+
+    boxes = {
+        "eyes": [40, 40, 60, 50], "mouth": [30, 70, 70, 90],
+        "nose": [40, 50, 60, 70], "face": [10, 10, 100, 110],
+    }
+    masks = []
+    for box in boxes.values():
+        mask = Image.new("L", (128, 128), 0)
+        mask.paste(255, tuple(box))
+        masks.append(mask)
+    pred = PredictOutput(
+        bboxes=list(boxes.values()), masks=masks, confidences=[1.0] * 4,
+        preview=Image.new("RGB", (128, 128)), class_names=list(boxes),
+    )
+    script = _class_prompt_script(
+        {"ad_bbox_sortby": "None", "ad_bbox_sortby_more": more}
+    )
+    args = ADetailerArgs(
+        ad_model="mediapipe_face_features", ad_mask_k=k, ad_mask_filter_method=method
+    )
+    script.pred_preprocessing(SimpleNamespace(), pred, args)
+    assert pred.class_names == order
+
+
+def test_the_readme_says_that_mask_only_the_top_k_sets_the_order():
+    # It said that None is always the detector's own order, and that the face
+    # oval of mediapipe_face_features then comes last.
+    sort = _doc_line("README.md", "| Sort bounding boxes by |")
+    assert (
+        'None (the detector\'s own order or, with "Mask only the top k" above 0, the order '
+        "of that filter: largest or most confident first)"
+    ) in sort
+    more = _doc_line("README.md", "| More sort orders (overrides Sort bounding boxes by)")
+    assert 'equal scores keep the order that None gives in "Sort bounding boxes by"' in more
+    top_k = _doc_line("README.md", "| Mask only the top k (0 to disable) |")
+    for words in (
+        "also when k is enough to keep them all", '"Sort bounding boxes by" on None',
+        '"More sort orders" on Off', "`[SEP]` parts follow",
+    ):
+        assert words in top_k, words
+    oval = _doc_line("README.md", "the whole face oval is redrawn too")
+    for words in (
+        '"Mask only the top k" at 0', "on Area (the default)",
+        "each oval comes before its own parts", "on Confidence",
+    ):
+        assert words in oval, words
+
+
+def test_the_docs_say_when_automatic1111_asks_to_finish_the_image():
+    # AUTOMATIC1111 asks only with state.job_count above 1, and it starts at
+    # Batch count: with one image and no hires fix, a click during the main
+    # image stops at once, while the README promised the image with its
+    # detailing. ADetailer adds its regions to that count when it starts.
+    source = _SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "state.job_count = max(state.job_count, 0) + steps" in source
+
+    for doc, words in (
+        ("README.md", '("Generation will stop after finishing this image, click again'),
+        ("CHANGELOG.md", '- **Interrupt with "stop after the current image" finishes'),
+    ):
+        entry = _doc_line(doc, words)
+        for fact in ("Batch count 2 or more", "hires fix", "a grid", "stops at once"):
+            assert fact in entry, (doc, fact)
+        assert "With a single image and no hires fix, a click during the main image" in entry
+    short = _doc_line("README.md", "**Interrupt and Skip behave predictably**")
+    assert "a single image without hires fix" in short
+    assert "(#process-classes-sequentially)" in short
+    # In plus.10 the first click rolls the tab back too.
+    steps = _doc_line("README.md", "during a sequential tab, the step files")
+    assert "the second click on Interrupt after plus.10 *(in development" in steps
+    assert "up to plus.10 the first click is enough" in steps
+
+
+@pytest.mark.parametrize(
+    ("sidecar", "listed"),
+    [
+        # The last classes left out: nothing tells, without opening the detector.
+        ({"0": "face", "1": "hand"}, ["face", "hand"]),
+        ({"names": {"0": "face", "1": "hand"}}, ["face", "hand"]),
+        (["face"], ["face"]),
+        # The gap in the middle is seen.
+        ({"0": "face", "2": "eyes"}, None),
+        (["face", None, "eyes"], None),
+        ({"1": "face", "2": "hand"}, None),
+    ],
+)
+def test_the_docs_say_which_incomplete_names_file_is_used(
+    tmp_path, monkeypatch, capsys, sidecar, listed
+):
+    # The README said that a file with a missing number is not used, and that
+    # the console says so.
+    import json
+
+    from adetailer.classes import get_model_class_names
+
+    detector = ModuleType("ultralytics")
+    detector.YOLO = lambda _path: SimpleNamespace(names={0: "face", 1: "hand", 2: "eyes"})
+    monkeypatch.setitem(sys.modules, "ultralytics", detector)
+    model = tmp_path / "parts.pt"
+    model.write_bytes(b"x")
+    model.with_suffix(".names.json").write_text(json.dumps(sidecar), encoding="utf-8")
+    assert get_model_class_names(str(model)) == (listed or ["face", "hand", "eyes"])
+    assert ("is not used" in capsys.readouterr().out) is (listed is None)
+
+    rules = _readme_section("#### Custom class names via sidecar JSON", "\n#### ")
+    (rule,) = [line for line in rules.splitlines() if "leave none out" in line]
+    assert "a missing number or name is not used" not in rule
+    for words in ("skips a number", "does not start from 0", "`null`"):
+        assert words in rule
+    entry = _doc_line("CHANGELOG.md", "- **A `<model>.names.json` that leaves a class number out")
+    for text in (rule, entry):
+        assert "only the last classes" in text
+        assert "without a message" in text[text.index("only the last classes"):]
+        assert "not in the CLASSES list" in text
