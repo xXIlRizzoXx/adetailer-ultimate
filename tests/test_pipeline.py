@@ -532,9 +532,9 @@ def _detailer(state, process_images, n_masks, **host_globals):
 class _StopHost:
     """A WebUI's Interrupt button and its process_images(p2), as both hosts
     write them: the first click only asks to stop after the image, the second
-    one interrupts, and the batch loop reads the request before it samples.
-    ``click(n, step)`` is called at each step of pass ``n`` (from 1): "init",
-    "init end", "load" and "sample"."""
+    one interrupts, and the batch loop reads the request before it samples,
+    after it takes a Skip back. ``click(n, step)`` is called at each step of
+    pass ``n`` (from 1): "model", "init", "init end", "load" and "sample"."""
 
     def __init__(self, click=lambda _n, _step: None, *, fails=()):
         self.state = SimpleNamespace(
@@ -570,9 +570,11 @@ class _StopHost:
 
     def process_images(self, p2):
         self.passes.append(dict(vars(p2)))
+        self.click(len(self.passes), "model")
         p2.init()
         self.click(len(self.passes), "init end")
-        if self.state.interrupted or self.state.stopping_generation:
+        self.state.skipped = False
+        if self.state.interrupted or getattr(self.state, "stopping_generation", False):
             return SimpleNamespace(images=[])
         self.click(len(self.passes), "load")
         p2.sample()
@@ -767,6 +769,12 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         functions = {*functions, "_own_checkpoint", "_hires_checkpoint", "_hires_modules"}
     if "get_i2i_p" in methods:
         functions = {*functions, "_own_checkpoint"}
+    # And the hook of the gallery's hires button, which asks for the main model.
+    if "before_process" in methods:
+        functions = {
+            *functions, "_hires_button_runs_main", "_forge_other_model_pending",
+            *({"_hires_modules"} - set(host_globals)),
+        }
     # And the scripts of the pass, with Forge Neo's LoRA Control.
     if "script_filter" in methods:
         functions = {*functions, "_is_lora_control"}
@@ -26731,7 +26739,7 @@ def _text_encoders(monkeypatch, tmp_path, module_list):
     monkeypatch.setitem(sys.modules, "modules_forge", forge)
     monkeypatch.setitem(sys.modules, "modules_forge.main_entry", entry)
     return _load_script(
-        functions={"_get_forge_text_encoders"},
+        functions={"_get_forge_text_encoders", "_main_file_folder"},
         paths=SimpleNamespace(models_path=str(tmp_path)),
     )._get_forge_text_encoders()
 
@@ -27076,3 +27084,345 @@ def test_the_readme_does_not_give_the_stable_release_what_comes_after_it():
         assert "in development" in intro
         assert "not released yet" in intro
         assert "none right now" not in intro
+
+
+# Debugging round 4 of plus.11: the main model behind the gallery's hires
+# button, "None" as the VAE, Skip while the model loads, the text encoder list,
+# and the values of a tab that nothing looked at.
+
+
+def _hires_button(  # noqa: PLR0913
+    *, hires=None, hires_modules=None, overrides=None, loaded="tab", host="forge",
+    **extra,
+):
+    """before_process() of the script for the hires button of the gallery, with
+    ``loaded`` as the model in memory: (the script, p, the models loaded by the
+    hook). ``host``: "forge", "old" (Forge without forge_model_reload) or
+    "a1111"."""
+    main, tab, other = (SimpleNamespace(name=name) for name in ("main", "tab", "other"))
+    infos = {"main": main, "main [abc]": main, "tab": tab, "other": other}
+    params = {"checkpoint_info": main, "additional_modules": ["/m/VAE/a"]}
+    data = SimpleNamespace(
+        forge_loading_parameters=params,
+        forge_hash=str({**params, "checkpoint_info": infos[loaded]}) if loaded else "",
+    )
+    loads = []
+
+    def forge_model_reload():
+        if data.forge_hash != str(params):
+            data.forge_hash = str(params)
+            loads.append(params["checkpoint_info"].name)
+
+    sd_models = SimpleNamespace(
+        model_data=data, checkpoint_aliases=infos, get_closet_checkpoint_match=infos.get,
+        forge_model_reload=forge_model_reload,
+    )
+    if host == "old":
+        del sd_models.forge_model_reload
+    if host == "a1111":
+        sd_models.model_data = SimpleNamespace(sd_model=object())
+    runtime = _load_script(
+        methods={"before_process"}, modules=SimpleNamespace(sd_models=sd_models),
+        opts=SimpleNamespace(forge_additional_modules=["/m/VAE/a"]),
+        _hires_modules=lambda _p: hires_modules,
+    )
+    p = SimpleNamespace(**{
+        "txt2img_upscale": True, "hr_checkpoint_name": hires,
+        "override_settings": {"save_images_before_highres_fix": False, **(overrides or {})},
+        **extra,
+    })
+    return runtime.AfterDetailerScript(), p, loads
+
+
+@pytest.mark.parametrize(
+    ("case", "loads"),
+    [
+        # The tab's own checkpoint is still the model loaded, and Forge Neo
+        # does not look at it for this button.
+        ({}, ["main"]),
+        ({"hires": "Use same checkpoint"}, ["main"]),
+        ({"hires": "main"}, ["main"]),
+        ({"hires": "main [abc]"}, ["main"]),
+        ({"hires": "main", "hires_modules": ["/m/VAE/a"]}, ["main"]),
+        # The WebUI loads what this one asks for by itself: not two models.
+        ({"hires": "other"}, []),
+        ({"hires": "gone"}, []),
+        ({"hires": "main", "hires_modules": []}, []),
+        # Applied by the WebUI only after this hook.
+        ({"overrides": {"sd_model_checkpoint": "other"}}, []),
+        ({"overrides": {"forge_additional_modules": []}}, []),
+        ({"overrides": {"forge_unet_storage_dtype": "Automatic"}}, []),
+        # Nothing to load again.
+        ({"loaded": "main"}, []),
+        ({"txt2img_upscale": False}, []),
+        # Other WebUIs.
+        ({"host": "old"}, []),
+        ({"host": "a1111"}, []),
+    ],
+)
+def test_the_hires_button_redraws_with_the_main_model_after_a_tab_checkpoint(case, loads):
+    script, p, loaded = _hires_button(**case)
+    script.before_process(p, True, False, {"ad_model": "None"})
+    assert loaded == loads
+
+
+def test_a_generation_never_loads_the_main_model_early():
+    # Without the attribute of the button; also Run on an image and img2img.
+    script, p, loaded = _hires_button()
+    del p.txt2img_upscale
+    script.before_process(p)
+    assert loaded == []
+
+
+def test_the_hires_button_does_not_load_the_main_model_again_after_its_image():
+    # postprocess_image() calls the hook again on a copy of p, with the model
+    # of the last pass loaded: the user would wait for nothing at every click.
+    script, p, loaded = _hires_button(loaded="main")
+    script.before_process(p)
+    after, copy_p, loaded = _hires_button()
+    vars(copy_p).update(vars(p))
+    after.before_process(copy_p)
+    assert loaded == []
+
+
+def _own_vae_override(vae, *, ticked=True, forge=False):
+    from adetailer.args import ADetailerArgs
+
+    data = {}
+    runtime = _load_script(
+        methods={"get_override_settings"},
+        shared=SimpleNamespace(opts=SimpleNamespace(data=data, data_labels={})),
+        opts=SimpleNamespace(data=data), _is_forge_modules=lambda: forge,
+        _forge_wanted_modules=lambda _args: None,
+    )
+    args = ADetailerArgs(ad_model="face_yolov8n.pt", ad_use_vae=ticked, ad_vae=vae)
+    return runtime.AfterDetailerScript().get_override_settings(None, args)
+
+
+@pytest.mark.parametrize(
+    ("vae", "override"),
+    [
+        # "SD VAE" of the WebUI has it too: the checkpoint's own VAE. The pass
+        # kept the main VAE file, with nothing said.
+        ("None", {"sd_vae": "None"}),
+        ("Automatic", {"sd_vae": "Automatic"}),
+        ("sharp.safetensors", {"sd_vae": "sharp.safetensors"}),
+        ("Use same VAE", {}), ("", {}), (None, {}),
+    ],
+)
+def test_a_tabs_own_vae_none_is_the_vae_of_the_checkpoint(vae, override):
+    assert _own_vae_override(vae) == override
+    # Not with "Use separate VAE" off, whatever the list shows.
+    assert _own_vae_override(vae, ticked=False) == {}
+    # Forge and Forge Neo have their own list of files.
+    assert _own_vae_override(vae, forge=True) == {}
+
+
+def test_a_vae_none_keeps_the_main_vae_on_forge(forge_runtime, capsys):
+    # Taking the file out would stop a checkpoint without a VAE inside, such
+    # as most Flux files, in tabs and presets saved with it: "Automatic" does.
+    runtime, base = forge_runtime
+    args = SimpleNamespace(
+        ad_use_text_encoder=False, ad_text_encoder=None, ad_use_vae=True, ad_vae="None",
+    )
+    assert runtime._forge_wanted_modules(args) is None
+    assert len(base) == 2
+    assert capsys.readouterr().err == ""
+    readme = _doc_line(
+        "README.md", 'On Forge and Forge Neo, "Use separate VAE" works too'
+    )
+    assert 'On AUTOMATIC1111 and reForge "None" is the VAE inside the checkpoint' in readme
+    assert '"None" keeps the main one there' in readme
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("stopping", [False, True, None])
+@pytest.mark.parametrize("when", ["model", "init", "load", "sample"])
+def test_a_skip_while_the_pass_starts_is_not_lost(when, stopping, n, sequential):
+    # Both hosts take Skip back once the model is loaded and init() has run:
+    # the pass went on, and so did the next files of a folder batch.
+    sampled = []
+
+    def click(*step):
+        if step == (n, when):
+            host.state.skipped = True
+        if step[1] == "sample":
+            sampled.append(host.state.skipped)
+
+    host = _StopHost(click)
+    if stopping is None:  # a WebUI without the "stop after this image" request
+        del host.state.stopping_generation
+    else:
+        host.state.stopping_generation = stopping
+    run, pp, before = host.detailer(n_masks=2)
+
+    assert run("face,hand" if sequential else "", sequential) is False
+    assert host.state.skipped is True
+    # Skip stays a skip: the next images of the job are still made.
+    assert host.state.interrupted is False
+    assert getattr(host.state, "stopping_generation", None) is stopping
+    assert len(host.passes) == n
+    # The sampler sees it at its first step: no time spent on the region.
+    assert sampled == [False] * (n - 1) + [True]
+    assert pp.image.tobytes() == before.tobytes()
+
+
+def test_a_skip_while_the_model_loads_survives_a_failure_before_the_sampling():
+    # A LoRA or a prompt that fails between init() and sample().
+    def click(_n, step):
+        if step == "model":
+            host.state.skipped = True
+        if step == "load":
+            raise RuntimeError("no such LoRA")
+
+    host = _StopHost(click)
+    run, pp, before = host.detailer(n_masks=2)
+    assert run() is False
+    assert host.state.skipped is True
+    assert len(host.passes) == 1
+    assert pp.image.tobytes() == before.tobytes()
+
+
+def test_a_skip_of_an_earlier_pass_does_not_come_back():
+    # p2 and its hooks serve every region: only a skip made now counts.
+    host = _StopHost()
+    runtime = _load_runtime(state=host.state)
+    p2 = host.i2i(Image.new("RGB", (8, 8)))
+    own = dict(vars(p2))
+    undo = runtime._finish_despite_stop(p2)
+    host.state.skipped = True
+    p2.init()
+    host.state.skipped = False
+    undo()
+    assert host.state.skipped is True
+    host.state.skipped = False
+    undo()
+    assert host.state.skipped is False
+    assert vars(p2) == own
+
+
+_TE_MODULES = {
+    "ae.safetensors": "/webui/models/VAE/ae.safetensors",
+    "t5.safetensors": r"D:\models\clip\t5.safetensors",
+    "clip_l.safetensors": "/webui/models/text_encoder/clip_l.safetensors",
+    "sharp.safetensors": "D:/models/other/sharp.safetensors",
+    "g.safetensors": "/models/TextEncoders/g.safetensors",
+}
+
+
+@pytest.mark.parametrize(
+    ("vaes", "listed"),
+    [
+        # From any folder of --text-encoder-dirs, such as ComfyUI's "clip".
+        (
+            {"ae.safetensors": "", "sharp.safetensors": ""},
+            ["t5.safetensors", "clip_l.safetensors", "g.safetensors"],
+        ),
+        # A VAE folder tells its files also when the WebUI's list does not.
+        (
+            {"sharp.safetensors": ""},
+            ["t5.safetensors", "clip_l.safetensors", "g.safetensors"],
+        ),
+        # Without the WebUI's list of VAEs, only the folders named text_encoder:
+        # a VAE must not come up as a text encoder.
+        (None, ["clip_l.safetensors"]),
+        (["ae.safetensors"], ["clip_l.safetensors"]),
+    ],
+)
+def test_text_encoders_from_a_folder_with_another_name_are_listed(
+    tmp_path, monkeypatch, vaes, listed
+):
+    sd_vae = ModuleType("modules.sd_vae")
+    if vaes is not None:
+        sd_vae.vae_dict = vaes
+    host = ModuleType("modules")
+    host.sd_vae = sd_vae
+    monkeypatch.setitem(sys.modules, "modules", host)
+    monkeypatch.setitem(sys.modules, "modules.sd_vae", sd_vae)
+    assert _text_encoders(monkeypatch, tmp_path, _TE_MODULES) == listed
+
+
+def test_the_main_text_encoder_picked_in_the_tab_is_not_loaded_twice(forge_runtime):
+    # In a folder with another name it stays in the pass anyway: twice in the
+    # list, it made the WebUI load the same model again.
+    runtime, base = forge_runtime
+    entry = sys.modules["modules_forge.main_entry"]
+    entry.module_list.update({"t5": "/x/clip/t5", "t5 b": "/x/clip/t5 b"})
+    base[0] = "/x/clip/t5"
+
+    def wanted(name):
+        return runtime._forge_wanted_modules(SimpleNamespace(
+            ad_use_text_encoder=True, ad_text_encoder=name, ad_use_vae=False, ad_vae=None,
+        ))
+
+    assert wanted("t5") is None
+    # Another one goes next to it, as the README says.
+    assert wanted("t5 b") == [*base, "/x/clip/t5 b"]
+    readme = _doc_line(
+        "README.md", "The text encoder option works on Forge and Forge Neo only"
+    )
+    assert "whatever the name of its folder" in readme
+    assert "stays next to the one you pick" in readme
+
+
+@pytest.mark.parametrize("ticked", [True, False])
+def test_every_value_of_the_tab_and_of_the_generation_reaches_the_pass(ticked):
+    # The other tests use the factory values: a fixed one in their place, and
+    # the slider did nothing, was seen by none.
+    from adetailer.args import ADetailerArgs
+
+    script = _i2i_script(methods={"get_initial_noise_multiplier"})
+    del script.get_initial_noise_multiplier  # the real one, not the stub
+    p = _txt2img_p()
+    vars(p).update(
+        styles=["soft"], tiling=True, subseed_strength=0.3,
+        seed_resize_from_h=640, seed_resize_from_w=448,
+    )
+    args = ADetailerArgs(
+        ad_model="face_yolov8n.pt", ad_denoising_strength=0.55, ad_mask_blur=9,
+        ad_inpaint_only_masked=ticked, ad_inpaint_only_masked_padding=48,
+        ad_use_noise_multiplier=ticked, ad_noise_multiplier=1.2, ad_restore_face=ticked,
+    )
+
+    i2i = script.get_i2i_p(p, args, Image.new("RGB", (64, 64)))
+
+    expected = {
+        "denoising_strength": 0.55, "mask_blur": 9, "inpaint_full_res": ticked,
+        "inpaint_full_res_padding": 48,
+        "initial_noise_multiplier": 1.2 if ticked else None, "restore_faces": ticked,
+        "styles": ["soft"], "tiling": True, "subseed_strength": 0.3,
+        "seed_resize_from_h": 640, "seed_resize_from_w": 448,
+    }
+    assert {name: getattr(i2i, name) for name in expected} == expected
+
+
+@pytest.mark.parametrize(("j", "side"), [(0, 100), (1, 500)])
+def test_dynamic_denoise_looks_at_the_box_of_its_own_region(j, side):
+    from adetailer.args import ADetailerArgs, InpaintBBoxMatchMode
+    from adetailer.opts import dynamic_denoise_strength, optimal_crop_size
+
+    runtime = _load_script(
+        methods={
+            "fix_p2", "get_dynamic_denoise_strength", "get_optimal_crop_image_size",
+            "get_seed", "get_each_tab_seed",
+        },
+        opts=SimpleNamespace(
+            data={"ad_match_inpaint_bbox_size": "Off", "ad_dynamic_denoise_power": 2}
+        ),
+        shared=SimpleNamespace(opts=SimpleNamespace(data={}), sd_model=None),
+        get_i=lambda _p: 0,
+        InpaintBBoxMatchMode=InpaintBBoxMatchMode,
+        dynamic_denoise_strength=dynamic_denoise_strength,
+        optimal_crop_size=optimal_crop_size,
+    )
+    p2 = SimpleNamespace(width=512, height=512, denoising_strength=0.4, image_mask=None)
+    outer = SimpleNamespace(seed=1, subseed=1, all_seeds=[1], all_subseeds=[1])
+
+    runtime.AfterDetailerScript().fix_p2(
+        outer, p2, SimpleNamespace(image=Image.new("RGB", (1000, 1000))),
+        ADetailerArgs(ad_model="face_yolov8n.pt"),
+        SimpleNamespace(bboxes=[[0, 0, 100, 100], [500, 500, 1000, 1000]]), j,
+    )
+
+    assert p2.denoising_strength == pytest.approx(0.4 * (1 - (side / 1000) ** 2) ** 2)

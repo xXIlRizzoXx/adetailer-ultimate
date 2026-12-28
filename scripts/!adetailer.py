@@ -1963,6 +1963,35 @@ def _forge_other_model_pending() -> "bool | None":
         return True
 
 
+def _hires_button_runs_main(p) -> bool:
+    """Forge / Forge Neo: whether the gallery's hires button is about to redraw
+    with the model of the settings, which the WebUI does not load again when
+    "Hires Checkpoint" is the main checkpoint: it compares the settings, not
+    the model loaded (older versions do load it for "Use same checkpoint", but
+    after "Model" is written). False when the WebUI loads another model by
+    itself, or for a model of the override settings, applied only later."""
+    overrides = getattr(p, "override_settings", None) or {}
+    if any(
+        key in overrides
+        for key in (
+            "sd_model_checkpoint", "forge_additional_modules", "forge_unet_storage_dtype"
+        )
+    ):
+        return False
+    hires = getattr(p, "hr_checkpoint_name", None)
+    if not hires or hires == "Use same checkpoint":
+        return True
+    files = _hires_modules(p)
+    main_files = getattr(opts, "forge_additional_modules", None) or []
+    if files is not None and files != sorted(main_files, key=str):
+        return False
+    try:
+        main = modules.sd_models.model_data.forge_loading_parameters["checkpoint_info"]
+        return modules.sd_models.get_closet_checkpoint_match(hires) == main
+    except Exception:  # noqa: BLE001 — unknown: as the WebUI does
+        return False
+
+
 def _pass_needs_only_8(p2) -> bool:
     """Whether the file of the pass's checkpoint says for sure that its VAE
     needs multiples of 8 only (Flux.2, Mugen and the others are not read as
@@ -2268,22 +2297,32 @@ def _finish_despite_stop(p2):
     the sampling it is there again, so a second click stops at once. One made
     while it is hidden (the host loads the LoRAs and encodes the prompts
     there) looks like a first click to the host: undo() makes it the
-    interrupt it is. Returns what takes the hooks off `p2`, which is used
-    again for the next region, or None on a WebUI without that request."""
+    interrupt it is.
+    And Skip: every host takes one back at the start of that batch, so one
+    made while the model loads or in p2.init() was lost. It is asked again at
+    p2.sample(), which then stops at once. Not turned into an interrupt, which
+    would also stop the next images. Returns what takes the hooks off `p2`,
+    which is used again for the next region, or None on a WebUI without these
+    requests."""
     host_init, host_sample = getattr(p2, "init", None), getattr(p2, "sample", None)
-    if not hasattr(state, "stopping_generation") or not callable(host_sample):
+    asks = hasattr(state, "stopping_generation") or hasattr(state, "skipped")
+    if not asks or not callable(host_sample):
         return None
     own = {name: vars(p2).get(name) for name in ("init", "sample")}  # another extension's
-    hidden = False
+    hidden = skipped = False
 
     def hide():
-        nonlocal hidden
-        if state.stopping_generation:
+        nonlocal hidden, skipped
+        skipped = getattr(state, "skipped", False)
+        if getattr(state, "stopping_generation", False):
             hidden, state.stopping_generation = True, False
+        if hidden or skipped:
             p2.sample = sample
 
     def undo():
-        nonlocal hidden
+        nonlocal hidden, skipped
+        if skipped:
+            skipped, state.skipped = False, True
         if hidden:
             if state.stopping_generation:  # asked again meanwhile
                 state.interrupted = True
@@ -3428,9 +3467,10 @@ class AfterDetailerScript(scripts.Script):
         if (
             args.ad_use_vae
             and args.ad_vae
-            and args.ad_vae not in ("None", "Use same VAE")
+            and args.ad_vae != "Use same VAE"
             and not _is_forge_modules()
         ):
+            # "None", as in the WebUI's "SD VAE": the VAE inside the checkpoint.
             # A1111 / classic path honours sd_vae here. On Forge / Forge Neo the
             # VAE + text encoders are unified into forge_additional_modules
             # (sd_vae is deprecated there) — handled just below.
@@ -5073,6 +5113,20 @@ class AfterDetailerScript(scripts.Script):
         p2._ad_full_size = size if shrunk else None
 
     @rich_traceback
+    def before_process(self, p, *args_):  # noqa: ARG002
+        # Forge / Forge Neo, the hires button of the gallery: after a tab with
+        # its own checkpoint, VAE or text encoder that model is still the one
+        # loaded, and the button took it for the main one. Load the main one
+        # first, also with ADetailer off now. Once: postprocess_image() calls
+        # this again on a copy of p, with the model of the last pass loaded.
+        if not getattr(p, "txt2img_upscale", False) or getattr(p, "_ad_main_back", False):
+            return
+        p._ad_main_back = True
+        reload = getattr(modules.sd_models, "forge_model_reload", None)
+        if reload is not None and _forge_other_model_pending() and _hires_button_runs_main(p):
+            reload()
+
+    @rich_traceback
     def process(self, p, *args_):
         # An X/Y/Z cell shares the hashes dict of the cell before it: take out
         # what that cell's detailer passes added, before the WebUI writes this
@@ -5781,7 +5835,8 @@ class AfterDetailerScript(scripts.Script):
         _model_params = getattr(_model, "extra_generation_params", None)
         p2 = copy(i2i)
         for j in range(steps):
-            # The host resets Skip when process_images starts another batch.
+            # The host resets Skip when process_images starts another batch
+            # (one made while it starts: see _finish_despite_stop).
             # Stop before that happens so the outer sequential pass can still
             # observe cancellation and roll back, and a folder run can stop.
             if state.interrupted or state.skipped:
@@ -7553,18 +7608,27 @@ def _sort_order_settings() -> tuple[Any, Any]:
 
 
 def _get_forge_text_encoders() -> list:
-    """Text-encoder module names for the per-pass "separate text encoder" option.
+    """Text-encoder module names for the per-pass "separate text encoder" option:
+    the files in a folder named text_encoder and, when the WebUI tells which
+    ones are VAEs, all the others too (``--text-encoder-dirs`` takes any folder,
+    such as ComfyUI's ``clip``).
     Forge / Forge Neo only; returns ``[]`` everywhere else so the dropdown only
     offers the pass-through / "None" choices. Fully guarded (never raises)."""
     names: list = []
+    try:
+        from modules.sd_vae import vae_dict as vaes
+    except Exception:  # noqa: BLE001 — unknown: by the folder alone
+        vaes = None
     try:
         import modules_forge.main_entry as _fme  # Forge / Forge Neo only
 
         module_list = getattr(_fme, "module_list", None)
         if isinstance(module_list, dict):
             for name, path in module_list.items():
-                p = str(path).replace("\\", "/").lower()
-                if "text_encoder" in p or "text encoder" in p:
+                folder = _main_file_folder(path)
+                if folder == "te" or (
+                    not folder and isinstance(vaes, dict) and name not in vaes
+                ):
                     names.append(str(name))
     except Exception:  # noqa: BLE001 — not Forge, or the API differs
         names = []
@@ -7593,6 +7657,8 @@ def _forge_wanted_modules(args: ADetailerArgs, base: "list | None" = None) -> "l
     want_te = bool(
         args.ad_use_text_encoder and te_choice and te_choice != "Use same text encoder"
     )
+    # "None" keeps the main VAE here: without it a checkpoint that has none inside
+    # (most Flux files) does not load. "Automatic" takes it out.
     want_vae = bool(
         args.ad_use_vae
         and args.ad_vae
@@ -7643,7 +7709,9 @@ def _forge_wanted_modules(args: ADetailerArgs, base: "list | None" = None) -> "l
             resolved = _resolve(te_choice)
             if resolved:
                 result = [m for m in result if not _is_te(str(m))]
-                result.append(resolved)
+                # A main one in a folder with another name is still there.
+                if str(resolved) not in map(str, result):
+                    result.append(resolved)
 
     if want_vae:
         if args.ad_vae == "Automatic":

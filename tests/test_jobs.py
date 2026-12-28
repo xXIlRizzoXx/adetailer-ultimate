@@ -397,6 +397,32 @@ def test_a_run_on_an_image_reads_an_emptied_dropdown_as_its_off_choice(
     ]
 
 
+@pytest.mark.parametrize("empty", [None, "", "None"])
+@pytest.mark.parametrize("where", ["photo", "folder", "same folder"])
+def test_a_run_without_a_detector_asks_for_one(host, monkeypatch, tmp_path, where, empty):
+    # The detector's dropdown left empty by a search text sends None too: the
+    # answer was a validation error, "Couldn't read this tab's settings".
+    # The real ADetailerArgs: the stand-in of _wired_apply takes any value.
+    import adetailer.args as real_args
+
+    image = Image.new("RGB", (8, 8), "white")
+    image.save(tmp_path / "a.png")
+    runs = []
+    script = SimpleNamespace(run_detailer_on_image=lambda *args, **_kw: runs.append(args))
+    callback = _wired_apply(monkeypatch, script, attrs=("ad_model", "ad_prompt"))
+    monkeypatch.setitem(sys.modules, "adetailer.args", real_args)
+
+    gallery, status = callback(
+        *((image, "") if where == "photo" else (None, str(tmp_path))),
+        where == "same folder", True, empty, "", "", False, 0.3, empty, "smile",
+    )
+
+    assert status == "⚠️ Pick a detector model first."
+    assert not gallery
+    assert runs == []
+    assert [f.name for f in tmp_path.iterdir()] == ["a.png"]
+
+
 @pytest.mark.parametrize("cancel_after_first", [False, True])
 def test_wired_folder_restarts_after_cancel_and_preserves_new_interrupt(
     host, monkeypatch, tmp_path, cancel_after_first
@@ -2716,8 +2742,8 @@ def test_wired_folder_counts_results_saved_without_transparency_once(
 
 def test_run_on_an_image_input_keeps_transparency():
     # Gradio's default image_mode, "RGB", dropped a dropped cut-out's alpha
-    # channel before the pass could fill it. The Detection preview input is
-    # left as it was.
+    # channel before the pass could fill it. The Detection preview fills it
+    # with the same colour, so that its numbers are the ones of the run.
     tree = ast.parse(_UI_PATH.read_text(encoding="utf-8"))
     modes = {}
     for node in ast.walk(tree):
@@ -2732,7 +2758,67 @@ def test_run_on_an_image_input_keeps_transparency():
                 ast.literal_eval(keywords[k]) if k in keywords else None
                 for k in ("type", "image_mode")
             )
-    assert modes == {"ad_apply_input": ("pil", "RGBA"), "ad_preview_input": ("pil", None)}
+    assert modes == {"ad_apply_input": ("pil", "RGBA"), "ad_preview_input": ("pil", "RGBA")}
+
+
+@pytest.mark.parametrize("combine", [False, True])
+@pytest.mark.parametrize("fill", ["host", "no flatten", "no modules"])
+def test_the_preview_sees_a_cut_out_as_the_run_does(host, monkeypatch, combine, fill):
+    # The colours left under the see-through part of a PNG: the preview found
+    # a face there that "Run ADetailer on an image", which fills them with the
+    # img2img background colour, does not, and the numbers no longer matched.
+    def flatten(img, colour):  # as both hosts write it
+        filled = Image.new("RGB", img.size, colour)
+        filled.paste(img, mask=img)
+        return filled
+
+    modules = ModuleType("modules")
+    modules.images = SimpleNamespace(flatten=flatten)
+    modules.shared = SimpleNamespace(opts=SimpleNamespace(img2img_background_color="#ff0000"))
+    if fill == "no flatten":
+        del modules.images.flatten
+    if fill == "no modules":
+        del modules.images, modules.shared
+    monkeypatch.setitem(sys.modules, "modules", modules)
+    seen = []
+
+    def predict(_path, image=None, **_kwargs):
+        seen.append(image)
+        return SimpleNamespace(bboxes=[], confidences=[], masks=[], preview=None)
+
+    callback = _wired_preview(monkeypatch, predict)
+    detectors = ("face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt")
+    cut_out = Image.new("RGBA", (8, 8), (10, 20, 30, 0))
+    cut_out.putpixel((0, 0), (1, 2, 3, 255))
+    plain = Image.new("RGB", (8, 8), (10, 20, 30))
+    for image in (cut_out, plain.convert("RGBA"), plain):
+        callback(image, combine, *detectors)
+
+    per_run = 2 if combine else 1
+    assert len(seen) == 3 * per_run
+    assert {image.mode for image in seen} == {"RGB"}
+    for image in seen[:per_run]:
+        # Without the host's function, the colours of the file as before.
+        assert image.getpixel((4, 4)) == ((255, 0, 0) if fill == "host" else (10, 20, 30))
+        assert image.getpixel((0, 0)) == (1, 2, 3)
+    assert {image.tobytes() for image in seen[per_run:]} == {plain.tobytes()}
+    # The picture itself goes on to the run with its transparency.
+    assert cut_out.mode == "RGBA"
+
+
+def test_a_run_gets_the_cut_out_with_its_transparency(host, monkeypatch):
+    # Filled only for the preview: the setting that keeps the transparency
+    # needs the picture as it is.
+    got = []
+
+    def detail(image, _args, save, tab=0):
+        got.append(image)
+        return image, "✅ ADetailer pass complete."
+
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail))
+    cut_out = Image.new("RGBA", (8, 8), (10, 20, 30, 0))
+    callback(cut_out, "", False, False, "face.pt", "", "", False, 0.3, "face.pt")
+    assert [(image.mode, image.tobytes()) for image in got] == [("RGBA", cut_out.tobytes())]
 
 
 # An ICC header names its colour space at bytes 16 to 19; Pillow stores the

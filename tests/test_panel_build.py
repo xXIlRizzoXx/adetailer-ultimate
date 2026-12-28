@@ -242,6 +242,29 @@ with warnings.catch_warnings(record=True) as caught:
         for attr in (*ALL_ARGS.attrs, "ad_model_classes_dropdown")
         if getattr(getattr(w, attr), "do_not_save_to_config", False) is not True
     ]
+    # Valid JSON with something else in place of the text of the classes.
+    kept = {"ad_model": "face_yolov8n.pt", "ad_prompt": "kept"}
+    persistence._STATE_FILE.write_text(json.dumps({
+        "txt2img:0": {**kept, "ad_model_classes": ["face", "eyes"]},
+        "txt2img:1": {
+            **kept, "ad_model_classes_exclude": True, "ad_model_classes_excluded": ["face"],
+        },
+        "img2img:0": {
+            **kept, "ad_model": "yolov8x-worldv2.pt", "ad_model_classes": {"face": 1},
+        },
+        "img2img:1": {**kept, "ad_model_classes": "face, eyes"},
+    }), encoding="utf-8")
+    build()
+    classes_not_text = {
+        f"{mode}:{n}": [
+            getattr(w, attr).value
+            for attr in (
+                "ad_model_classes", "ad_model_classes_excluded", "ad_model_classes_dropdown",
+                "ad_model", "ad_prompt",
+            )
+        ]
+        for (mode, n), w in tabs.items()
+    }
     persistence._STATE_FILE.unlink()
 guide = ui.build_guide_blocks()
 print("RESULT" + json.dumps({
@@ -250,6 +273,7 @@ print("RESULT" + json.dumps({
     "factory": factory,
     "restored": restored,
     "unflagged": unflagged,
+    "classes not text": classes_not_text,
     "guide": isinstance(guide, gr.Blocks),
     # Gradio 3 only warns about an argument it does not know; Gradio 4 stops.
     "unknown arguments": [
@@ -339,6 +363,17 @@ def test_remembered_settings_come_back_in_their_own_field_tab_and_panel(built):
     for mask in (saved, restored):
         assert all(t["ad_mask_min_ratio"] != t["ad_mask_max_ratio"] for t in mask.values())
     assert restored == saved
+
+
+def test_remembered_classes_that_are_not_text_do_not_stop_the_panel(built):
+    # A list in a user_state.json edited by hand: at every start the WebUI had
+    # no ADetailer panel, with only an error in the console.
+    assert built["classes not text"] == {
+        "txt2img:0": ["", "", [], "face_yolov8n.pt", "kept"],
+        "txt2img:1": ["", "", [], "face_yolov8n.pt", "kept"],
+        "img2img:0": ["", "", [], "yolov8x-worldv2.pt", "kept"],
+        "img2img:1": ["face, eyes", "", ["face", "eyes"], "face_yolov8n.pt", "kept"],
+    }
 
 
 def test_the_webui_never_freezes_a_remembered_field(built):

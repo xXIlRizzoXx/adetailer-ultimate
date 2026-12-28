@@ -1572,6 +1572,10 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                 from adetailer.args import ADetailerArgs
 
                 arg_vals = dict(zip(list(ALL_ARGS.attrs), flat[num_models * 5 :]))
+                # An emptied dropdown (see _EMPTIED_DROPDOWNS): not an error of
+                # the settings, as the classes below would call it.
+                if arg_vals.get("ad_model") is None:
+                    return None, "⚠️ Pick a detector model first."
                 try:
                     for attr in [a for a, v in arg_vals.items() if v is None]:
                         arg_vals[attr] = _emptied_value(
@@ -1591,6 +1595,19 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                 return script.run_detailer_on_image(
                     image, args_obj, save=save, tab=tab_idx
                 )
+
+            # A cut-out: its see-through part filled as "Run ADetailer on an
+            # image" fills it. The colours left under it gave the detector
+            # faces that the run does not see, and other numbers.
+            if getattr(image, "mode", None) == "RGBA":
+                try:
+                    from modules import images as _images
+                    from modules import shared as _host
+
+                    image = _images.flatten(image, _host.opts.img2img_background_color)
+                except Exception:  # noqa: BLE001 — with those colours, as before
+                    pass
+                image = image.convert("RGB")
 
             # Single-tab: reuse the rich ultralytics/mediapipe plot (class
             # labels + confidence baked in by the detector's own plotter).
@@ -3723,7 +3740,13 @@ def one_ui_group(
     w = Widgets()
     eid = partial(elem_id, n=n, is_img2img=is_img2img)
 
-    saved = saved_tab_state or {}
+    # Without the classes when they are not text (a user_state.json edited by
+    # hand): split below, a list stopped the whole panel at every start.
+    saved = {
+        attr: value for attr, value in (saved_tab_state or {}).items()
+        if isinstance(value, str)
+        or attr not in ("ad_model_classes", "ad_model_classes_excluded")
+    }
     sv = partial(_sv, saved)
 
     model_choices = (
@@ -4537,6 +4560,9 @@ def one_ui_group(
                     w.ad_preview_input = gr.Image(
                         label="Input",
                         type="pil",
+                        # Not Gradio's "RGB", which drops a cut-out's alpha
+                        # channel before _run can fill it.
+                        image_mode="RGBA",
                         interactive=True,
                         elem_id=eid("ad_preview_input"),
                     )
