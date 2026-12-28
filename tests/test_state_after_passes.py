@@ -8,12 +8,14 @@ AUTOMATIC1111 and Forge Neo have it. No WebUI, no model.
 
 from __future__ import annotations
 
+import re
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
+from tests.test_pipeline import _script_filter_of
 from tests.test_saved_parameters import _Host, _host_before_process_batch, _host_line, _tab
 
 _PHOTO, _CROP = object(), object()
@@ -1094,3 +1096,153 @@ def test_the_prompt_in_cache_is_left_alone_without_a_photo_waiting(monkeypatch, 
         monkeypatch.delitem(sys.modules, "backend.args")
     _host_before_process_batch(job, 0)
     assert getattr(job.p, "cached_c", ["key"])[0] == "key"
+
+
+# ── Forge Neo: LoRA Control, the weights that change during the sampling ────
+
+
+class _LoraControl:
+    """Forge Neo's built-in script for <lora:name:[weight@step,...]>, as
+    sd_forge_lora_schedule/scripts/control.py writes it: the weights of the
+    last prompt it was given are on the class, and every sampling step of
+    any generation reads them there."""
+
+    filename = "webui/extensions-builtin/sd_forge_lora_schedule/scripts/control.py"
+    mapping = {}  # noqa: RUF012 — the host's own
+
+    def before_process(self, p):
+        self.mapping.clear()
+        for name, text in re.findall(r"<lora:([^\:\>]+):\[([^\]\>]+)\]>", p.prompt):
+            self.mapping[name] = [tuple(map(float, c.split("@"))) for c in text.split(",")]
+
+    def process(self, p):
+        pass
+
+    @classmethod
+    def weight(cls, name, own, t):
+        schedule = cls.mapping.get(name)
+        if schedule is None:
+            return own
+        (w1, t1), (w2, t2) = schedule
+        return round(w1 + (w2 - w1) * (t - t1) / (t2 - t1), 2)
+
+
+class _LoraRunner:
+    """The host's ScriptRunner, as far as these passes use it."""
+
+    def __init__(self, *scripts):
+        self.alwayson_scripts = list(scripts)
+
+    def before_process(self, p):
+        for script in self.alwayson_scripts:
+            script.before_process(p)
+
+    def process(self, p):
+        pass
+
+    def postprocess(self, p, processed):
+        pass
+
+
+class _LoraHost(_Host):
+    """`weights`: the weight of each LoRA at 5 steps, region by region."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.weights = []
+
+    def process_images(self, p2):
+        if p2.scripts is not None:
+            p2.scripts.before_process(p2)
+        tags = re.findall(r"<lora:([^:>]+):([^>]+)>", p2.prompt)
+        # adjust_lora(): weights to change and no LoRA in the pass.
+        assert tags or not _LoraControl.mapping
+        self.weights.append({
+            # The host reads a weight with a "@" as 0.
+            name: [
+                _LoraControl.weight(name, 0.0 if "@" in own else float(own), step / 5)
+                for step in range(5)
+            ]
+            for name, own in tags
+        })
+        return super().process_images(p2)
+
+
+_CHANGING = [0.0, 0.2, 0.4, 0.6, 0.8]
+
+
+@pytest.mark.parametrize("run", ["generation", "controlnet", "image"])
+@pytest.mark.parametrize(
+    ("main", "tab", "weights"),
+    [
+        # Changing weights in the tab only: the LoRA stayed at 0.
+        (
+            "a girl", "face <lora:style:[1@0,0.2@1]>",
+            {"style": [1.0, 0.84, 0.68, 0.52, 0.36]},
+        ),
+        # In the main prompt only: they replaced the tab's own weight.
+        ("a girl <lora:style:[0@0,1@1]>", "face <lora:style:0.8>", {"style": [0.8] * 5}),
+        # And without a LoRA in the tab every step was an error in the console.
+        ("a girl <lora:style:[0@0,1@1]>", "face", {}),
+        # The main prompt's text, as before.
+        ("a girl <lora:style:[0@0,1@1]>", "", {"style": _CHANGING}),
+        ("a girl <lora:style:0.5>", "face <lora:other:0.7>", {"other": [0.7] * 5}),
+    ],
+)
+def test_the_changing_lora_weights_of_a_pass_are_the_ones_of_its_prompt(main, tab, weights, run):
+    control = _LoraControl()
+    runner = _LoraRunner(control)
+    job = _LoraHost([_tab(ad_prompt=tab)], main=(main,), standalone=run == "image")
+    host_globals = job.script.postprocess_image.__globals__
+    host_globals["scripts"].scripts_img2img = runner
+    host_globals["preserve_prompts"] = lambda _p: nullcontext()
+    host_globals["Processed"] = lambda *_args: SimpleNamespace()
+    # "Run ADetailer on an image" has no scripts, and on Forge and Forge Neo a
+    # tab with a ControlNet model runs only ControlNet.
+    job.runner = {
+        "generation": lambda: _script_filter_of()(runner)[0],
+        "controlnet": lambda: _LoraRunner(
+            SimpleNamespace(
+                filename="webui/extensions-builtin/sd_forge_controlnet/scripts/controlnet.py",
+                before_process=lambda _p: None,
+            )
+        ),
+        "image": lambda: None,
+    }[run]()
+    # The main generation: this one, or the last one before the Run.
+    job.p.seed = 1
+    control.before_process(job.p)
+    of_main = dict(_LoraControl.mapping)
+    job.start()
+
+    if run == "image":
+        args = job.script.get_args(job.p, True, False, *job.tabs)[0]
+        job.script._postprocess_image_inner(job.p, SimpleNamespace(image=job.image), args)
+    else:
+        job.p.scripts = runner
+        job.image_parameters()
+        # The next image of the job has the main prompt's weights again.
+        assert _LoraControl.mapping == of_main
+
+    assert job.weights == [weights] * 2
+
+
+@pytest.mark.parametrize("case", ["another WebUI", "no scripts", "it fails"])
+def test_a_pass_runs_as_before_where_lora_control_cannot(case):
+    _LoraControl.mapping.clear()
+
+    class Fails(_LoraControl):
+        def before_process(self, p):
+            raise KeyError(p.prompt)
+
+    job = _LoraHost([_tab(ad_prompt="face <lora:style:0.8>")], standalone=True)
+    other = SimpleNamespace(filename=None, before_process=lambda _p: 1 / 0)
+    if case != "no scripts":
+        job.script.postprocess_image.__globals__["scripts"].scripts_img2img = _LoraRunner(
+            Fails() if case == "it fails" else other
+        )
+    job.runner = None
+    args = job.script.get_args(job.p, True, False, *job.tabs)[0]
+
+    assert job.script._postprocess_image_inner(job.p, SimpleNamespace(image=job.image), args)
+    assert job.weights == [{"style": [0.8] * 5}] * 2

@@ -903,6 +903,46 @@ def test_preview_filters_the_classes_like_generation(
     assert seen == expected[: 2 if combine else 1]
 
 
+@pytest.mark.parametrize("combine", [False, True])
+@pytest.mark.parametrize(
+    "detectors",
+    [("face.pt", "mediapipe_face_features"), ("mediapipe_face_features", "face.pt")],
+)
+def test_preview_detects_with_the_confidence_and_resolution_of_the_tab(
+    host, monkeypatch, detectors, combine
+):
+    # Each tab has its own confidence. The resolution is the one of the tab of
+    # the button; "Combine all tabs" has none, on purpose.
+    seen = []
+
+    def yolo(_path, **kwargs):
+        seen.append(("face.pt", kwargs["confidence"], kwargs["imgsz"]))
+        return SimpleNamespace(bboxes=[], confidences=[], masks=[], preview=None)
+
+    def mediapipe_predict(name, _image, confidence, **_kwargs):
+        seen.append((name, confidence))
+        return SimpleNamespace(bboxes=[], confidences=[], masks=[], preview=None)
+
+    mediapipe = ModuleType("adetailer.mediapipe")
+    mediapipe.mediapipe_predict = mediapipe_predict
+    monkeypatch.setitem(sys.modules, "adetailer.mediapipe", mediapipe)
+    callback = _wired_preview(
+        monkeypatch, yolo,
+        ALL_ARGS=SimpleNamespace(attrs=("ad_model", "ad_detection_resolution")),
+    )
+    callback(
+        Image.new("RGB", (8, 8), "white"), combine,
+        detectors[0], "", "", False, 0.45,
+        detectors[1], "", "", False, 0.6, detectors[0], 1024,
+    )
+
+    expected = [
+        (name, confidence, 0 if combine else 1024) if name == "face.pt" else (name, confidence)
+        for name, confidence in zip(detectors, (0.45, 0.6))
+    ]
+    assert seen == expected[: 2 if combine else 1]
+
+
 @pytest.mark.parametrize("second_tab_runs", [False, True])
 def test_combined_preview_reports_a_failed_detector(host, monkeypatch, second_tab_runs):
     # With "Combine all tabs", a tab whose detector failed (a model file removed

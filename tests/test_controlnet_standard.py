@@ -286,7 +286,7 @@ def _update_cn_script(p, units, unit_count=3):
     p.script_args = args
 
 
-def _run_on_image(monkeypatch, scripts_img2img, unit_count=3):
+def _run_on_image(monkeypatch, scripts_img2img, unit_count=3, **tab):
     """The ControlNet backend and get_i2i_p as in Run ADetailer on an image."""
     from collections.abc import Sequence
     from copy import copy
@@ -308,7 +308,10 @@ def _run_on_image(monkeypatch, scripts_img2img, unit_count=3):
             self.script_args_value = value
 
     backend = _load_backend(monkeypatch)
-    sys.modules["modules"].scripts = SimpleNamespace(scripts_img2img=scripts_img2img)
+    sys.modules["modules"].scripts = SimpleNamespace(
+        scripts_img2img=scripts_img2img,
+        **({"scripts_txt2img": tab["scripts_txt2img"]} if "scripts_txt2img" in tab else {}),
+    )
     ext = backend.ControlNetExt()
     ext.cn_available = True
     ext.external_cn = SimpleNamespace(
@@ -330,6 +333,8 @@ def _run_on_image(monkeypatch, scripts_img2img, unit_count=3):
     )
     del script.script_filter  # the real one
     script.controlnet_ext = ext
+    if "is_img2img" in tab:
+        script.is_img2img = tab["is_img2img"]  # set by the WebUI
 
     def i2i(model, p=None):
         args = ADetailerArgs(ad_model="face_yolov8n.pt", ad_controlnet_model=model)
@@ -390,6 +395,51 @@ def test_run_on_an_image_says_that_the_controlnet_script_is_missing(monkeypatch,
     pass_p = _run_on_image(monkeypatch, main)(_OPENPOSE)
     assert pass_p.scripts is None
     assert f"without the ControlNet model {_OPENPOSE!r}" in capsys.readouterr().err
+
+
+def _txt2img_runner():
+    scripts = [_Script("ControlNet", 4, 7), _Script("Other", 7, 8)]
+    return SimpleNamespace(alwayson_scripts=scripts, callback_map={})
+
+
+@pytest.mark.parametrize("is_img2img", [False, True])
+def test_run_on_an_image_uses_the_controlnet_script_of_its_own_tab(monkeypatch, is_img2img):
+    # The WebUI has one ControlNet script in txt2img and one in img2img, and
+    # the hook that a failed pass leaves on the model is taken off only by the
+    # one that put it. With img2img's one in every run, the txt2img pictures
+    # after an error in a Run from txt2img kept the control map of the face.
+    img2img, txt2img = _main_runner(), _txt2img_runner()
+    i2i = _run_on_image(monkeypatch, img2img, scripts_txt2img=txt2img, is_img2img=is_img2img)
+
+    pass_p = i2i(_OPENPOSE)
+
+    own = img2img.alwayson_scripts[1] if is_img2img else txt2img.alwayson_scripts[0]
+    assert pass_p.scripts.alwayson_scripts == [own]
+    assert (own.args_from, own.args_to) == ((2, 5) if is_img2img else (4, 7))
+    units = pass_p.script_args[own.args_from : own.args_to]
+    assert units[0]["model"] == _OPENPOSE
+    assert units[1:] == ["off", "off"]
+
+
+@pytest.mark.parametrize("own_tab", [None, "without ControlNet", "never built"])
+@pytest.mark.parametrize("is_img2img", [False, True])
+def test_run_on_an_image_falls_back_to_the_other_tabs_controlnet_script(
+    monkeypatch, capsys, is_img2img, own_tab
+):
+    own = {
+        None: None,
+        "without ControlNet": SimpleNamespace(alwayson_scripts=[_Script("Seed", 0, 2)]),
+        "never built": SimpleNamespace(alwayson_scripts=[_Script("ControlNet", None, None)]),
+    }[own_tab]
+    other = _txt2img_runner()
+    img2img, txt2img = (own, other) if is_img2img else (other, own)
+    i2i = _run_on_image(monkeypatch, img2img, scripts_txt2img=txt2img, is_img2img=is_img2img)
+
+    pass_p = i2i(_OPENPOSE)
+
+    assert pass_p.scripts.alwayson_scripts == other.alwayson_scripts[:1]
+    assert pass_p.script_args[4]["model"] == _OPENPOSE
+    assert capsys.readouterr().err == ""
 
 
 def test_a_generation_keeps_its_own_script_runner_for_controlnet(monkeypatch):

@@ -183,8 +183,9 @@ safe_mkdir(adetailer_dir)
 extra_models_dirs = shared.opts.data.get("ad_extra_models_dir", "")
 model_mapping = get_models(
     adetailer_dir,
-    # Without the quotes of Windows' "Copy as path".
-    *(d.strip().strip('"').strip() for d in extra_models_dirs.split("|")),
+    # Without the quotes of Windows' "Copy as path". A null set through the
+    # API or in config.json is kept by the WebUI.
+    *(d.strip().strip('"').strip() for d in str(extra_models_dirs or "").split("|")),
     huggingface=not no_huggingface,
 )
 # Reload UI runs this file again but keeps the adetailer package: drop the
@@ -1660,6 +1661,31 @@ def _keep_host_overlay(runner) -> bool:
     return True
 
 
+def _is_lora_control(script) -> bool:
+    """Forge Neo's built-in LoRA Control, for the LoRA weights that change
+    during the sampling (<lora:name:[0@0,1@1]>). Known by its folder: its file
+    is named control.py, too common a name for the list of scripts to keep."""
+    path = Path(str(getattr(script, "filename", None) or ""))
+    return "sd_forge_lora_schedule" in path.parts
+
+
+def _lora_control_in_pass(p2) -> None:
+    """Have LoRA Control read the region's prompt when the pass runs without
+    it ("Run ADetailer on an image", a tab with a ControlNet model): it keeps
+    the weights of the last prompt it was given, the main one, and every
+    sampling step uses them. Nothing on the other WebUIs."""
+    try:
+        runner = getattr(p2, "scripts", None)
+        if any(map(_is_lora_control, getattr(runner, "alwayson_scripts", None) or [])):
+            return
+        host = getattr(scripts, "scripts_img2img", None)
+        for script in getattr(host, "alwayson_scripts", None) or []:
+            if _is_lora_control(script):
+                script.before_process(p2)
+    except Exception:  # noqa: BLE001 - the pass goes on, as before
+        pass
+
+
 # What Dynamic Prompts (sd-dynamic-prompts) reads in a prompt: {a|b} variants,
 # also ${variables}, %{wraps} and Jinja2 blocks, __name__ wildcards, and its
 # own comments. Its settings can change the first two: see below.
@@ -2736,6 +2762,9 @@ class AfterDetailerScript(scripts.Script):
                 args, "__fields_set__", {"ad_controlnet_module"}
             ):
                 module = None
+            # For "Run ADetailer on an image": the WebUI has one ControlNet
+            # script in txt2img and one in img2img.
+            p._ad_img2img_tab = getattr(self, "is_img2img", True)
             self.controlnet_ext.update_scripts_args(
                 p,
                 model=args.ad_controlnet_model,
@@ -3615,7 +3644,7 @@ class AfterDetailerScript(scripts.Script):
         for script_object in script_runner.alwayson_scripts:
             filepath = script_object.filename
             filename = Path(filepath).stem
-            if filename in script_names_set:
+            if filename in script_names_set or _is_lora_control(script_object):
                 filtered_alwayson.append(script_object)
 
         script_runner.alwayson_scripts = filtered_alwayson
@@ -4851,8 +4880,13 @@ class AfterDetailerScript(scripts.Script):
                 if "[class=" not in raw.lower():
                     continue
                 own = _resolve_inline_class_prompt(raw, cls)
+                # The weight at the end of each part of an AND, as the WebUI
+                # reads it, is not text (":0.7 AND :0.5").
+                left = re.sub(
+                    r":\s*[-+]?(?:\d+\.?|\d*\.\d+)\s*(?=\bAND\b|$)", "", own
+                )
                 # BREAK and AND (in capitals) separate prompts: not text.
-                left = re.sub(r"\b(?:BREAK|AND)\b", "", own)
+                left = re.sub(r"\b(?:BREAK|AND)\b", "", left)
                 left = re.sub(r"\[SKIP\]|[\s,]", "", left, flags=re.IGNORECASE)
                 # A weight or group whose only content was a dropped block,
                 # "(:1.2)" or "()", is not text either.
@@ -4864,10 +4898,19 @@ class AfterDetailerScript(scripts.Script):
                         typed_own = own
                     continue
                 if blank is None:
+                    fields = {"ad_prompt": "", "ad_negative_prompt": ""}
+                    # The append text comes with the main prompt: keep the
+                    # blocks of this region's class there too. A [SKIP] still
+                    # there is another class's (it would have skipped above).
+                    for box in ("ad_prompt_append", "ad_negative_prompt_append"):
+                        text = _strip_host_comments(getattr(args, box, "") or "")
+                        if "[class=" in text.lower():
+                            text = re.sub(r"\[SKIP\]", "", text, flags=re.IGNORECASE)
+                            fields[box] = _resolve_inline_class_prompt(text, cls)
                     # -1: the tab's verbose line was already printed.
                     blank = self.get_prompt(
                         p,
-                        args.copy(update={"ad_prompt": "", "ad_negative_prompt": ""}),
+                        args.copy(update=fields),
                         False,
                         -1 if reuse_wildcards else None,
                     )
@@ -5908,6 +5951,7 @@ class AfterDetailerScript(scripts.Script):
             # For before_process_batch().
             p._ad_pass_ran = True
             stitched_undo = _stitched_references_in_pass(p, p2)
+            _lora_control_in_pass(p2)
             stop_again = _finish_despite_stop(p2)
             try:
                 try:

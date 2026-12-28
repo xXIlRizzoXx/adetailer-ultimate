@@ -136,9 +136,14 @@ def sys_info() -> dict[str, Any]:
         import launch
 
         version = launch.git_tag()
-        commit = launch.commit_hash()
     except Exception:
         version = "Unknown (too old or vladmandic)"
+    # On its own: Forge Neo's launch has no commit_hash.
+    try:
+        import launch
+
+        commit = launch.commit_hash()
+    except Exception:
         commit = "Unknown"
 
     return {

@@ -43,21 +43,26 @@ def _give_controlnet_runner(p):
     None when the WebUI has no ControlNet script."""
     from modules import scripts
 
-    main = getattr(scripts, "scripts_img2img", None)
-    for script in getattr(main, "alwayson_scripts", None) or []:
-        if script.title().lower() == "controlnet" and script.args_to is not None:
-            break
-    else:
-        return None
-    # The script itself, not a copy, as in a generation: it keeps the hook it
-    # puts on the model, and takes it off at its next run after an error.
-    runner = copy(main)
-    runner.callback_map = {}
-    runner.alwayson_scripts = [script]
-    p.scripts = runner
-    # Its units go in the places it has in the WebUI's list of arguments.
-    p.script_args_value = [None] * script.args_to
-    return script
+    # The one of the tab the run starts from (update_controlnet_args says which),
+    # and the script itself, not a copy, as in a generation of that tab: it keeps
+    # the hook it puts on the model, and only it takes the hook off, at its next
+    # run after an error. The other tab's when that one has none.
+    names = ["scripts_img2img", "scripts_txt2img"]
+    if not getattr(p, "_ad_img2img_tab", True):
+        names.reverse()
+    for name in names:
+        main = getattr(scripts, name, None)
+        for script in getattr(main, "alwayson_scripts", None) or []:
+            if script.title().lower() == "controlnet" and script.args_to is not None:
+                runner = copy(main)
+                runner.callback_map = {}
+                runner.alwayson_scripts = [script]
+                p.scripts = runner
+                # Its units go in the places it has in the WebUI's list of
+                # arguments.
+                p.script_args_value = [None] * script.args_to
+                return script
+    return None
 
 
 class ControlNetExt:

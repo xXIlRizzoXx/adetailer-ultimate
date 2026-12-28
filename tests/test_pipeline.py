@@ -84,6 +84,8 @@ _MODEL_CHANGE_FUNCTIONS = {
     "_loaded_model_key", "_stitched_references_in_pass",
     # And the "stop after this image" request, hidden while a pass starts.
     "_finish_despite_stop",
+    # And the LoRA weights that change during a pass, of Forge Neo.
+    "_is_lora_control", "_lora_control_in_pass",
 }
 
 
@@ -765,6 +767,9 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         functions = {*functions, "_own_checkpoint", "_hires_checkpoint", "_hires_modules"}
     if "get_i2i_p" in methods:
         functions = {*functions, "_own_checkpoint"}
+    # And the scripts of the pass, with Forge Neo's LoRA Control.
+    if "script_filter" in methods:
+        functions = {*functions, "_is_lora_control"}
     # And those that read Settings > ADetailer "Max inpaint size".
     if {"fix_p2", "extra_params"} & set(methods):
         functions = {*functions, "_max_inpaint_side", "_cap_inpaint_size"}
@@ -3668,6 +3673,65 @@ def test_each_mask_offset_of_the_tab_moves_the_mask(offsets, expected):
     assert [mask.getbbox() for mask in masks] == [expected]
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(21, (0, 0, 120, 120)), (0, (10, 10, 110, 110)), (-21, (20, 20, 100, 100))],
+)
+def test_the_erosion_or_dilation_of_the_tab_changes_the_mask(value, expected):
+    from adetailer.args import ADetailerArgs
+
+    script = _class_prompt_script()
+    args = ADetailerArgs(ad_model="faces.pt", ad_dilate_erode=value)
+
+    masks = script.pred_preprocessing(SimpleNamespace(), _detections(["face"]), args)
+
+    assert [mask.getbbox() for mask in masks] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("by", "k", "order", "kept"),
+    [
+        ("Area", 1, "None", ["big"]),
+        ("Confidence", 1, "None", ["small"]),
+        ("Area", 2, "Position (left to right)", ["medium", "big"]),
+        ("Confidence", 2, "Position (left to right)", ["medium", "small"]),
+        ("Area", 0, "None", ["big", "medium", "small"]),
+    ],
+)
+def test_the_top_k_and_the_order_of_the_tab_choose_the_regions(by, k, order, kept):
+    # The real pred_preprocessing: with the largest box the least sure one, the
+    # two methods keep different boxes, and the kept ones are then sorted.
+    from adetailer.args import ADetailerArgs
+    from adetailer.common import PredictOutput
+
+    found = {  # name -> box and confidence, in the detector's order
+        "big": ((150, 10, 300, 160), 0.5),
+        "medium": ((10, 10, 90, 90), 0.8),
+        "small": ((350, 10, 390, 50), 0.9),
+    }
+
+    def mask(box):
+        image = Image.new("L", (512, 512), 0)
+        image.paste(255, box)
+        return image
+
+    script = _class_prompt_script({"ad_bbox_sortby": order})
+    pred = PredictOutput(
+        bboxes=[list(box) for box, _score in found.values()],
+        masks=[mask(box) for box, _score in found.values()],
+        confidences=[score for _box, score in found.values()],
+        preview=Image.new("RGB", (512, 512)),
+    )
+    args = ADetailerArgs(
+        ad_model="faces.pt", ad_dilate_erode=0, ad_mask_k=k, ad_mask_filter_method=by
+    )
+
+    masks = script.pred_preprocessing(SimpleNamespace(), pred, args)
+
+    assert [m.getbbox() for m in masks] == [found[name][0] for name in kept]
+    assert pred.confidences == [found[name][1] for name in kept]
+
+
 def test_merge_looks_at_the_painted_area_after_the_offset():
     from adetailer.args import ADetailerArgs
 
@@ -5271,6 +5335,36 @@ _INLINE_PROMPT_ASSIGNS = {
             "[CLASS=hand]five fingers[/CLASS] and", "[CLASS=hand]extra[/CLASS] BREAKFAST", "",
             ("and", "BREAKFAST"), ("five fingers and", "extra BREAKFAST"),
         ),
+        # Nor is the weight of each part of an AND, written after its block.
+        (
+            "[CLASS=hand]five fingers[/CLASS]:0.7 AND [CLASS=eyes]iris[/CLASS]:0.5",
+            "[CLASS=hand]extra[/CLASS]:-1 AND [CLASS=eyes]red[/CLASS] : .5", "",
+            ("portrait, smiling", "blurry"),
+            ("five fingers:0.7 AND :0.5", "extra:-1 AND : .5"),
+        ),
+        (
+            "[CLASS=hand]five fingers[/CLASS] AND [CLASS=eyes]iris[/CLASS]:0.5",
+            "([CLASS=hand]extra[/CLASS]:1.2):0.7 AND\n[CLASS=eyes]red[/CLASS]:1", "detailed",
+            ("portrait, smiling, detailed", "blurry"),
+            ("five fingers AND :0.5, detailed", "(extra:1.2):0.7 AND\n:1"),
+        ),
+        # The WebUI reads the weight at the end without an AND too.
+        (
+            "[CLASS=hand]five fingers[/CLASS]:0.7", "", "",
+            ("portrait, smiling", "blurry"), ("five fingers:0.7", "blurry"),
+        ),
+        # Unchanged: with other text, or a LoRA alone.
+        (
+            "detailed:0.7 AND [CLASS=hand]five fingers[/CLASS]:0.5",
+            "[CLASS=hand]extra[/CLASS]:0.7 AND photo 16:9", "",
+            ("detailed:0.7 AND :0.5", ":0.7 AND photo 16:9"),
+            ("detailed:0.7 AND five fingers:0.5", "extra:0.7 AND photo 16:9"),
+        ),
+        (
+            "<lora:detail:1>:0.7 AND [CLASS=hand]five fingers[/CLASS]:0.5", "", "",
+            ("<lora:detail:1>:0.7 AND :0.5", "blurry"),
+            ("<lora:detail:1>:0.7 AND five fingers:0.5", "blurry"),
+        ),
     ],
 )
 def test_a_prompt_of_only_class_blocks_keeps_the_main_prompt(
@@ -5307,6 +5401,135 @@ def test_a_prompt_of_only_class_blocks_keeps_the_main_prompt(
         regions.append((p2.prompt, p2.negative_prompt))
 
     assert regions == [face, hand]
+
+
+_FACE_APPEND = "[CLASS=face] sharp eyes [/CLASS]"
+
+
+@pytest.mark.parametrize(
+    ("fields", "classes", "expected"),
+    [
+        # Only the face gets the text of its block, and no tag is left.
+        (
+            {"ad_prompt_append": _FACE_APPEND}, ["face", "eyes", "hand"],
+            [
+                ("portrait, smiling, sharp eyes", "blurry"), ("portrait, smiling", "blurry"),
+                ("five fingers", "blurry"),
+            ],
+        ),
+        (
+            {"ad_prompt_append": f"clean, {_FACE_APPEND}"}, ["face", "eyes"],
+            [("portrait, smiling, clean, sharp eyes", "blurry"),
+             ("portrait, smiling, clean", "blurry")],
+        ),
+        (
+            {"ad_prompt_append": "[CLASS=face] <lora:skin:1> [/CLASS]"}, ["face", "eyes"],
+            [("portrait, smiling, <lora:skin:1>", "blurry"), ("portrait, smiling", "blurry")],
+        ),
+        (
+            {
+                "ad_negative_prompt": "[CLASS=hand] extra fingers [/CLASS]",
+                "ad_negative_prompt_append": "[CLASS=face] lowres [/CLASS]",
+            },
+            ["face", "eyes"],
+            [("portrait, smiling", "blurry, lowres"), ("portrait, smiling", "blurry")],
+        ),
+        # The negative alone, next to a prompt with text of its own.
+        (
+            {
+                "ad_prompt": "close-up",
+                "ad_negative_prompt": "[CLASS=hand] extra fingers [/CLASS]",
+                "ad_negative_prompt_append": "[CLASS=face] lowres, [SKIP] [/CLASS]",
+            },
+            ["face", "eyes"],
+            [("close-up", "blurry, lowres"), ("close-up", "blurry")],
+        ),
+        # A [SKIP] block of the append box skips only its class, and a merged
+        # region that holds another class too is not skipped.
+        (
+            {"ad_prompt_append": "clean, [CLASS=eyes] [SKIP] [/CLASS]"},
+            ["face", "eyes", ["face", "eyes"]],
+            [
+                ("portrait, smiling, clean", "blurry"), ("[SKIP]", "blurry"),
+                ("portrait, smiling, clean", "blurry"),
+            ],
+        ),
+        # Unchanged: a tab without a prompt, and an append text without blocks.
+        (
+            {"ad_prompt": "", "ad_prompt_append": _FACE_APPEND}, ["face", "eyes"],
+            [("portrait, smiling, sharp eyes", "blurry"), ("portrait, smiling", "blurry")],
+        ),
+        (
+            {"ad_prompt_append": "a  b,, (c:1.2)", "ad_negative_prompt_append": "d ,, e"},
+            ["face"], [("portrait, smiling, a  b,, (c:1.2)", "blurry, d ,, e")],
+        ),
+    ],
+)
+def test_the_blocks_of_the_append_boxes_are_resolved_with_the_main_prompt_too(
+    fields, classes, expected
+):
+    # A region that the blocks of the tab's prompt leave without text gets the
+    # main prompt with the append text, whose own blocks reached the model as
+    # written: the tags as words, and the face's text on every region.
+    from adetailer.args import ADetailerArgs
+
+    runtime = _load_script(
+        methods=_INLINE_PROMPT_METHODS, functions=_INLINE_PROMPT_FUNCTIONS,
+        assigns=_INLINE_PROMPT_ASSIGNS, get_i=lambda _p: 0,
+    )
+    script = runtime.AfterDetailerScript()
+    p = SimpleNamespace(
+        prompt="portrait, smiling", all_prompts=["portrait, smiling"],
+        negative_prompt="blurry", all_negative_prompts=["blurry"],
+    )
+    args = ADetailerArgs(**{
+        "ad_model": "faces.pt", "ad_prompt": "[CLASS=hand] five fingers [/CLASS]", **fields
+    })
+    prompts, negatives = script.get_prompt(p, args)
+    merged = [name if isinstance(name, list) else [] for name in classes]
+    pred = SimpleNamespace(
+        class_names=["" if group else name for name, group in zip(classes, merged)],
+        group_classes=merged,
+    )
+
+    regions = []
+    for j in range(len(classes)):
+        p2 = SimpleNamespace()
+        script.i2i_prompts_replace(p2, prompts, negatives, j)
+        script._apply_inline_class_prompts(p2, pred, j, len(classes), False, p, args)
+        regions.append((p2.prompt, p2.negative_prompt))
+
+    assert regions == expected
+
+
+@pytest.mark.parametrize("cls", ["face", "eyes"])
+def test_a_main_lora_named_in_a_dropped_append_block_stays(cls):
+    # "Use LoRAs from main prompt" leaves out a LoRA that the tab names: here
+    # only for the class of its block.
+    from adetailer.args import ADetailerArgs
+
+    runtime = _load_script(
+        methods=_INLINE_PROMPT_METHODS, functions=_INLINE_PROMPT_FUNCTIONS,
+        assigns=_INLINE_PROMPT_ASSIGNS, get_i=lambda _p: 0,
+    )
+    script = runtime.AfterDetailerScript()
+    main = "portrait <lora:style:0.8>"
+    p = SimpleNamespace(
+        prompt=main, all_prompts=[main], negative_prompt="", all_negative_prompts=[""],
+    )
+    args = ADetailerArgs(
+        ad_model="faces.pt", ad_prompt="[CLASS=hand] five fingers [/CLASS]",
+        ad_prompt_append="[CLASS=face] <lora:style:0.3> smile [/CLASS]", ad_use_main_loras=True,
+    )
+    p2 = SimpleNamespace()
+    script.i2i_prompts_replace(p2, *script.get_prompt(p, args), 0)
+    script._apply_inline_class_prompts(
+        p2, SimpleNamespace(class_names=[cls]), 0, 1, False, p, args
+    )
+
+    assert "[" not in p2.prompt
+    assert "<lora:style:0.8>" in p2.prompt
+    assert ("smile" in p2.prompt) is (cls == "face")
 
 
 @pytest.mark.parametrize(
@@ -5811,6 +6034,41 @@ def test_use_bbox_as_mask_of_the_tab_reaches_the_detector(tmp_path, use_bbox_mas
     script.run_detailer_on_image(image, args, save=False)
 
     assert seen == [use_bbox_mask]
+
+
+@pytest.mark.parametrize("excluding", [False, True])
+@pytest.mark.parametrize("model", ["parts.pt", "mediapipe_face_features"])
+def test_the_detection_settings_of_the_tab_reach_the_detector(tmp_path, model, excluding):
+    # None of them at its default. The excluded classes count only with
+    # "Exclude selected (NOT)" ticked; MediaPipe has no detection resolution.
+    from adetailer.args import ADetailerArgs
+
+    run, image = _nan_standalone(tmp_path)
+    script = _script_of(run)
+    seen = []
+
+    def yolo(*_args, **kwargs):
+        seen.append([
+            kwargs[name] for name in ("confidence", "classes", "exclude_classes", "imgsz")
+        ])
+        return SimpleNamespace(preview=None)
+
+    def mediapipe(_model, _image, confidence, *, classes, exclude_classes):
+        seen.append([confidence, classes, exclude_classes])
+        return SimpleNamespace(preview=None)
+
+    script._postprocess_image_inner.__func__.__globals__.update(
+        ultralytics_predict=yolo, mediapipe_predict=mediapipe
+    )
+    args = ADetailerArgs(
+        ad_model=model, ad_confidence=0.45, ad_detection_resolution=1024,
+        ad_model_classes="eyes", ad_model_classes_excluded="hand",
+        ad_model_classes_exclude=excluding,
+    )
+    script.run_detailer_on_image(image, args, save=False)
+
+    expected = [0.45, "eyes", "hand" if excluding else ""]
+    assert seen == [expected if args.is_mediapipe() else [*expected, 1024]]
 
 
 def test_standalone_run_reports_a_nan_error_instead_of_nothing_detected(tmp_path):
@@ -13738,6 +13996,8 @@ _EXTRA_FOLDERS = [
     ('""', ("",)),
     # An apostrophe can be part of the name.
     ("it's here'|y", ("it's here'", "y")),
+    # A null, from the API or typed in config.json: the WebUIs keep it.
+    (None, ("",)),
 ]
 
 
@@ -14306,6 +14566,31 @@ def test_the_detailer_pass_keeps_reforges_advanced_model_sampling_scripts(saved_
     assert "some_other_script" not in kept
     assert ("dynamic_prompting" in kept) is (saved_names != "")
     assert len(runner.alwayson_scripts) == len(files)
+
+
+@pytest.mark.parametrize("saved_names", [None, "dynamic_prompting", ""])
+def test_the_detailer_pass_keeps_forge_neos_lora_control(saved_names):
+    # Its file is named control.py: known by its folder, or a script of
+    # another extension with that common name would run in the pass too.
+    from adetailer.args import BUILTIN_SCRIPT, SCRIPT_DEFAULT
+
+    data = {} if saved_names is None else {"ad_script_names": saved_names}
+    runtime = _load_script(
+        methods={"script_filter", "script_args_copy"}, copy=copy,
+        opts=SimpleNamespace(data=data),
+        SCRIPT_DEFAULT=SCRIPT_DEFAULT, BUILTIN_SCRIPT=BUILTIN_SCRIPT,
+    )
+    neo = SimpleNamespace(
+        filename="webui/extensions-builtin/sd_forge_lora_schedule/scripts/control.py"
+    )
+    other = SimpleNamespace(filename="webui/extensions/other/scripts/control.py")
+    p = SimpleNamespace(scripts=SimpleNamespace(alwayson_scripts=[other, neo]), script_args=[])
+
+    filtered, _args = runtime.AfterDetailerScript().script_filter(
+        p, SimpleNamespace(ad_controlnet_model="None")
+    )
+
+    assert filtered.alwayson_scripts == [neo]
 
 
 def _script_filter_of(only_selected=True):

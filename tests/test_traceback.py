@@ -165,6 +165,29 @@ def test_error_report_takes_any_launch_arguments(monkeypatch):
     assert ad_traceback.sys_info()["Commandline"] == [None, "--api-auth", "<hidden>", b"x"]
 
 
+@pytest.mark.parametrize(
+    ("functions", "version", "commit"),
+    [
+        # AUTOMATIC1111 has both, Forge Neo only the first one: the error of
+        # the missing one also threw away the version already read.
+        ({"git_tag": "v1.10.1", "commit_hash": "82a973c0"}, "v1.10.1", "82a973c0"),
+        ({"git_tag": "neo 2.34"}, "neo 2.34", "Unknown"),
+        ({"commit_hash": "82a973c0"}, "Unknown (too old or vladmandic)", "82a973c0"),
+        ({}, "Unknown (too old or vladmandic)", "Unknown"),
+    ],
+)
+def test_error_report_names_the_version_the_webui_gives(monkeypatch, functions, version, commit):
+    launch = ModuleType("launch")
+    for name, value in functions.items():
+        setattr(launch, name, lambda value=value: value)
+    monkeypatch.setitem(sys.modules, "launch", launch)
+    monkeypatch.setattr(ad_traceback, "library_version", dict)
+
+    info = ad_traceback.sys_info()
+
+    assert (info["Version"], info["Commit"]) == (version, commit)
+
+
 class _MissingEntry(KeyError):
     pass
 
