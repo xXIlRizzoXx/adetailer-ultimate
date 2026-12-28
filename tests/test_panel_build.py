@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from adetailer.args import ALL_ARGS
+from adetailer.args import ALL_ARGS, ADetailerArgs
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -88,16 +88,29 @@ def wiring(demo, config, components):
     # listens to, the ones it reads, its fixed arguments and the tab whose
     # state it reads and writes.
     names = {c["id"]: c["props"].get("elem_id") for c in config["components"]}
+    checkboxes = {c["id"] for c in config["components"] if c["type"] == "checkbox"}
     states = [c._id for c in components[2:]]
-    found = {"on_generate_click": [], "on_widget_change": []}
+    found = {"on_generate_click": [], "on_widget_change": [], "checkboxes": []}
     for i, dep in enumerate(config["dependencies"]):
         fn = demo.fns[dep.get("id", i)].fn
         name = getattr(getattr(fn, "func", None), "__name__", "")
+        # Gradio 3: [id]; Gradio 4: [[id, event]].
+        targets = [t[0] if isinstance(t, (list, tuple)) else t for t in dep["targets"]]
+        if targets and targets == dep["inputs"] and checkboxes.issuperset(targets):
+            # A checkbox that only reads itself: "Use separate ..." and the
+            # like, which lock and unlock their own fields.
+            gives = [fn(on) for on in (True, False)]
+            found["checkboxes"].append({
+                "box": names[targets[0]],
+                "fields": [names[o] for o in dep["outputs"]],
+                "editable": [
+                    [u["interactive"] for u in (g if isinstance(g, tuple) else (g,))]
+                    for g in gives
+                ],
+            })
         if name not in found:
             continue
         state, *values = dep["inputs"]
-        # Gradio 3: [id]; Gradio 4: [[id, event]].
-        targets = [t[0] if isinstance(t, (list, tuple)) else t for t in dep["targets"]]
         found[name].append({
             **fn.keywords,
             "targets": [names[t] for t in targets],
@@ -347,6 +360,56 @@ def test_every_field_of_a_tab_reaches_its_own_generation(built, panel, mode):
         }
         for tab in range(2) for attr in ALL_ARGS.attrs
     ]
+
+
+@pytest.mark.parametrize(("panel", "mode"), [(0, "txt2img"), (1, "img2img")])
+def test_a_use_separate_checkbox_unlocks_its_own_fields(built, panel, mode):
+    # Nothing looked at which fields a checkbox locks: with the CFG scale one
+    # leading to the steps, every test passed. "Use separate checkpoint", "VAE"
+    # and "text encoder" lock nothing, on purpose.
+    fields = {
+        "ad_inpaint_only_masked": ["ad_inpaint_only_masked_padding"],
+        "ad_use_inpaint_width_height": ["ad_inpaint_width", "ad_inpaint_height"],
+        "ad_use_resolution_scale": ["ad_resolution_scale"],
+        "ad_use_steps": ["ad_steps"],
+        "ad_use_cfg_scale": ["ad_cfg_scale"],
+        "ad_use_sampler": ["ad_sampler", "ad_scheduler"],
+        "ad_use_noise_multiplier": ["ad_noise_multiplier"],
+        "ad_use_clip_skip": ["ad_clip_skip"],
+    }
+    assert built["panels"][panel]["wiring"]["checkboxes"] == [
+        {
+            "box": _field(mode, tab, box),
+            "fields": [_field(mode, tab, attr) for attr in attrs],
+            "editable": [[True] * len(attrs), [False] * len(attrs)],
+        }
+        for tab in range(2) for box, attrs in fields.items()
+    ]
+
+
+def test_the_factory_values_of_the_panel_are_the_ones_of_the_api(built):
+    # Written twice, in aaaaaa/ui.py and in adetailer/args.py: a new
+    # installation and an API request must start from the same values.
+    defaults = ADetailerArgs()
+    # The only ones that differ, on purpose.
+    panel_only = {
+        "ad_checkpoint": "Use same checkpoint",
+        "ad_vae": "Use same VAE",
+        "ad_text_encoder": "Use same text encoder",
+        "ad_sampler": "Euler a",  # the first one of the WebUI
+    }
+    first = {**panel_only, "ad_model": "face_yolov8n.pt"}
+    second = {**panel_only, "ad_tab_enable": False}
+    assert {
+        tab: {
+            attr: value for attr, value in values.items()
+            if value != getattr(defaults, attr)
+        }
+        for tab, values in built["factory"].items()
+    } == {
+        "txt2img:0": first, "txt2img:1": second,
+        "img2img:0": first, "img2img:1": second,
+    }
 
 
 def test_remembered_settings_come_back_in_their_own_field_tab_and_panel(built):

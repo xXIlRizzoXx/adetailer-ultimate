@@ -995,6 +995,36 @@ def test_preview_detects_with_the_confidence_and_resolution_of_the_tab(
     assert seen == expected[: 2 if combine else 1]
 
 
+def test_combined_preview_tints_the_shape_of_the_masks(host, monkeypatch):
+    # With "Combine all tabs" the colour of the tab fills the mask and not the
+    # box around it. A mask that cannot be drawn is skipped without a message.
+    def predict(path, **_kwargs):
+        top = 0 if path == "models/face.pt" else 200
+        mask = Image.new("L", (400, 400))
+        mask.paste(255, (180, top + 60, 260, top + 140))
+        return SimpleNamespace(
+            bboxes=[[80, top + 20, 360, top + 180]], confidences=[0.9],
+            masks=[mask], preview=None,
+        )
+
+    callback = _wired_preview(monkeypatch, predict, _plain_picture=lambda *_args: None)
+    image, status, _boxes = callback(
+        Image.new("RGB", (400, 400), "white"), True,
+        "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert "Tab1: 1" in status
+    assert "Tab2: 1" in status
+    # Inside each mask: red for the 1st tab, green for the 2nd.
+    red, green, blue = image.getpixel((220, 100))
+    assert red > max(green, blue)
+    red, green, blue = image.getpixel((220, 300))
+    assert green > max(red, blue)
+    # Inside each box, outside its mask.
+    assert image.getpixel((320, 100)) == (255, 255, 255)
+    assert image.getpixel((320, 300)) == (255, 255, 255)
+
+
 @pytest.mark.parametrize("second_tab_runs", [False, True])
 def test_combined_preview_reports_a_failed_detector(host, monkeypatch, second_tab_runs):
     # With "Combine all tabs", a tab whose detector failed (a model file removed

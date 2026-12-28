@@ -15545,6 +15545,29 @@ def test_xyz_axes_reach_every_tab_and_keep_the_old_labels(data, tabs):
         assert pc._ad_xyz_enable is expected_value
 
 
+@pytest.mark.parametrize(
+    ("label", "main", "prompts"),
+    [
+        ("Prompt S/R (AD 1st)", False, ("a red hat", "red lines")),
+        ("Prompt S/R (AD 1st and main prompt)", True, ("a blue hat", "blue lines")),
+    ],
+)
+def test_only_the_main_prompt_sr_axis_changes_the_main_prompt(label, main, prompts):
+    # The two axes differ in one value only. With the main prompt changed by
+    # both, each cell of the grid would start from another picture.
+    runtime, grid = _xyz_runtime({"ad_max_models": 2})
+    # A class of the script itself.
+    runtime.make_axis_on_xyz_grid.__globals__["PromptSR"] = _prompt_sr_class()
+    runtime.make_axis_on_xyz_grid()
+    axis = {x.label: x for x in grid.axis_options}[f"[ADetailer] {label}"]
+
+    p = SimpleNamespace(prompt="a red hat", negative_prompt="red lines")
+    axis.apply(p, "blue", ["red", "blue"])
+
+    assert (p.prompt, p.negative_prompt) == prompts
+    assert p._ad_xyz_prompt_sr == [("red", "blue", main)]
+
+
 def test_the_xyz_masked_content_axis_sets_the_1st_tab():
     from adetailer.args import INPAINT_MASKED_CONTENT, ADetailerArgs
 
