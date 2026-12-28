@@ -217,7 +217,7 @@ def remembered(i, attr, widget, k):
             return next(m for m in ui.get_cn_models() if kind in m)
         return ui.cn_module_choices[kind][-1]
     if isinstance(widget, gr.Checkbox):
-        return bool(PICK[k]) if i % 2 else not PICK[k]
+        return bool(PICK[k]) if boxes.index(attr) % 2 else not PICK[k]
     if isinstance(widget, gr.Slider):
         steps = round((widget.maximum - widget.minimum) / widget.step)
         value = widget.minimum + widget.step * ((i + (3 * k if steps > 9 else k)) % (steps + 1))
@@ -232,6 +232,10 @@ def remembered(i, attr, widget, k):
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
     panels = build()
+    boxes = [
+        attr for attr in ALL_ARGS.attrs
+        if isinstance(getattr(tabs["txt2img", 0], attr), gr.Checkbox)
+    ]
     saved = {
         f"{mode}:{n}": {
             attr: remembered(i, attr, getattr(w, attr), k)
@@ -255,6 +259,18 @@ with warnings.catch_warnings(record=True) as caught:
         for attr in (*ALL_ARGS.attrs, "ad_model_classes_dropdown")
         if getattr(getattr(w, attr), "do_not_save_to_config", False) is not True
     ]
+    # A second start, for the checkboxes: the first one tells only the odd ones
+    # from the even ones. Each tab gets one binary digit of the box's number.
+    saved_again = {
+        tab: {**values, **{attr: bool(n >> k + 1 & 1) for n, attr in enumerate(boxes)}}
+        for k, (tab, values) in enumerate(saved.items())
+    }
+    persistence._STATE_FILE.write_text(json.dumps(saved_again), encoding="utf-8")
+    build()
+    restored_again = {
+        f"{mode}:{n}": {attr: getattr(w, attr).value for attr in ALL_ARGS.attrs}
+        for (mode, n), w in tabs.items()
+    }
     # Valid JSON with something else in place of the text of the classes.
     kept = {"ad_model": "face_yolov8n.pt", "ad_prompt": "kept"}
     persistence._STATE_FILE.write_text(json.dumps({
@@ -285,6 +301,8 @@ print("RESULT" + json.dumps({
     "saved": saved,
     "factory": factory,
     "restored": restored,
+    "saved again": saved_again,
+    "restored again": restored_again,
     "unflagged": unflagged,
     "classes not text": classes_not_text,
     "guide": isinstance(guide, gr.Blocks),
@@ -426,6 +444,15 @@ def test_remembered_settings_come_back_in_their_own_field_tab_and_panel(built):
     for mask in (saved, restored):
         assert all(t["ad_mask_min_ratio"] != t["ad_mask_max_ratio"] for t in mask.values())
     assert restored == saved
+    # Two fields with the same values everywhere could take each other's place:
+    # "Use separate VAE" showing what "Use separate checkpoint" had, unseen.
+    again = built["saved again"]
+    kept = [
+        str([tab[attr] for tab in (*saved.values(), *again.values())])
+        for attr in ALL_ARGS.attrs
+    ]
+    assert len(set(kept)) == len(kept)
+    assert built["restored again"] == again
 
 
 def test_remembered_classes_that_are_not_text_do_not_stop_the_panel(built):

@@ -140,8 +140,8 @@ def _fake_tasks_api(seen):
     vision = SimpleNamespace(
         FaceDetector=factory,
         FaceLandmarker=factory,
-        FaceDetectorOptions=lambda **kw: kw,
-        FaceLandmarkerOptions=lambda **kw: kw,
+        FaceDetectorOptions=seen.update,
+        FaceLandmarkerOptions=seen.update,
         RunningMode=SimpleNamespace(IMAGE=0),
     )
     return SimpleNamespace(BaseOptions=BaseOptions, vision=vision)
@@ -166,8 +166,10 @@ def test_model_asset_in_non_ascii_folder_loads_and_is_kept(
 
     if which == "detector":
         assert detector._get_face_detector(0.3) is not None
+        assert seen["min_detection_confidence"] == 0.3
     else:
         assert detector._get_face_landmarker(0.3, 20) is not None
+        assert seen["min_face_detection_confidence"] == 0.3
     assert asset.exists()
     assert seen["buffer"] == asset.read_bytes()
 
@@ -493,8 +495,13 @@ def _run_face_short(monkeypatch, stub):
     fake_mp.Image = lambda image_format, data: data
     fake_mp.ImageFormat = SimpleNamespace(SRGB="srgb")
     monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
-    monkeypatch.setattr(detector, "_get_face_detector", lambda *_: stub)
-    return mediapipe_predict("mediapipe_face_short", Image.new("RGB", (200, 200)))
+
+    def get_detector(confidence):
+        assert confidence == 0.4
+        return stub
+
+    monkeypatch.setattr(detector, "_get_face_detector", get_detector)
+    return mediapipe_predict("mediapipe_face_short", Image.new("RGB", (200, 200)), 0.4)
 
 
 @pytest.mark.parametrize(
@@ -1178,7 +1185,14 @@ def _fake_face_mesh(request, monkeypatch, _clean_feature_cache):
         for name in ("mediapipe.tasks", "mediapipe.tasks.python"):
             monkeypatch.setitem(sys.modules, name, None)
         landmarker = None
-    monkeypatch.setattr(detector, "_get_face_landmarker", lambda *_: landmarker)
+
+    # The path the WebUIs use today: without this the tab's confidence could be
+    # lost there and only the legacy one would tell.
+    def get_landmarker(confidence, _max_faces):
+        assert confidence == 0.4
+        return landmarker
+
+    monkeypatch.setattr(detector, "_get_face_landmarker", get_landmarker)
 
 
 @pytest.mark.usefixtures("_fake_face_mesh")

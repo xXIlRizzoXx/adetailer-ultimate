@@ -434,11 +434,25 @@ def test_reset_answers_every_output_and_only_the_reset_tabs_lose_their_preset(
 ):
     tabs = 3
     preset_widgets = [tuple(Component() for _ in range(10)) for _ in range(tabs)]
+    all_widgets = [widgets() for _ in range(tabs)]
+    paste_buttons = [Component() for _ in range(tabs)]
+    clipboard = Component()
     callbacks["_wire_presets"](
-        [widgets() for _ in range(tabs)], preset_widgets,
-        [Component() for _ in range(tabs)], Component(), tabs,
+        all_widgets, preset_widgets, paste_buttons, clipboard, tabs
     )
     button = preset_widgets[tab][6]
+    # Where each value goes: with two of the lists swapped, "(none)" went into
+    # the name box and the preset dropdown was emptied.
+    assert button.inputs == [preset_widgets[tab][8]]  # this tab's "Reset every tab"
+    assert button.outputs == [
+        *(p[7] for p in preset_widgets),  # status
+        *(p[0] for p in preset_widgets),  # preset
+        *(p[4] for p in preset_widgets),  # name
+        clipboard,
+        *paste_buttons,
+        *(getattr(w, attr) for w in all_widgets for attr in ALL_ARGS.attrs),
+        *(w.ad_model_classes_dropdown for w in all_widgets),
+    ]
 
     result = button.callback(reset_all)
 
