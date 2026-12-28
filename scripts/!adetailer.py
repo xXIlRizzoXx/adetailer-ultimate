@@ -6,6 +6,7 @@ import sys
 import textwrap
 import time
 import traceback
+import weakref
 from collections.abc import Sequence
 from copy import copy
 from functools import partial
@@ -2252,16 +2253,73 @@ def _restore_stitched_references(p) -> None:
         pass
 
 
+def _main_model_key():
+    """The same for the main model, loaded or not; "" when unknown. Asked
+    before a pass: during it the WebUI has the tab's own choices there."""
+    data = getattr(sys.modules.get("modules.sd_models"), "model_data", None)
+    return str(getattr(data, "forge_loading_parameters", None) or "")
+
+
+def _stitch_again(p, p2):
+    """What has Image Stitch encode its pictures again, from the originals,
+    into the main model that the WebUI has just loaded for the pass `p2`, or
+    None when there is nothing to encode. For the pictures that were lost
+    before the pass: a hires fix or a refiner with another model had already
+    taken the main one's place."""
+    stitch, wanted = _image_stitch(), _main_model_key()
+    if stitch is None or not wanted:
+        return None
+    runner = getattr(p, "scripts", None)
+    script = next(
+        (s for s in getattr(runner, "alwayson_scripts", None) or [] if isinstance(s, stitch)),
+        None,
+    )
+    if script is None:
+        return None
+    args = p.script_args[script.args_from : script.args_to]
+    if len(args) < 2 or not (args[0] and args[1]):  # off, or without pictures
+        return None
+
+    def encode(model):
+        tried = getattr(p, "_ad_stitch_tried", None)
+        if _loaded_model_key() != wanted or (tried is not None and tried() is model):
+            return
+        # Once for each load of the model: with its reference option off it
+        # keeps none. A weak reference, not to hold the model in memory.
+        p._ad_stitch_tried = weakref.ref(model)
+        # And at the next Generate Image Stitch encodes them for the main one.
+        p._ad_model_changed = True
+        job = copy(p2)
+        # The host's empties the whole WebUI's, the main generation's too.
+        job.clear_prompt_cache = lambda: None
+        stitch.cached_parameters = ()
+        try:
+            script.process(job, *args)
+        except Exception:  # noqa: BLE001 — without them, as before
+            model.ref_latents.clear()
+            # Forge Neo up to October 2026 leaves it on after an error.
+            sys.modules["backend.args"].dynamic_args.is_referencing = False
+
+    return encode
+
+
 def _stitched_references_in_pass(p, p2):
     """The same for a later pass on the same image, or on the next one of
     Batch size, by a tab without a model of its own: the main model is loaded
     again inside process_images(p2), so its pictures go back between that and
     the prompts, when the host calls p2.setup_conds(). Only into the model
-    they were encoded for. Returns what takes the hook off `p2`, which is used
-    again for the next region, or None when nothing was needed."""
+    they were encoded for. When none were kept from the main model, Image
+    Stitch encodes them again (_stitch_again). Returns what takes the hook off
+    `p2`, which is used again for the next region, or None when nothing was
+    needed."""
     try:
         saved = getattr(p, "_ad_stitched", None)
         if not saved or not saved[2] or not getattr(p, "_ad_model_changed", False):
+            saved = None
+        elif saved[2] != (_main_model_key() or saved[2]):
+            saved = None  # kept from another model, such as the hires fix's
+        encode = None if saved else _stitch_again(p, p2)
+        if not saved and encode is None:
             return None
         host = p2.setup_conds
         own = vars(p2).get("setup_conds")  # another extension's
@@ -2270,7 +2328,9 @@ def _stitched_references_in_pass(p, p2):
             try:
                 model = _pass_model()
                 latents = getattr(model, "ref_latents", None)
-                if latents == [] and _loaded_model_key() == saved[2]:
+                if latents == [] and not saved:
+                    encode(model)
+                elif latents == [] and _loaded_model_key() == saved[2]:
                     model.ref_latents = list(saved[0])
             except Exception:  # noqa: BLE001 — without them, as before
                 pass

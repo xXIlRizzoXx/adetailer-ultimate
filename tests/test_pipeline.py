@@ -14,6 +14,7 @@ import random
 import re
 import sys
 import time
+import weakref
 from collections import OrderedDict
 from contextlib import nullcontext
 from copy import copy
@@ -81,7 +82,8 @@ _MODEL_CHANGE_FUNCTIONS = {
     "_image_stitch", "_save_stitched_references", "_restore_stitched_references",
     "_forget_stitched_references", "_drop_distilled_cfg", "_keep_distilled_cfg",
     "_distilled_cfg_uses",
-    "_loaded_model_key", "_stitched_references_in_pass",
+    "_loaded_model_key", "_stitched_references_in_pass", "_main_model_key",
+    "_stitch_again",
     # And the "stop after this image" request, hidden while a pass starts.
     "_finish_despite_stop",
     # And the LoRA weights that change during a pass, of Forge Neo.
@@ -128,7 +130,7 @@ def _load_runtime(**host_globals):
                 method.decorator_list = []
             selected.append(node)
     namespace = {
-        "Path": Path, "sys": sys, "re": re, "Image": Image,
+        "Path": Path, "sys": sys, "re": re, "Image": Image, "weakref": weakref,
         "is_img2img_inpaint": lambda _p: False, **_NETWORK_HASHES, **host_globals,
     }
     module = ast.Module(body=selected, type_ignores=[])
@@ -937,7 +939,10 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
                     if getattr(d, "id", "") == "staticmethod"
                 ]
             selected.append(node)
-    namespace = {"Path": Path, "sys": sys, "re": re, **_NETWORK_HASHES, **host_globals}
+    namespace = {
+        "Path": Path, "sys": sys, "re": re, "weakref": weakref, **_NETWORK_HASHES,
+        **host_globals,
+    }
     module = ast.Module(body=selected, type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), str(_SCRIPT_PATH), "exec"), namespace)
     return SimpleNamespace(**namespace)

@@ -8,8 +8,10 @@ AUTOMATIC1111 and Forge Neo have it. No WebUI, no model.
 
 from __future__ import annotations
 
+import gc
 import re
 import sys
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -325,6 +327,10 @@ def test_a_sampler_that_cannot_be_made_again_never_stops_the_batch(monkeypatch, 
 # ── Forge Neo: the pictures of Image Stitch ─────────────────────────────────
 
 
+class _Engine(SimpleNamespace):
+    """A model loaded, which a weak reference can follow as the host's."""
+
+
 class _NeoWithImageStitch:
     """Forge Neo with an edit model, as far as its references go: the loaded
     model holds the pictures Image Stitch encoded, a prompt that is encoded
@@ -335,7 +341,13 @@ class _NeoWithImageStitch:
     def __init__(self, monkeypatch, tab):
         self.tab = tab
         self.dynamic = _forge_neo(monkeypatch)
-        self.data = SimpleNamespace(sd_model=None)
+        neo = self
+
+        class ModelData(SimpleNamespace):
+            # The model of the settings, loaded or not.
+            forge_loading_parameters = property(lambda _self: neo.wanted)
+
+        self.data = ModelData(sd_model=None)
         monkeypatch.setitem(
             sys.modules, "modules.sd_models", SimpleNamespace(model_data=self.data)
         )
@@ -343,7 +355,6 @@ class _NeoWithImageStitch:
         self.cache = {}  # the class's own, shared by the generations
         self.stitched = 0  # pictures encoded
         self.encoded = []  # main prompts encoded
-        neo = self
 
         class ImageStitch:  # the host's own process()
             cached_parameters = None
@@ -365,7 +376,7 @@ class _NeoWithImageStitch:
     def reload(self):
         if self.loaded != self.wanted:
             self.dynamic.reset()
-            self.data.sd_model = SimpleNamespace(ref_latents=[], ini_latent=None)
+            self.data.sd_model = _Engine(ref_latents=[], ini_latent=None)
             self.loaded = self.wanted
             self.data.forge_hash = str(self.wanted)
 
@@ -612,6 +623,318 @@ def test_a_webui_without_what_the_pictures_need_runs_the_pass_as_before(monkeypa
     p2 = SimpleNamespace()
     assert given(SimpleNamespace(_ad_model_changed=True, _ad_stitched=([1], (), "x")), p2) is None
     assert vars(p2) == {}
+
+
+class _NeoAgain(_NeoTabs):
+    """The same after another model has drawn the last part of the image
+    (`then`: a hires fix, or a refiner), with Image Stitch as a script of the
+    main generation: Forge Neo's own process(), its picture gallery in the
+    script's arguments, and one prompt cache for the whole WebUI.
+    ``encodes``: False with the edit model's reference option off."""
+
+    def __init__(self, monkeypatch, tabs, *, encodes=True, older=False, **kwargs):
+        super().__init__(monkeypatch, tabs, **kwargs)
+        self.encodes, self.breaks = encodes, False
+        self.asked = 0  # times Image Stitch ran
+        self.tries = 0  # times it encoded, with or without a result
+        self.emptied = 0  # times the WebUI's prompt cache was emptied
+        self.dynamic.is_referencing = False
+        neo = self
+
+        class ImageStitch:
+            cached_parameters = None
+            args_from, args_to = (1, 4) if older else (1, 3)
+
+            def process(self, p, enable, references, *_max_dim):
+                neo.asked += 1
+                assert len(_max_dim) == older
+                pictures = list(references or []) if enable and neo.loaded[1] else []
+                key = (neo.wanted, tuple(map(id, pictures))) if pictures else None
+                if ImageStitch.cached_parameters == key:
+                    return
+                p.clear_prompt_cache()
+                model = neo.data.sd_model
+                model.ref_latents.clear()
+                ImageStitch.cached_parameters = key
+                if not pictures:
+                    return
+                neo.tries += 1
+                neo.dynamic.is_referencing = True
+                if neo.encodes:
+                    model.ref_latents.append(pictures[0])
+                if neo.breaks:
+                    # Up to October 2026 the host leaves it on here.
+                    raise RuntimeError("out of memory")
+                if neo.encodes:
+                    model.ref_latents.extend(pictures[1:])
+                neo.dynamic.is_referencing = False
+
+        self.stitch = ImageStitch
+
+    def empty_cache(self):
+        self.emptied += 1
+        self.cache = {}
+
+    def on_pass(self):
+        self.p2.clear_prompt_cache = self.empty_cache
+        super().on_pass()
+
+    def load(self, model, refiner=False):
+        """Another model takes the main one's place, whose choices are back
+        in the settings right after: a hires fix, or a refiner, which leaves
+        the references the main one was sampling with."""
+        main, self.wanted = self.wanted, model
+        sampling = list(self.dynamic.ref_latents)
+        self.reload()
+        if refiner:
+            self.dynamic.ref_latents = sampling
+        self.wanted = main
+
+    def generate(  # noqa: PLR0913
+        self, then=None, *, pictures=(_PHOTO,), enabled=True, images=1, batches=1,
+        found=True, button=False, refiner=False,
+    ):
+        """One Generate: what each region was redrawn with, and what the main
+        model holds for each batch. ``found``: ADetailer has regions to
+        detail. ``button``: the gallery's hires button, which leaves the model
+        loaded where it is."""
+        self.passes, mains = [], []
+        job = self.job(main=("1girl",) * images)
+        if not found:
+            job.classes = []
+        script = self.stitch()
+        job.p.seed = 1
+        job.p.script_args = ("another script's", enabled, list(pictures), 1024, "more")
+        job.p.clear_prompt_cache = self.empty_cache
+
+        def process(p):
+            script.process(p, *job.p.script_args[script.args_from : script.args_to])
+
+        job.p.scripts = SimpleNamespace(
+            alwayson_scripts=[SimpleNamespace(), script],
+            before_process=lambda _p: None, postprocess=lambda _p, _processed: None,
+            process=process,
+        )
+        if not button:
+            self.reload()
+        job.start()
+        process(job.p)
+        for n in range(batches):
+            if not button:
+                self.reload()
+            _host_before_process_batch(job, n)
+            mains.append(list(self.data.sd_model.ref_latents))
+            self.encode("a girl", {})
+            if then:
+                self.load(then, refiner)
+            for i in range(images):
+                emptied = self.emptied
+                job.image_parameters(i)
+                if i < images - 1:
+                    assert self.emptied == emptied  # by no pass
+        assert all("setup_conds" not in vars(p2) for p2 in self.p2s)
+        assert self.dynamic.is_referencing is False
+        self.p = job.p
+        return [refs for _n, refs in self.passes], mains
+
+
+_KLEIN_TAB = ("another edit model", True)
+_WITH = [_PHOTO]
+
+
+@pytest.mark.parametrize("older", [False, True])
+@pytest.mark.parametrize("images", [1, 2])
+@pytest.mark.parametrize("then", [None, _VAE_TAB, _KLEIN_TAB, _SDXL_TAB])
+def test_the_image_stitch_pictures_are_there_after_another_model_drew_the_image(
+    monkeypatch, then, images, older
+):
+    # A hires fix or a refiner with another checkpoint, VAE or text encoder:
+    # the main model came back inside the first pass without the pictures,
+    # and none had been kept from it.
+    neo = _NeoAgain(monkeypatch, [None], older=older)
+
+    passes, mains = neo.generate(then, batches=2, images=images)
+
+    assert passes == [_WITH] * 4 * images
+    assert mains[0] == _WITH
+    # Encoded again once for each time the main model is loaded.
+    assert neo.tries == (3 if then else 1)
+    # And the next Generate starts with them.
+    assert neo.generate(then) == ([_WITH] * 2, [_WITH])
+
+
+@pytest.mark.parametrize("then", [_KLEIN_TAB, _SDXL_TAB])
+def test_the_image_stitch_pictures_are_there_after_a_refiner(monkeypatch, then):
+    # txt2img and img2img, without any hires fix.
+    neo = _NeoAgain(monkeypatch, [None, None])
+
+    assert neo.generate(then, refiner=True, batches=2) == ([_WITH] * 8, [_WITH] * 2)
+    # And the main generation still has the references it was sampling with.
+    assert neo.dynamic.ref_latents == _WITH
+
+
+@pytest.mark.parametrize("then", [None, _VAE_TAB, _KLEIN_TAB, _SDXL_TAB])
+def test_only_the_tabs_on_the_main_model_have_the_pictures_encoded_again(monkeypatch, then):
+    neo = _NeoAgain(monkeypatch, [None, _SDXL_TAB, None])
+    assert neo.generate(then)[0] == [_WITH, _WITH, [], [], _WITH, _WITH]
+
+    neo = _NeoAgain(monkeypatch, [_KLEIN_TAB, None])
+    assert neo.generate(then)[0] == [[], [], _WITH, _WITH]
+
+
+def test_a_tab_on_the_hires_checkpoint_is_not_given_the_pictures(monkeypatch):
+    # "With hires fix, detail with the hires checkpoint": the model loaded is
+    # already the tab's, and the pictures are not encoded for it.
+    neo = _NeoAgain(monkeypatch, [_KLEIN_TAB])
+
+    assert neo.generate(_KLEIN_TAB)[0] == [[], []]
+    assert neo.tries == 1
+
+
+@pytest.mark.parametrize("then", [None, _KLEIN_TAB])
+def test_pictures_the_webui_had_already_lost_are_encoded_again(monkeypatch, then):
+    # A hires fix with another model and nothing to detail: Image Stitch
+    # believes its pictures are still in the main model, loaded again since.
+    neo = _NeoAgain(monkeypatch, [None])
+    neo.generate(_KLEIN_TAB, found=False)
+
+    # The main picture of this Generate is the WebUI's own limit.
+    assert neo.generate(then) == ([_WITH] * 2, [[]])
+    # The one after has them everywhere.
+    assert neo.generate(then) == ([_WITH] * 2, [_WITH])
+
+
+def test_pictures_kept_from_another_model_are_not_given_to_the_main_one(monkeypatch):
+    # The gallery's hires button leaves the hires model of the last Generate
+    # loaded, and Image Stitch encodes into that one.
+    old, new = object(), object()
+    neo = _NeoAgain(monkeypatch, [None, _SDXL_TAB, None])
+    neo.generate(_KLEIN_TAB, pictures=[old], found=False)
+    process = neo.stitch.process
+
+    def encode(self, p, enable, references, *args):
+        # What is encoded depends on the model: tell the two apart.
+        process(self, p, enable, [(neo.loaded[0], pic) for pic in references], *args)
+
+    neo.stitch.process = encode
+    passes, mains = neo.generate(_KLEIN_TAB, pictures=[new], button=True)
+
+    assert mains == [[(_KLEIN_TAB[0], new)]]
+    assert passes == [[("main", new)]] * 2 + [[]] * 2 + [[("main", new)]] * 2
+
+
+def test_the_main_generation_keeps_its_prompts_in_cache(monkeypatch):
+    # Image Stitch empties the WebUI's prompt cache each time it encodes.
+    neo = _NeoAgain(monkeypatch, [None, None])
+
+    neo.generate(_KLEIN_TAB, images=2)
+
+    assert neo.tries == 2
+    assert neo.emptied == 1  # by the main generation's own process()
+
+
+@pytest.mark.parametrize("off", [{"pictures": ()}, {"enabled": False}])
+def test_without_pictures_in_image_stitch_nothing_is_encoded(monkeypatch, off):
+    neo = _NeoAgain(monkeypatch, [None])
+
+    assert neo.generate(_KLEIN_TAB, images=2, **off) == ([[]] * 4, [[]])
+    assert neo.tries == neo.emptied == 0
+    # By the main generation only, before its image and after the passes.
+    assert neo.asked == 2
+
+
+def test_with_the_reference_option_off_the_pictures_are_tried_once_per_load(monkeypatch):
+    # The model keeps none of them: each region would encode them again.
+    neo = _NeoAgain(monkeypatch, [None, None], encodes=False)
+    assert neo.generate(images=3)[0] == [[]] * 12
+    assert neo.tries == 2
+
+    neo = _NeoAgain(monkeypatch, [None, _SDXL_TAB, None], encodes=False)
+    assert neo.generate(_KLEIN_TAB)[0] == [[]] * 6
+    assert neo.tries == 3
+
+
+@pytest.mark.parametrize("then", [None, _KLEIN_TAB])
+def test_after_an_error_in_image_stitch_the_next_generation_has_the_pictures(monkeypatch, then):
+    neo, two = _NeoAgain(monkeypatch, [None]), [_PHOTO, _CROP]
+    neo.generate(_KLEIN_TAB, pictures=two, found=False)
+    neo.breaks = True
+    # Out of memory at the second picture: the regions are redrawn without
+    # the first one too, and generate() checks that the host is not left
+    # adding their crops to the pictures.
+    assert neo.generate(then, pictures=two, images=2)[0] == [[]] * 4
+
+    neo.breaks = False
+    assert neo.generate(then, pictures=two) == ([two] * 2, [two])
+
+
+def test_a_failed_first_region_leaves_the_pictures_to_the_second(monkeypatch):
+    neo = _NeoAgain(monkeypatch, [None], fails=(0,))
+
+    assert neo.generate(_KLEIN_TAB)[0] == ["failed", _WITH]
+
+
+def test_a_refiner_inside_the_pass_is_not_given_the_pictures(monkeypatch):
+    # The refiner takes the model's place while the pass samples, and the
+    # host calls setup_conds() a second time for it.
+    neo = _NeoAgain(monkeypatch, [None])
+    refined = []
+    on_pass = neo.on_pass
+
+    def with_refiner():
+        on_pass()
+        neo.load(_KLEIN_TAB)
+        neo.p2.setup_conds()
+        refined.append(list(neo.data.sd_model.ref_latents))
+
+    neo.on_pass = with_refiner
+
+    assert neo.generate(_KLEIN_TAB)[0] == [_WITH] * 2
+    assert refined == [[]] * 2
+
+
+def test_the_model_tried_is_not_kept_in_memory(monkeypatch):
+    # Several GB: the WebUI must be able to free it, whoever still has `p`.
+    neo = _NeoAgain(monkeypatch, [None])
+    neo.generate(_KLEIN_TAB)
+    model = weakref.ref(neo.data.sd_model)
+    assert neo.p._ad_stitch_tried() is model()
+
+    neo.data.sd_model = None
+    gc.collect()
+
+    assert model() is None
+
+
+@pytest.mark.parametrize("case", ["no loading parameters", "no scripts", "another WebUI"])
+def test_a_webui_without_what_image_stitch_needs_runs_the_pass_as_before(monkeypatch, case):
+    neo = _NeoAgain(monkeypatch, [None])
+    if case == "no loading parameters":
+        del type(neo.data).forge_loading_parameters
+    elif case == "another WebUI":
+        neo.stitch.__name__ = "AnotherScript"
+    else:
+        # As "Run ADetailer on an image", which has none.
+        start = neo.job
+
+        def without(**host):
+            job = start(**host)
+            inner = job.script._postprocess_image_inner
+
+            def pass_without(p, *args, **kwargs):
+                runner, p.scripts = p.scripts, None
+                try:
+                    return inner(p, *args, **kwargs)
+                finally:
+                    p.scripts = runner
+
+            job.script._postprocess_image_inner = pass_without
+            return job
+
+        neo.job = without
+
+    assert neo.generate(_KLEIN_TAB)[0] == [[]] * 2
+    assert neo.tries == 1
 
 
 # ── AUTOMATIC1111: Token merging ────────────────────────────────────────────
