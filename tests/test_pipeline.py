@@ -731,6 +731,45 @@ def test_host_error_after_a_cancel_counts_as_the_cancel(cancel_flag):
     assert pp.image.tobytes() == before.tobytes()
 
 
+@pytest.mark.parametrize(
+    ("error", "line"),
+    [
+        (
+            TypeError("unsupported operand type(s) for *: 'NoneType' and 'Tensor'"),
+            "[-] ADetailer: region cancelled.\n",
+        ),
+        (
+            RuntimeError("CUDA [out of] memory\nsecond line"),
+            "[-] ADetailer: region cancelled; meanwhile it failed "
+            "(RuntimeError: CUDA [out of] memory).\n",
+        ),
+        (
+            TypeError("bad argument"),
+            "[-] ADetailer: region cancelled; meanwhile it failed "
+            "(TypeError: bad argument).\n",
+        ),
+    ],
+)
+def test_the_line_of_a_cancelled_region_names_only_a_real_error(error, line, capsys):
+    # "(TypeError)" at each Interrupt on Forge Neo read as a fault of the
+    # extension, and a real error during a cancel did not say what it was.
+    state = SimpleNamespace(
+        interrupted=False, skipped=False, job_count=0,
+        assign_current_image=lambda _image: None,
+    )
+
+    def process_images(_p):
+        state.interrupted = True
+        raise error
+
+    run, pp, before = _detailer(state, process_images, n_masks=2)
+    assert run() is False
+    assert pp.image.tobytes() == before.tobytes()
+    err = capsys.readouterr().err
+    assert line in err
+    assert err.count("region cancelled") == 1
+
+
 @pytest.mark.parametrize(("start", "expected"), [(-1, 2), (0, 2), (3, 5)])
 def test_region_count_is_added_to_the_host_job_count(start, expected):
     # A standalone job begins at the host's "not counted yet" value, -1.

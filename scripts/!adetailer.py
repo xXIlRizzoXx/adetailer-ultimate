@@ -6166,11 +6166,15 @@ class AfterDetailerScript(scripts.Script):
                             setattr(p2, name, getattr(i2i, name))
                     p2.color_corrections = None
                     continue
-                # Type name only: rich would parse "[...]" in the message.
-                print(
-                    f"[-] ADetailer: region cancelled ({type(e).__name__}).",
-                    file=sys.stderr,
-                )
+                # The missing latent is how Forge Neo ends a cancelled pass: no
+                # error to name. Any other one is told, as the cancel hides it.
+                cancelled = "[-] ADetailer: region cancelled"
+                if not (isinstance(e, TypeError) and "NoneType" in str(e)):
+                    detail = (str(e).strip().splitlines() or [""])[0]
+                    detail = detail.encode("ascii", "replace").decode("ascii")[:160]
+                    cancelled += f"; meanwhile it failed ({type(e).__name__}: {detail})"
+                # Not print(): rich would parse "[...]" in the message.
+                sys.stderr.write(f"{cancelled}.\n")
                 processed = None
                 break
             finally:

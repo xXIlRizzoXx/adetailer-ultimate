@@ -87,6 +87,7 @@ Changes made after v26.2.0+plus.10 on the way to plus.11. They are not on the Re
 
 - **The error panel is readable for a `KeyError` too.** Python shows the text of that error in quotes, so ADetailer's panel came out as one line of thousands of characters with `\n` written in it, for example with a `.pt` file that is not a detector on an Ultralytics that fails that way. Covered by the offline tests only.
 - **The error panel shows the version of Forge Neo.** It always said "Unknown (too old or vladmandic)", also on an up-to-date WebUI: Forge Neo does not give its commit where ADetailer looks, and the version already read was thrown away with it. "Commit" stays "Unknown" there. Covered by the offline tests only.
+- **Interrupting or skipping a detailer pass on Forge Neo no longer prints "(TypeError)".** When you stop a region before its first step, Forge Neo ends the pass with an error of its own, and ADetailer named it: `region cancelled (TypeError)` looked like a fault. The line is now `region cancelled.` When something really fails while the pass is being cancelled, the line gives the error with its text, not only its type. What is done is unchanged: the picture stays as it was before the pass. Covered by the offline tests only.
 
 **Fixed: remembered settings**
 
