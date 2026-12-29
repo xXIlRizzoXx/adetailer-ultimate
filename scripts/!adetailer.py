@@ -1993,6 +1993,29 @@ def _hires_button_runs_main(p) -> bool:
         return False
 
 
+def _load_main_for_hires_button(p) -> None:
+    """Forge / Forge Neo, the gallery's hires button: load the main model when
+    it is the one about to redraw and another one is loaded."""
+    reload = getattr(modules.sd_models, "forge_model_reload", None)
+    if reload is not None and _forge_other_model_pending() and _hires_button_runs_main(p):
+        reload()
+
+
+def _main_for_next_hires_batch(p) -> None:
+    """The same after the last image of a batch, when Batch count has another
+    one. Forge Neo loads the main model again before each batch, but not for
+    this button with a "Hires Checkpoint": the next one was redrawn with the
+    model that a tab of this one had left."""
+    if (
+        getattr(p, "txt2img_upscale", False)
+        and getattr(p, "iteration", 0) + 1 < getattr(p, "n_iter", 1)
+        and getattr(p, "batch_index", 0) + 1 >= getattr(p, "batch_size", 1)
+        and not state.interrupted
+        and not getattr(state, "stopping_generation", False)
+    ):
+        _load_main_for_hires_button(p)
+
+
 def _pass_needs_only_8(p2) -> bool:
     """Whether the file of the pass's checkpoint says for sure that its VAE
     needs multiples of 8 only (Flux.2, Mugen and the others are not read as
@@ -5183,12 +5206,11 @@ class AfterDetailerScript(scripts.Script):
         # loaded, and the button took it for the main one. Load the main one
         # first, also with ADetailer off now. Once: postprocess_image() calls
         # this again on a copy of p, with the model of the last pass loaded.
+        # The next batches of Batch count: _main_for_next_hires_batch().
         if not getattr(p, "txt2img_upscale", False) or getattr(p, "_ad_main_back", False):
             return
         p._ad_main_back = True
-        reload = getattr(modules.sd_models, "forge_model_reload", None)
-        if reload is not None and _forge_other_model_pending() and _hires_button_runs_main(p):
-            reload()
+        _load_main_for_hires_button(p)
 
     @rich_traceback
     def process(self, p, *args_):
@@ -6477,6 +6499,7 @@ class AfterDetailerScript(scripts.Script):
                     _forget_stitched_references()
 
             self.write_params_txt(params_txt_content)
+            _main_for_next_hires_batch(p)
 
     def postprocess_image_after_composite(self, p, pp: PPImage, *args_):  # noqa: ARG002
         # Settings > ADetailer "... keep the transparency of the picture" with

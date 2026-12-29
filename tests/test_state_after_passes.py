@@ -1580,3 +1580,24 @@ def test_a_pass_runs_as_before_where_lora_control_cannot(case):
 
     assert job.script._postprocess_image_inner(job.p, SimpleNamespace(image=job.image), args)
     assert job.weights == [{"style": [0.8] * 5}] * 2
+
+
+@pytest.mark.parametrize("fails", [(), (1,)])
+def test_the_hires_button_has_the_main_model_back_for_each_image(fails):
+    # Batch count 3: a tab's own checkpoint is loaded by each region's pass,
+    # and Forge Neo draws the next image with the model it finds. Also after a
+    # region that failed; not after the last image, where nothing is drawn.
+    events = []
+    job = _Host([_tab()], fails=fails, on_pass=lambda: events.append("tab's model"))
+    host = job.script.postprocess_image.__globals__
+    host["_load_main_for_hires_button"] = lambda _p: events.append("main model")
+    job.p.txt2img_upscale, job.p.n_iter = True, 3
+    job.start()
+
+    for batch in range(3):
+        _host_before_process_batch(job, batch)
+        events.append("image")
+        job.image_parameters()
+
+    image = ["image", "tab's model", "tab's model"]
+    assert events == [*image, "main model", *image, "main model", *image]

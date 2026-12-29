@@ -771,10 +771,11 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         functions = {*functions, "_own_checkpoint", "_hires_checkpoint", "_hires_modules"}
     if "get_i2i_p" in methods:
         functions = {*functions, "_own_checkpoint"}
-    # And the hook of the gallery's hires button, which asks for the main model.
-    if "before_process" in methods:
+    # And the hooks for the gallery's hires button, which ask for the main model.
+    if {"before_process", "postprocess_image"} & set(methods):
         functions = {
             *functions, "_hires_button_runs_main", "_forge_other_model_pending",
+            "_load_main_for_hires_button", "_main_for_next_hires_batch",
             *({"_hires_modules"} - set(host_globals)),
         }
     # And the scripts of the pass, with Forge Neo's LoRA Control.
@@ -27313,9 +27314,8 @@ def _hires_button(  # noqa: PLR0913
     *, hires=None, hires_modules=None, overrides=None, loaded="tab", host="forge",
     **extra,
 ):
-    """before_process() of the script for the hires button of the gallery, with
-    ``loaded`` as the model in memory: (the script, p, the models loaded by the
-    hook). ``host``: "forge", "old" (Forge without forge_model_reload) or
+    """The script's hooks for the hires button of the gallery, with ``loaded``
+    as the model in memory: (the script, p, the models loaded by the hooks). ``host``: "forge", "old" (Forge without forge_model_reload) or
     "a1111"."""
     main, tab, other = (SimpleNamespace(name=name) for name in ("main", "tab", "other"))
     infos = {"main": main, "main [abc]": main, "tab": tab, "other": other}
@@ -27401,6 +27401,46 @@ def test_the_hires_button_does_not_load_the_main_model_again_after_its_image():
     vars(copy_p).update(vars(p))
     after.before_process(copy_p)
     assert loaded == []
+
+
+@pytest.mark.parametrize(
+    ("case", "loads"),
+    [
+        # Batch count 2, after the first image: the tab's own checkpoint is
+        # the model loaded, and Forge Neo loads nothing for the next one.
+        ({"hires": "main"}, ["main"]),
+        ({"hires": "main", "hires_modules": ["/m/VAE/a"]}, ["main"]),
+        ({"hires": "main", "loaded": "main"}, []),
+        # The WebUI loads what these ask for while it draws.
+        ({"hires": "other"}, []),
+        ({"hires": "main", "hires_modules": []}, []),
+        ({"hires": "main", "overrides": {"sd_model_checkpoint": "other"}}, []),
+        # Not after the last image, nor between those of one Batch size.
+        ({"hires": "main", "iteration": 1}, []),
+        ({"hires": "main", "batch_size": 2}, []),
+        ({"hires": "main", "batch_size": 2, "batch_index": 1}, ["main"]),
+        # No other image comes.
+        ({"hires": "main", "interrupted": True}, []),
+        ({"hires": "main", "stopping_generation": True}, []),
+        # A generation with a hires fix, and the other WebUIs.
+        ({"hires": "main", "txt2img_upscale": False}, []),
+        ({"hires": "main", "host": "old"}, []),
+        ({"hires": "main", "host": "a1111"}, []),
+    ],
+)
+def test_the_hires_button_redraws_the_next_images_with_the_main_model_too(case, loads):
+    flags = {"interrupted": False, "stopping_generation": False}
+    flags = {name: case.get(name, off) for name, off in flags.items()}
+    script, p, loaded = _hires_button(**{
+        "iteration": 0, "n_iter": 2, "batch_size": 1, "batch_index": 0,
+        **{name: value for name, value in case.items() if name not in flags},
+    })
+    after_image = script.before_process.__globals__["_main_for_next_hires_batch"]
+    after_image.__globals__["state"] = SimpleNamespace(**flags)
+
+    after_image(p)
+
+    assert loaded == loads
 
 
 def _own_vae_override(vae, *, ticked=True, forge=False):
@@ -27728,7 +27768,10 @@ def test_the_docs_say_when_automatic1111_asks_to_finish_the_image():
         ("CHANGELOG.md", '- **Interrupt with "stop after the current image" finishes'),
     ):
         entry = _doc_line(doc, words)
-        for fact in ("Batch count 2 or more", "hires fix", "a grid", "stops at once"):
+        for fact in (
+            "Batch count 2 or more", "hires fix", "the Batch tab of img2img", "a grid",
+            "stops at once",
+        ):
             assert fact in entry, (doc, fact)
         assert "With a single image and no hires fix, a click during the main image" in entry
     short = _doc_line("README.md", "**Interrupt and Skip behave predictably**")

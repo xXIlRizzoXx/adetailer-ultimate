@@ -1528,7 +1528,8 @@ def test_combined_preview_labels_are_drawn_without_the_area_helper(host, monkeyp
     callback = _wired_preview(monkeypatch, predict)
     drawn = _drawn_labels(monkeypatch)
     image, _status, _boxes = callback(
-        Image.new("RGB", (128, 128), "white"), True,
+        # Wide enough for the whole label also with a font wider than Arial.
+        Image.new("RGB", (512, 128), "white"), True,
         "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
     )
 

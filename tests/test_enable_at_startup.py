@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from adetailer.args import SCRIPT_DEFAULT
+
 _ROOT = Path(__file__).resolve().parents[1]
 _UI_PATH = _ROOT / "aaaaaa" / "ui.py"
 _SCRIPT_PATH = _ROOT / "scripts" / "!adetailer.py"
@@ -299,7 +301,7 @@ def _registered_options(ui, **host):
         gr=gr,
         ADETAILER="ADetailer",
         OptionDiv=None,
-        SCRIPT_DEFAULT="the default scripts",
+        SCRIPT_DEFAULT=SCRIPT_DEFAULT,
         BBOX_SORTBY=["None"],
         BBOX_SORTBY_MORE=["Off"],
         INPAINT_BBOX_MATCH_MODES=["Off"],
@@ -363,7 +365,10 @@ _OPTION_DEFAULTS = {
     "ad_apply_prompt_from_image": False,
     "ad_apply_keep_transparency": False,
     "ad_only_selected_scripts": True,
-    "ad_script_names": "the default scripts",  # adetailer.args.SCRIPT_DEFAULT
+    "ad_script_names": (
+        "dynamic_prompting,dynamic_thresholding,lora_block_weight,negpip,"
+        "wildcard_recursive,wildcards"
+    ),
     "ad_bbox_sortby": "None",
     "ad_bbox_sortby_more": "Off",
     "ad_drop_overlapping_detections": 0.0,

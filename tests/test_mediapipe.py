@@ -174,6 +174,51 @@ def test_model_asset_in_non_ascii_folder_loads_and_is_kept(
     assert seen["buffer"] == asset.read_bytes()
 
 
+@pytest.mark.parametrize("which", ["detector", "landmarker"])
+def test_a_detector_already_made_is_used_again_only_at_its_own_confidence(
+    monkeypatch, tmp_path, which
+):
+    # With the confidence left out of what the cache asks for, a tab at 0.7
+    # got the detector of the tab at 0.3 before it, and no test looked.
+    asset = tmp_path / "model.bin"
+    asset.write_bytes(b"x")
+    seen = {}
+    monkeypatch.setitem(sys.modules, "mediapipe.tasks.python", _fake_tasks_api(seen))
+    _fresh_detectors(monkeypatch)
+    monkeypatch.setattr(detector, "_ensure_model", lambda *_: str(asset))
+    get, option = {
+        "detector": (detector._get_face_detector, "min_detection_confidence"),
+        "landmarker": (
+            lambda confidence: detector._get_face_landmarker(confidence, 20),
+            "min_face_detection_confidence",
+        ),
+    }[which]
+
+    low = get(0.3)
+    assert seen[option] == 0.3
+    high = get(0.7)
+    assert seen[option] == 0.7
+    assert high is not low
+    assert get(0.3) is low
+    assert get(0.7) is high
+
+
+def test_the_landmarker_already_made_is_not_used_for_another_number_of_faces(
+    monkeypatch, tmp_path
+):
+    asset = tmp_path / "model.bin"
+    asset.write_bytes(b"x")
+    seen = {}
+    monkeypatch.setitem(sys.modules, "mediapipe.tasks.python", _fake_tasks_api(seen))
+    _fresh_detectors(monkeypatch)
+    monkeypatch.setattr(detector, "_ensure_model", lambda *_: str(asset))
+
+    one = detector._get_face_landmarker(0.3, 1)
+    assert detector._get_face_landmarker(0.3, 20) is not one
+    assert seen["num_faces"] == 20
+    assert detector._get_face_landmarker(0.3, 1) is one
+
+
 def _block_mediapipe(monkeypatch):
     """Make every `import mediapipe...` fail, as with MediaPipe missing or broken."""
     for name in [k for k in sys.modules if k == "mediapipe" or k.startswith("mediapipe.")]:
@@ -1208,6 +1253,16 @@ def test_face_mesh_finds_each_face_where_it_is():
     assert [m.getpixel(c) for m, c in zip(result.masks, [(40, 40), (150, 60)])] == [255, 255]
     assert result.confidences == [1.0, 1.0]
     assert result.preview.size == (200, 100)
+
+
+@pytest.mark.usefixtures("_fake_face_mesh")
+def test_face_features_detect_at_the_confidence_of_the_tab():
+    # _fake_face_mesh accepts only 0.4, which is not the default.
+    result = mediapipe_predict(
+        "mediapipe_face_features", Image.new("RGB", (200, 100)), 0.4, classes="eyes"
+    )
+
+    assert result.class_names == ["eyes", "eyes"]
 
 
 @pytest.mark.usefixtures("_fake_face_mesh")
