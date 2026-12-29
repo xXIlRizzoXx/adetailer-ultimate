@@ -6418,8 +6418,11 @@ class AfterDetailerScript(scripts.Script):
             handed_over = getattr(dummy, "extra_images", None)
             if isinstance(handed_over, list) and handed_over:
                 kept = getattr(p, "_ad_script_extras", None) or ([], [])
-                kept[0].extend(handed_over)
-                kept[1].extend(getattr(dummy, "infotexts", None) or [])
+                pictures, texts = _pictures_not_in(
+                    kept[0], handed_over, getattr(dummy, "infotexts", None) or []
+                )
+                kept[0].extend(pictures)
+                kept[1].extend(texts)
                 p._ad_script_extras = kept
 
         # The detailer passes overwrite the main image's Soft Inpainting
@@ -6595,12 +6598,13 @@ class AfterDetailerScript(scripts.Script):
             and isinstance(getattr(processed, "extra_images", None), list)
         ):
             p._ad_script_extras = None
-            processed.extra_images.extend(kept[0])
+            pictures, kept_texts = _pictures_not_in(processed.extra_images, *kept)
+            processed.extra_images.extend(pictures)
             texts = getattr(processed, "infotexts", None)
             if isinstance(texts, list):
                 missing = len(processed.images) - len(texts)
                 texts.extend([getattr(processed, "info", "") or ""] * missing)
-                texts.extend(kept[1])
+                texts.extend(kept_texts)
 
         # Settings > ADetailer "Show detection previews in the results
         # gallery": add the previews kept during the job after the generated
@@ -6647,6 +6651,18 @@ class AfterDetailerScript(scripts.Script):
                 pass
             images_list.append(image)
             infotexts.insert(start + k, text)
+
+
+def _pictures_not_in(present, pictures, texts):
+    """The ``pictures`` that are not already in ``present``, with their
+    ``texts``. Forge Neo's PiD keeps its list on p since its update of
+    2026-12-26: it gives the same pictures again to each stand-in result (made
+    with a copy of p) and to the real one."""
+    seen = {id(picture) for picture in present}
+    new = [n for n, picture in enumerate(pictures) if id(picture) not in seen]
+    if len(texts) != len(pictures):  # not one text per picture: as they are
+        return [pictures[n] for n in new], (list(texts) if new else [])
+    return [pictures[n] for n in new], [texts[n] for n in new]
 
 
 def _own_checkpoint(args: ADetailerArgs) -> "str | None":

@@ -759,6 +759,9 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     # API request through this helper: load it with them.
     if {"process", "postprocess_image", "is_ad_enabled", "get_args"} & set(methods):
         methods = {*methods, "_drop_api_default_tab"}
+    # And the pictures another script gave to the stand-in result, once each.
+    if {"postprocess", "postprocess_image"} & set(methods):
+        functions = {*functions, "_pictures_not_in"}
     # And the Auto class-guard, which reads the per-class lines without comments.
     if "_apply_auto_class_guard" in methods:
         functions = {*functions, "_strip_host_comments"}
@@ -7858,8 +7861,10 @@ def test_the_docs_say_the_pid_picture_reaches_the_results():
     docs = _public_docs()
     changelog = docs["CHANGELOG.md"]
     stable = changelog[: changelog.index("## v26.2.0+plus.9.beta.3")]
-    entry = next(s for s in stable.splitlines() if s.startswith("- **") and "PiD Integrated" in s)
-    assert 'the picture of "PiD Integrated" reaches the results' in entry
+    entry = next(
+        s for s in stable.splitlines()
+        if s.startswith("- **") and 'the picture of "PiD Integrated" reaches the results' in s
+    )
     assert "`-pid` suffix" in entry
     assert "mixed up" not in entry
     readme = docs["README.md"]
@@ -18335,9 +18340,25 @@ class _PiD:
         self.results.clear()
 
 
+class _PiDKeptOnP:
+    # The same since Forge Neo's commit 02d5c33c (2026-12-26): the list is on
+    # p, new at the first batch only, and postprocess takes it off the p it
+    # gets, which is a copy for the stand-in result of postprocess_image().
+    def add(self, p, image, info):
+        if p.iteration == 0:
+            p.pid_extras = []
+        p.pid_extras.append((image, info))
+
+    def postprocess(self, p, processed, *_args):
+        if extras := vars(p).pop("pid_extras", None):
+            processed.extra_images[:0] = [image for image, _ in extras]
+            first = len(processed.images)
+            processed.infotexts[first:first] = [info for _, info in extras]
+
+
 def _generate_with_pid(
     enabled=True, previews=True, batches=1, batch_size=1, result=_NeoProcessed,
-    masks=0, **fields,
+    masks=0, pid=None, **fields,
 ):
     """A job in the host's order of hooks: post_sample, postprocess_image of
     each image, the real result, postprocess. Returns it, the PiD pictures
@@ -18381,7 +18402,7 @@ def _generate_with_pid(
         return True
 
     script._postprocess_image_inner = inner
-    pid = _PiD()
+    pid = pid or _PiD()
 
     class Runner:  # PiD is a built-in extension: it runs before ADetailer.
         def postprocess(self, p, processed):
@@ -18405,7 +18426,10 @@ def _generate_with_pid(
         p.iteration = iteration
         picture = Image.new("RGB", (32, 32), "red")
         pid_images.append(picture)
-        pid.results.append((picture, f"pid pass {iteration}"))
+        if hasattr(pid, "add"):
+            pid.add(p, picture, f"pid pass {iteration}")
+        else:
+            pid.results.append((picture, f"pid pass {iteration}"))
         for index in range(batch_size):
             p.batch_index = index
             pp = SimpleNamespace(image=Image.new("RGB", (8, 8), "blue"))
@@ -18448,6 +18472,24 @@ def test_each_batch_keeps_the_picture_it_handed_to_the_stand_in_result(batches, 
         *(f"preview {n}" for n in range(total)),
         *(f"pid pass {n}" for n in range(batches)),
     ]
+
+
+@pytest.mark.parametrize("previews", [True, False])
+@pytest.mark.parametrize(("batches", "batch_size"), [(1, 1), (2, 1), (3, 1), (2, 2)])
+def test_a_picture_kept_on_p_reaches_the_real_result_once(batches, batch_size, previews):
+    # Forge Neo's PiD gave the same picture to every stand-in result and to
+    # the real one: the gallery showed it two times or more.
+    processed, pictures, p = _generate_with_pid(
+        batches=batches, batch_size=batch_size, previews=previews, pid=_PiDKeptOnP()
+    )
+    total = batches * batch_size
+    assert processed.extra_images == pictures
+    assert processed.infotexts == [
+        *(f"image {n}" for n in range(total)),
+        *(f"preview {n}" for n in range(total) if previews),
+        *(f"pid pass {n}" for n in range(batches)),
+    ]
+    assert not getattr(p, "_ad_script_extras", None)
 
 
 def test_the_stand_in_result_keeps_nothing_in_the_default_list_of_the_host():
