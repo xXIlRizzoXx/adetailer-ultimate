@@ -140,8 +140,8 @@ def _fake_tasks_api(seen):
     vision = SimpleNamespace(
         FaceDetector=factory,
         FaceLandmarker=factory,
-        FaceDetectorOptions=lambda **kw: kw,
-        FaceLandmarkerOptions=lambda **kw: kw,
+        FaceDetectorOptions=seen.update,
+        FaceLandmarkerOptions=seen.update,
         RunningMode=SimpleNamespace(IMAGE=0),
     )
     return SimpleNamespace(BaseOptions=BaseOptions, vision=vision)
@@ -166,10 +166,57 @@ def test_model_asset_in_non_ascii_folder_loads_and_is_kept(
 
     if which == "detector":
         assert detector._get_face_detector(0.3) is not None
+        assert seen["min_detection_confidence"] == 0.3
     else:
         assert detector._get_face_landmarker(0.3, 20) is not None
+        assert seen["min_face_detection_confidence"] == 0.3
     assert asset.exists()
     assert seen["buffer"] == asset.read_bytes()
+
+
+@pytest.mark.parametrize("which", ["detector", "landmarker"])
+def test_a_detector_already_made_is_used_again_only_at_its_own_confidence(
+    monkeypatch, tmp_path, which
+):
+    # With the confidence left out of what the cache asks for, a tab at 0.7
+    # got the detector of the tab at 0.3 before it, and no test looked.
+    asset = tmp_path / "model.bin"
+    asset.write_bytes(b"x")
+    seen = {}
+    monkeypatch.setitem(sys.modules, "mediapipe.tasks.python", _fake_tasks_api(seen))
+    _fresh_detectors(monkeypatch)
+    monkeypatch.setattr(detector, "_ensure_model", lambda *_: str(asset))
+    get, option = {
+        "detector": (detector._get_face_detector, "min_detection_confidence"),
+        "landmarker": (
+            lambda confidence: detector._get_face_landmarker(confidence, 20),
+            "min_face_detection_confidence",
+        ),
+    }[which]
+
+    low = get(0.3)
+    assert seen[option] == 0.3
+    high = get(0.7)
+    assert seen[option] == 0.7
+    assert high is not low
+    assert get(0.3) is low
+    assert get(0.7) is high
+
+
+def test_the_landmarker_already_made_is_not_used_for_another_number_of_faces(
+    monkeypatch, tmp_path
+):
+    asset = tmp_path / "model.bin"
+    asset.write_bytes(b"x")
+    seen = {}
+    monkeypatch.setitem(sys.modules, "mediapipe.tasks.python", _fake_tasks_api(seen))
+    _fresh_detectors(monkeypatch)
+    monkeypatch.setattr(detector, "_ensure_model", lambda *_: str(asset))
+
+    one = detector._get_face_landmarker(0.3, 1)
+    assert detector._get_face_landmarker(0.3, 20) is not one
+    assert seen["num_faces"] == 20
+    assert detector._get_face_landmarker(0.3, 1) is one
 
 
 def _block_mediapipe(monkeypatch):
@@ -346,6 +393,110 @@ def test_corrupt_model_asset_is_still_discarded_and_not_reported(
     assert "could not be loaded" not in capsys.readouterr().err
 
 
+def _broken_asset(monkeypatch, tmp_path, which):
+    """A saved model file large enough but damaged, read by the real
+    _ensure_model, without a connection: (file, one detection)."""
+    model_dir = tmp_path / "some user" / "adetailer" / "adetailer" / "_mediapipe_models"
+    model_dir.mkdir(parents=True)
+    _native_library_api(
+        monkeypatch, lambda signatures=(): object(), ValueError("corrupt model")
+    )
+    monkeypatch.setattr(detector, "_MODEL_DIR", model_dir)
+    monkeypatch.setattr(detector, "_DOWNLOAD_FAILED", set())
+    monkeypatch.setattr(detector, "_MISSING_SAID", {})
+    monkeypatch.setattr(detector, "_STUCK_SAID", set())
+    monkeypatch.setattr(detector, "_BROKEN_SAID", set(), raising=False)
+    asked = _fake_requests(monkeypatch, error=OSError("unreachable"))
+    asset, model = {
+        "detector": (detector._FACE_DETECTOR_ASSET, "mediapipe_face_short"),
+        "landmarker": (detector._FACE_LANDMARKER_ASSET, "mediapipe_face_mesh"),
+    }[which]
+    placed = model_dir / asset[0]
+    placed.write_bytes(b"x" * asset[2])
+    image = Image.new("RGB", (64, 64))
+
+    def detect():
+        assert mediapipe_predict(model, image).bboxes == []
+
+    return placed, detect, asked
+
+
+@pytest.mark.parametrize("which", ["detector", "landmarker"])
+def test_a_damaged_model_file_is_not_removed_in_silence(
+    monkeypatch, tmp_path, capsys, which
+):
+    # A file put by hand, damaged but as large as a real one: it was deleted
+    # without a line, and the image looked like one without a face.
+    placed, detect, asked = _broken_asset(monkeypatch, tmp_path, which)
+
+    detect()
+
+    captured = capsys.readouterr()
+    assert not placed.exists()
+    assert captured.err == (
+        f"[-] ADetailer: MediaPipe model file {placed.name!r} did not load"
+        " (damaged or incomplete), so it was removed. The next detection"
+        " downloads it again.\n"
+    )
+    assert captured.out == ""
+    assert asked == []
+    # The next one: the download, told as for any missing file.
+    detect()
+    captured = capsys.readouterr()
+    assert "trying to download MediaPipe model" in captured.out
+    assert "couldn't obtain MediaPipe model" in captured.err
+    assert "did not load" not in captured.err
+
+
+@pytest.mark.parametrize("which", ["detector", "landmarker"])
+def test_a_damaged_model_file_that_cannot_be_removed_is_told_once(
+    monkeypatch, tmp_path, capsys, which
+):
+    # Read-only or held by another program: every image looked like one
+    # without a face, for good, without a line.
+    placed, detect, asked = _broken_asset(monkeypatch, tmp_path, which)
+    state = _fake_webui_job(monkeypatch, "20260101100000")
+    locked = [True]
+    unlink = detector.Path.unlink
+
+    def no_unlink(self, *args, **kwargs):
+        if locked[0] and self.name == placed.name:
+            raise PermissionError(13, "Permission denied", str(self))
+        return unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(detector.Path, "unlink", no_unlink)
+    told = (
+        "[-] ADetailer: MediaPipe model file"
+        f" 'adetailer/adetailer/_mediapipe_models/{placed.name}' did not load"
+        " (damaged or incomplete) and could not be removed (read-only or in"
+        " use by another program). Remove or replace it manually to use this"
+        " detector.\n"
+    )
+
+    for n in range(3):
+        detect()
+        assert capsys.readouterr().err == (told if n == 0 else "")
+    # The next generation: the short reminder, once.
+    state.job_timestamp = "20260101100500"
+    for n in range(2):
+        detect()
+        err = capsys.readouterr().err
+        assert err.count("is still missing") == (1 if n == 0 else 0)
+        assert "did not load" not in err
+    assert placed.exists()
+    assert asked == []
+
+    # Taken out by hand, then another damaged copy: told anew.
+    locked[0] = False
+    placed.unlink()
+    detect()
+    capsys.readouterr()
+    placed.write_bytes(b"x" * 4_000_000)
+    locked[0] = True
+    detect()
+    assert capsys.readouterr().err == told
+
+
 class _ClampingFaceDetector:
     """A stub tasks FaceDetector for a 200x200 image and one face per entry of
     ``faces`` (true x, y, width, height, score). Like MediaPipe's, it clamps the
@@ -389,8 +540,13 @@ def _run_face_short(monkeypatch, stub):
     fake_mp.Image = lambda image_format, data: data
     fake_mp.ImageFormat = SimpleNamespace(SRGB="srgb")
     monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
-    monkeypatch.setattr(detector, "_get_face_detector", lambda *_: stub)
-    return mediapipe_predict("mediapipe_face_short", Image.new("RGB", (200, 200)))
+
+    def get_detector(confidence):
+        assert confidence == 0.4
+        return stub
+
+    monkeypatch.setattr(detector, "_get_face_detector", get_detector)
+    return mediapipe_predict("mediapipe_face_short", Image.new("RGB", (200, 200)), 0.4)
 
 
 @pytest.mark.parametrize(
@@ -1003,6 +1159,167 @@ def test_iris_is_simply_not_found_without_iris_landmarks(monkeypatch, groups, co
     assert result.class_names == ["eyes"]
 
 
+# The face mesh corners of the fake faces below: the outline of the face, its
+# eyes (the right one is on the left of the image) and its mouth.
+_LIPS = [(61, 146), (146, 91), (91, 181), (181, 61)]
+_MESH_CORNERS = [
+    ((10, 152, 234, 454), 0, 0, 30),
+    ((33, 7, 163, 144), -12, -8, 4),
+    ((263, 249, 390, 373), 12, -8, 4),
+    ((61, 146, 91, 181), 0, 15, 5),
+]
+
+
+def _mesh_face(cx, cy, count):
+    """The landmarks, 0..1 as MediaPipe gives them, of a face around pixel
+    (cx, cy) of a 200x100 image. Half a pixel in, as they are cut to integers."""
+    points = [(cx, cy)] * count
+    for ids, dx, dy, r in _MESH_CORNERS:
+        x, y = cx + dx, cy + dy
+        for i, xy in zip(ids, ((x - r, y - r), (x + r, y - r), (x + r, y + r), (x - r, y + r))):
+            points[i] = xy
+    return [SimpleNamespace(x=(x + 0.5) / 200, y=(y + 0.5) / 100) for x, y in points]
+
+
+@pytest.fixture(params=["tasks", "solutions"])
+def _fake_face_mesh(request, monkeypatch, _clean_feature_cache):
+    """A fake MediaPipe, with the current or the legacy API, that finds two
+    faces and a third one with every landmark on the same pixel."""
+    count = 478 if request.param == "tasks" else 468
+    dot = [SimpleNamespace(x=0.5, y=0.5)] * count
+    faces = [_mesh_face(40, 40, count), _mesh_face(150, 60, count), dot]
+    if request.param == "tasks":
+        _fake_connections(monkeypatch, **_ALL_GROUPS, FACE_LANDMARKS_LIPS=_LIPS)
+        fake_mp = sys.modules["mediapipe"]
+        fake_mp.Image = lambda image_format, data: data
+        fake_mp.ImageFormat = SimpleNamespace(SRGB="srgb")
+
+        def detect(data):
+            assert data.shape == (100, 200, 3)
+            return SimpleNamespace(face_landmarks=faces)
+
+        landmarker = SimpleNamespace(detect=detect)
+    else:
+
+        class FaceMesh:
+            def __init__(self, static_image_mode, max_num_faces, min_detection_confidence):
+                assert static_image_mode
+                assert min_detection_confidence == 0.4
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return None
+
+            def process(self, data):
+                assert data.shape == (100, 200, 3)
+                found = [SimpleNamespace(landmark=face) for face in faces]
+                return SimpleNamespace(multi_face_landmarks=found)
+
+        fake_mp = ModuleType("mediapipe")
+        fake_mp.solutions = SimpleNamespace(
+            face_mesh=SimpleNamespace(
+                FaceMesh=FaceMesh,
+                FACEMESH_LEFT_EYE=_LEFT_EYE,
+                FACEMESH_RIGHT_EYE=_RIGHT_EYE,
+                FACEMESH_LIPS=_LIPS,
+            )
+        )
+        monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+        for name in ("mediapipe.tasks", "mediapipe.tasks.python"):
+            monkeypatch.setitem(sys.modules, name, None)
+        landmarker = None
+
+    # The path the WebUIs use today: without this the tab's confidence could be
+    # lost there and only the legacy one would tell.
+    def get_landmarker(confidence, _max_faces):
+        assert confidence == 0.4
+        return landmarker
+
+    monkeypatch.setattr(detector, "_get_face_landmarker", get_landmarker)
+
+
+@pytest.mark.usefixtures("_fake_face_mesh")
+def test_face_mesh_finds_each_face_where_it_is():
+    # mediapipe_predict swallows every error: a detector that is broken, or
+    # that mixes up x and y, only looks like "nothing detected" or a mask in
+    # the wrong place.
+    result = mediapipe_predict("mediapipe_face_mesh", Image.new("RGB", (200, 100)), 0.4)
+
+    assert result.bboxes == [[10, 10, 71, 71], [120, 30, 181, 91]]
+    assert [mask.getbbox() for mask in result.masks] == [tuple(b) for b in result.bboxes]
+    # The whole face, not its outline.
+    assert [m.getpixel(c) for m, c in zip(result.masks, [(40, 40), (150, 60)])] == [255, 255]
+    assert result.confidences == [1.0, 1.0]
+    assert result.preview.size == (200, 100)
+
+
+@pytest.mark.usefixtures("_fake_face_mesh")
+def test_face_features_detect_at_the_confidence_of_the_tab():
+    # _fake_face_mesh accepts only 0.4, which is not the default.
+    result = mediapipe_predict(
+        "mediapipe_face_features", Image.new("RGB", (200, 100)), 0.4, classes="eyes"
+    )
+
+    assert result.class_names == ["eyes", "eyes"]
+
+
+@pytest.mark.usefixtures("_fake_face_mesh")
+def test_face_mesh_eyes_only_covers_the_two_eyes_of_each_face():
+    result = mediapipe_predict(
+        "mediapipe_face_mesh_eyes_only", Image.new("RGB", (200, 100)), 0.4
+    )
+
+    assert result.bboxes == [[24, 28, 57, 37], [134, 48, 167, 57]]
+    assert [mask.getbbox() for mask in result.masks] == [tuple(b) for b in result.bboxes]
+    for mask, (cx, cy) in zip(result.masks, [(40, 40), (150, 60)]):
+        # Both eyes, but neither what is between them nor the mouth.
+        spots = [(cx - 12, cy - 8), (cx + 12, cy - 8), (cx, cy - 8), (cx, cy + 15)]
+        assert [mask.getpixel(spot) for spot in spots] == [255, 255, 0, 0]
+    assert result.confidences == [1.0, 1.0]
+    assert result.preview.size == (200, 100)
+
+
+@pytest.mark.parametrize(
+    ("model", "selection"), [("mediapipe_face_short", 0), ("mediapipe_face_full", 1)]
+)
+def test_the_legacy_face_detector_puts_the_box_on_the_face(monkeypatch, model, selection):
+    box = SimpleNamespace(xmin=0.1, ymin=0.2, width=0.3, height=0.5)
+    face = SimpleNamespace(
+        score=[0.7], location_data=SimpleNamespace(relative_bounding_box=box)
+    )
+
+    class FaceDetection:
+        def __init__(self, model_selection, min_detection_confidence):
+            assert (model_selection, min_detection_confidence) == (selection, 0.4)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def process(self, data):
+            assert data.shape == (100, 200, 3)
+            return SimpleNamespace(detections=[face])
+
+    fake_mp = ModuleType("mediapipe")
+    fake_mp.solutions = SimpleNamespace(
+        face_detection=SimpleNamespace(FaceDetection=FaceDetection),
+        drawing_utils=SimpleNamespace(draw_detection=lambda *_: None),
+    )
+    monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+    monkeypatch.setattr(detector, "_get_face_detector", lambda *_: None)
+
+    result = mediapipe_predict(model, Image.new("RGB", (200, 100)), 0.4)
+
+    assert result.bboxes == [pytest.approx([20, 20, 80, 70])]
+    assert result.masks[0].getpixel((50, 45)) == 255
+    assert result.confidences == [0.7]
+    assert result.preview.size == (200, 100)
+
+
 def _fake_requests(monkeypatch, body=None, error=None):
     """A stand-in for requests.get that serves `body` (or raises `error`);
     returns the list of URLs asked for. urllib, the fallback, fails too, so
@@ -1490,3 +1807,69 @@ def test_mediapipe_failed_download_is_told_again_after_the_file_was_there(
     captured = capsys.readouterr()
     assert "trying to download" in captured.out
     assert "couldn't obtain MediaPipe model" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        # Windows names the whole path of a library that does not load.
+        (
+            FileNotFoundError(
+                "Could not find module 'C:\\Users\\some one\\webui\\venv\\Lib\\"
+                "site-packages\\mediapipe\\libmediapipe.dll' (or one of its"
+                " dependencies). Try using the full path."
+            ),
+            "(FileNotFoundError: Could not find module 'libmediapipe.dll' (or one of"
+            " its dependencies). Try using the full path.)",
+        ),
+        (
+            ImportError(
+                "cannot import name 'vision' from 'mediapipe'"
+                " (/home/someone/webui/mediapipe/__init__.py)"
+            ),
+            "(ImportError: cannot import name 'vision' from 'mediapipe' (__init__.py))",
+        ),
+        # Every line of the text, not only the first.
+        (
+            OSError("cannot load\nC:\\Users\\someone\\a.dll"),
+            "(OSError: cannot load\na.dll)",
+        ),
+        # A text without a path stays as it is.
+        (
+            ModuleNotFoundError("No module named 'mediapipe'"),
+            "(ModuleNotFoundError: No module named 'mediapipe')",
+        ),
+    ],
+)
+def test_the_mediapipe_load_error_names_files_without_their_folders(
+    monkeypatch, capsys, error, said
+):
+    import adetailer.ultralytics as module
+
+    monkeypatch.setattr(module, "_known_folders", lambda _p: ["C:\\Users\\some one"])
+    monkeypatch.setattr(detector, "_UNAVAILABLE_REPORTED", False)
+
+    detector._report_mediapipe_unavailable(error)
+
+    err = capsys.readouterr().err
+    assert f"MediaPipe could not be loaded {said}, so the" in err
+    assert "some" not in err
+    assert "Users" not in err
+
+
+def test_the_mediapipe_load_error_is_said_without_its_text_when_it_cannot_be_cleaned(
+    monkeypatch, capsys
+):
+    import adetailer.ultralytics as module
+
+    def broken(*_args):
+        raise RuntimeError
+
+    monkeypatch.setattr(module, "_file_names_only", broken)
+    monkeypatch.setattr(detector, "_UNAVAILABLE_REPORTED", False)
+
+    detector._report_mediapipe_unavailable(OSError("C:\\Users\\someone\\a.dll"))
+
+    err = capsys.readouterr().err
+    assert "MediaPipe could not be loaded (OSError), so the" in err
+    assert "someone" not in err

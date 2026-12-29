@@ -1,3 +1,5 @@
+import json
+import re
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -279,6 +281,85 @@ def test_class_filter_names_match_regardless_of_case(tmp_path, monkeypatch, caps
     assert "classes" not in calls[2]
     assert unknown.class_names == ["face", "hand"]
     assert "hands" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["hand", "Hand"])
+def test_class_filter_takes_every_class_of_the_same_name(tmp_path, monkeypatch, name):
+    # Two classes renamed "hand": the filter detected only the first one,
+    # while NOT mode left out both.
+    model = tmp_path / "multi.pt"
+    model.write_bytes(b"x")
+    (tmp_path / "multi.names.json").write_text('["hand", "face", "hand"]', encoding="utf-8")
+    calls = []
+    module = ModuleType("ultralytics")
+
+    class YOLO:
+        def __init__(self, path):
+            self.names = {0: "left hand", 1: "face", 2: "right hand"}
+
+        def __call__(self, image, **kwargs):
+            calls.append(kwargs)
+            wanted = kwargs.get("classes")
+            cls = [float(c) for c in (0, 1, 2) if wanted is None or c in wanted]
+            return [_FakeResult(self.names, cls)]
+
+    module.YOLO = YOLO
+    monkeypatch.setitem(sys.modules, "ultralytics", module)
+    image = Image.new("RGB", (4, 4))
+    get_model_class_names.cache_clear()
+    try:
+        include = ultralytics_predict(str(model), image, classes=name)
+        exclude = ultralytics_predict(str(model), image, exclude_classes=name)
+    finally:
+        get_model_class_names.cache_clear()
+
+    assert calls[0]["classes"] == [0, 2]
+    assert include.class_names == ["hand", "hand"]
+    assert exclude.class_names == ["face"]
+
+
+@pytest.mark.parametrize(
+    ("names", "picked", "found"),
+    [
+        (["1", "2", "3"], "1", "1"),
+        (["1", "2", "3"], "3", "3"),
+        (["0", "1", "10", "2"], "2", "2"),
+        (["0", "1", "10", "2"], "10", "10"),
+        # Unchanged: the class number of a detector with other names.
+        (["face", "hand", "eye"], "1", "hand"),
+    ],
+)
+def test_class_filter_of_a_detector_whose_classes_are_numbers(
+    tmp_path, monkeypatch, names, picked, found
+):
+    # "1" detected the class number 1, named "2" here; "3" every class; and
+    # the NOT filter left out both "1" and the class number 1.
+    model = tmp_path / "num.pt"
+    model.write_bytes(b"x")
+    (tmp_path / "num.names.json").write_text(json.dumps(names), encoding="utf-8")
+    module = ModuleType("ultralytics")
+
+    class YOLO:
+        def __init__(self, path):
+            self.names = dict(enumerate(names))
+
+        def __call__(self, image, **kwargs):
+            wanted = kwargs.get("classes")
+            cls = [float(c) for c in self.names if wanted is None or c in wanted]
+            return [_FakeResult(self.names, cls)]
+
+    module.YOLO = YOLO
+    monkeypatch.setitem(sys.modules, "ultralytics", module)
+    image = Image.new("RGB", (4, 4))
+    get_model_class_names.cache_clear()
+    try:
+        include = ultralytics_predict(str(model), image, classes=picked)
+        exclude = ultralytics_predict(str(model), image, exclude_classes=picked)
+    finally:
+        get_model_class_names.cache_clear()
+
+    assert include.class_names == [found]
+    assert exclude.class_names == [name for name in names if name != found]
 
 
 @pytest.mark.parametrize(
@@ -868,3 +949,233 @@ def test_plain_preview_is_skipped_by_an_old_plot(tmp_path, monkeypatch):
     )
     assert result.bboxes and result.preview is not None
     assert result.preview_plain is None
+
+
+class _OutlinedResult(_FakeResult):
+    """A box, and an outline smaller than it, of a 20x20 image. Like
+    Ultralytics' own, plot() draws the outline while the result has it."""
+
+    def __init__(self):
+        super().__init__({0: "person"}, [0.0])
+        self.boxes.xyxy = torch.tensor([[2.0, 2.0, 14.0, 14.0]])
+        data = torch.zeros(1, 20, 20)
+        data[0, 5:9, 6:10] = 1
+        self.masks = SimpleNamespace(data=data)
+
+    def plot(self, **_kwargs):
+        return np.full((20, 20, 3), 0 if self.masks is None else 255, np.uint8)
+
+
+@pytest.mark.parametrize(
+    ("use_bbox_mask", "region", "drawn"),
+    [
+        (False, (6, 5, 10, 9), 255),  # the outline
+        (True, (2, 2, 15, 15), 0),  # its box, edges included
+    ],
+)
+def test_use_bbox_as_mask_takes_the_box_instead_of_the_outline(
+    tmp_path, monkeypatch, use_bbox_mask, region, drawn
+):
+    module = ModuleType("ultralytics")
+    module.YOLO = lambda _path: lambda _image, **_kwargs: [_OutlinedResult()]
+    monkeypatch.setitem(sys.modules, "ultralytics", module)
+
+    result = ultralytics_predict(
+        str(tmp_path / "person-seg.pt"),
+        Image.new("RGB", (20, 20)),
+        use_bbox_mask=use_bbox_mask,
+    )
+
+    assert [mask.getbbox() for mask in result.masks] == [region]
+    # The preview shows the outline only when it is what gets inpainted.
+    assert result.preview.getpixel((0, 0)) == (drawn,) * 3
+
+
+def _fake_ultralytics_downloads(monkeypatch, *, found=True):
+    """Ultralytics as it opens a .pt: attempt_download_asset() takes the
+    apostrophes out of the path and gives a YOLOv5 file its "u" name before it
+    looks for the file, then the result is opened."""
+    asked, opened = [], []
+
+    def attempt_download_asset(file, repo="ultralytics/assets", **kwargs):
+        asked.append((str(file), repo, kwargs))
+        name = re.sub(r"(yolov5[nsmlx])\.pt$", r"\1u.pt", str(file).strip())
+        return name.replace("'", "")
+
+    downloads = ModuleType("ultralytics.utils.downloads")
+    if found:
+        downloads.attempt_download_asset = attempt_download_asset
+    module = ModuleType("ultralytics")
+
+    class YOLO:
+        def __init__(self, path):
+            # torch_safe_load() imports the function at each call.
+            look = getattr(
+                sys.modules["ultralytics.utils.downloads"], "attempt_download_asset", str
+            )
+            opened.append(look(path))
+            with open(opened[-1], "rb"):
+                pass
+            self.names = {0: "face", 1: "hand"}
+
+        def __call__(self, image, **kwargs):
+            return [_FakeResult(self.names, [0.0])]
+
+    module.YOLO = YOLO
+    monkeypatch.setitem(sys.modules, "ultralytics", module)
+    monkeypatch.setitem(sys.modules, "ultralytics.utils.downloads", downloads)
+    return downloads, asked, opened
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        "it's here/hand.pt", "anna's_hand.pt", "it's here/anna's_hand.pt", "hand_yolov5s.pt", "hand.pt",
+        # Named after YOLOv5 or YOLOv3, but not weights that Ultralytics renames.
+        "it's here/yolov5n-face.pt", "it's here/yolov5_hand.pt", "it's here/yolov5su.pt",
+        "it's here/yolov3_face.pt", "it's here/yolov3-tiny-face.pt",
+    ],
+)
+def test_a_detector_is_opened_with_the_path_it_has(tmp_path, monkeypatch, file):
+    # Ultralytics takes the apostrophes out of the path it is given: with one
+    # in the file's name or in any folder above it, no YOLO detector loaded,
+    # with an error about a file that does not exist.
+    _downloads, asked, opened = _fake_ultralytics_downloads(monkeypatch)
+    model = tmp_path / file
+    model.parent.mkdir(exist_ok=True)
+    model.write_bytes(b"x")
+    get_model_class_names.cache_clear()
+    try:
+        assert get_model_class_names(str(model)) == ["face", "hand"]
+        result = ultralytics_predict(str(model), Image.new("RGB", (4, 4)))
+    finally:
+        get_model_class_names.cache_clear()
+
+    assert result.class_names == ["face"]
+    assert set(opened) == {str(model)}
+    # Nothing was looked for, or downloaded, for a file that is there.
+    assert asked == []
+
+
+@pytest.mark.parametrize("file", ["it's here/hand.pt", "anna's_hand.pt", "hand_yolov5s.pt"])
+def test_a_detection_alone_opens_the_detector_with_the_path_it_has(tmp_path, monkeypatch, file):
+    # With its .names.json next to it, reading the class names never opens the
+    # detector: nothing but the detection itself keeps its path.
+    _downloads, asked, opened = _fake_ultralytics_downloads(monkeypatch)
+    model = tmp_path / file
+    model.parent.mkdir(exist_ok=True)
+    model.write_bytes(b"x")
+    model.with_suffix(".names.json").write_text('["face", "hand"]', encoding="utf-8")
+    get_model_class_names.cache_clear()
+    try:
+        assert get_model_class_names(str(model)) == ["face", "hand"]
+        assert opened == []
+        result = ultralytics_predict(str(model), Image.new("RGB", (4, 4)))
+    finally:
+        get_model_class_names.cache_clear()
+
+    assert result.class_names == ["face"]
+    assert set(opened) == {str(model)}
+    assert asked == []
+
+
+def test_what_is_not_a_file_is_still_looked_up_by_ultralytics(tmp_path, monkeypatch):
+    # A text model it downloads, its own YOLOv5 weights, a path in quotes.
+    from adetailer.ultralytics import _open_files_by_their_own_path
+
+    downloads, asked, _opened = _fake_ultralytics_downloads(monkeypatch)
+    original = downloads.attempt_download_asset
+    own = tmp_path / "yolov5s.pt"
+    own.write_bytes(b"x")
+
+    _open_files_by_their_own_path()
+    replaced = downloads.attempt_download_asset
+    assert replaced is not original
+    _open_files_by_their_own_path()
+    assert downloads.attempt_download_asset is replaced  # once
+
+    assert replaced("mobileclip.ts", repo="other/assets", release="v1") == "mobileclip.ts"
+    assert replaced(own) == str(tmp_path / "yolov5su.pt")
+    gone = str(tmp_path / "it's gone.pt")
+    assert replaced(gone) == gone.replace("'", "")
+    assert asked == [
+        ("mobileclip.ts", "other/assets", {"release": "v1"}),
+        (str(own), "ultralytics/assets", {}),
+        (gone, "ultralytics/assets", {}),
+    ]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["yolov5n.pt", "yolov5x.pt", "yolov5s6.pt", "yolov3.pt", "yolov3-tiny.pt", "yolov3-spp.pt"],
+)
+def test_the_old_official_weights_still_go_through_ultralytics(tmp_path, monkeypatch, name):
+    # It gives them the name of its newer "u" weights, and downloads those.
+    from adetailer.ultralytics import _open_files_by_their_own_path
+
+    downloads, asked, _opened = _fake_ultralytics_downloads(monkeypatch)
+    (tmp_path / name).write_bytes(b"x")
+    _open_files_by_their_own_path()
+
+    downloads.attempt_download_asset(tmp_path / name)
+
+    assert [file for file, _repo, _kwargs in asked] == [str(tmp_path / name)]
+
+
+def test_detection_works_with_an_ultralytics_without_that_function(tmp_path, monkeypatch):
+    model = tmp_path / "hand.pt"
+    model.write_bytes(b"x")
+    downloads, _asked, opened = _fake_ultralytics_downloads(monkeypatch, found=False)
+    assert ultralytics_predict(str(model), Image.new("RGB", (4, 4))).class_names == ["face"]
+    assert not hasattr(downloads, "attempt_download_asset")
+    monkeypatch.setitem(sys.modules, "ultralytics.utils.downloads", SimpleNamespace())
+    assert ultralytics_predict(str(model), Image.new("RGB", (4, 4))).class_names == ["face"]
+    assert set(opened) == {str(model)}
+
+
+def _drawn_with_an_old_font(monkeypatch, error):
+    """A detection of `faces` whose names cannot be drawn: plot() stops with
+    `error` unless names and scores are left out. Returns the plot() calls."""
+    calls = []
+
+    def plot(self, **options):
+        calls.append(options)
+        if error is not None and (options.get("labels", True) or options.get("conf", True)):
+            raise error
+        return np.full((4, 6, 3), (10, 20, 30), np.uint8)
+
+    _fake_yolo(monkeypatch, [0.0, 1.0], {0: "\u8138", 1: "d\u0142o\u0144"})
+    monkeypatch.setattr(_FakeResult, "plot", plot)
+    return calls
+
+
+_NOT_LATIN = UnicodeEncodeError("latin-1", "\u8138", 0, 1, "ordinal not in range(256)")
+
+
+@pytest.mark.parametrize("model", ["hand.pt", "yolov8s-world.pt"])
+def test_a_name_the_font_cannot_draw_does_not_lose_the_detections(monkeypatch, model):
+    # Pillow before 10.1 (AUTOMATIC1111) without a network: its built-in font
+    # has only Latin-1 letters, and Ultralytics' picture stopped the pass.
+    calls = _drawn_with_an_old_font(monkeypatch, _NOT_LATIN)
+
+    result = ultralytics_predict(model, Image.new("RGB", (6, 4)))
+
+    assert result.class_names == ["\u8138", "d\u0142o\u0144"]
+    assert len(result.bboxes) == len(result.masks) == len(result.confidences) == 2
+    # The boxes only, never None: the script reads None as "nothing found".
+    assert result.preview.size == (6, 4)
+    assert result.preview.getpixel((0, 0)) == (30, 20, 10)
+    assert calls == [{}, {"labels": False, "conf": False}]
+
+
+def test_the_picture_of_the_detections_keeps_its_names_when_they_can_be_drawn(monkeypatch):
+    calls = _drawn_with_an_old_font(monkeypatch, None)
+    assert ultralytics_predict("hand.pt", Image.new("RGB", (6, 4))).preview.size == (6, 4)
+    assert calls == [{}]
+
+
+def test_another_error_while_drawing_the_detections_is_not_hidden(monkeypatch):
+    calls = _drawn_with_an_old_font(monkeypatch, RuntimeError("broken install"))
+    with pytest.raises(RuntimeError, match="broken install"):
+        ultralytics_predict("hand.pt", Image.new("RGB", (6, 4)))
+    assert calls == [{}]

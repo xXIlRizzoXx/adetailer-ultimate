@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from adetailer.args import SCRIPT_DEFAULT
+
 _ROOT = Path(__file__).resolve().parents[1]
 _UI_PATH = _ROOT / "aaaaaa" / "ui.py"
 _SCRIPT_PATH = _ROOT / "scripts" / "!adetailer.py"
@@ -299,7 +301,7 @@ def _registered_options(ui, **host):
         gr=gr,
         ADETAILER="ADetailer",
         OptionDiv=None,
-        SCRIPT_DEFAULT="",
+        SCRIPT_DEFAULT=SCRIPT_DEFAULT,
         BBOX_SORTBY=["None"],
         BBOX_SORTBY_MORE=["Off"],
         INPAINT_BBOX_MATCH_MODES=["Off"],
@@ -343,6 +345,79 @@ def test_folder_options_register_on_a_host_without_hide_dirs(ui, key):
     assert _registered_options(ui)[key].component_args == {}
 
 
+# Settings > ADetailer: the names saved in the user's config.json and the values
+# a new user starts from. A renamed option would lose the saved choice.
+_OPTION_DEFAULTS = {
+    "ad_max_models": 4,
+    "ad_show_guide_tab": False,
+    "ad_verbose_log": False,
+    "ad_extra_models_dir": "",
+    "ad_save_images_dir": "",
+    "ad_save_previews": False,
+    "ad_gallery_previews": False,
+    "ad_hide_live_preview_boxes": False,
+    "ad_save_inpaint_masks": False,
+    "ad_match_region_colors": False,
+    "ad_region_opacity": 100,
+    "ad_save_images_before": False,
+    "ad_save_intermediate_steps": False,
+    "ad_manual_mode": False,
+    "ad_apply_prompt_from_image": False,
+    "ad_apply_keep_transparency": False,
+    "ad_only_selected_scripts": True,
+    "ad_script_names": (
+        "dynamic_prompting,dynamic_thresholding,lora_block_weight,negpip,"
+        "wildcard_recursive,wildcards"
+    ),
+    "ad_bbox_sortby": "None",
+    "ad_bbox_sortby_more": "Off",
+    "ad_drop_overlapping_detections": 0.0,
+    "ad_same_seed_for_each_tab": False,
+    "ad_dynamic_denoise_power": 0,
+    "ad_match_inpaint_bbox_size": "Off",
+    "ad_max_inpaint_side": 0,
+    "ad_crop_upscaler": "Use the WebUI's img2img upscaler",
+    "ad_hires_checkpoint": False,
+    "ad_remember_last_settings": True,
+    "ad_enable_at_startup": "Off",
+}
+
+
+def test_every_option_keeps_its_name_and_its_default(ui):
+    options = _registered_options(ui)
+    del options["ad_reset_button"]  # a button, saved nowhere
+
+    defaults = {name: info.default for name, info in options.items()}
+    assert defaults == _OPTION_DEFAULTS
+    # 0 == False: a checkbox and a slider keep their own kind of value.
+    assert {name: type(value) for name, value in defaults.items()} == {
+        name: type(value) for name, value in _OPTION_DEFAULTS.items()
+    }
+
+
+def test_every_option_the_code_reads_is_registered(ui):
+    read = set()
+    for path in [
+        _SCRIPT_PATH, *(_ROOT / "aaaaaa").glob("*.py"), *(_ROOT / "adetailer").glob("*.py"),
+        *(_ROOT / "controlnet_ext").glob("*.py"),
+    ]:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            name = None
+            if (
+                isinstance(node, ast.Call) and node.args
+                and getattr(node.func, "attr", "") == "get"
+                and "opts" in ast.unparse(node.func)
+            ):
+                name = getattr(node.args[0], "value", None)
+            elif isinstance(node, ast.keyword) and node.arg == "condition":  # save_image
+                name = getattr(node.value, "value", None)
+            if str(name).startswith("ad_"):
+                read.add(name)
+
+    assert {"ad_max_models", "ad_remember_last_settings", "ad_save_images_before"} <= read
+    assert read <= set(_registered_options(ui))
+
+
 def _on_ui_tabs(data, apply):
     return _load(
         _SCRIPT_PATH,
@@ -368,3 +443,72 @@ def test_ui_tabs_callback_survives_a_failure(capsys):
     assert _on_ui_tabs({"ad_enable_at_startup": "Both"}, boom)() == []
     err = capsys.readouterr().err
     assert "Enable ADetailer at startup" in err
+
+
+def _guide_builder(monkeypatch, build):
+    # on_ui_tabs imports it from the panel's module, which needs Gradio.
+    monkeypatch.setitem(
+        sys.modules, "aaaaaa.ui", SimpleNamespace(build_guide_blocks=build)
+    )
+
+
+def test_the_guide_setting_adds_the_guide_tab(monkeypatch):
+    blocks = object()
+    _guide_builder(monkeypatch, lambda: blocks)
+
+    for off in ({}, {"ad_show_guide_tab": False}):
+        assert _on_ui_tabs(off, lambda _choice: None)() == []
+    tabs = _on_ui_tabs({"ad_show_guide_tab": True}, lambda _choice: None)()
+
+    # The WebUI names the tab "tab_" + this id, the one that the link in the
+    # panel's title looks for (tests/test_frontend.py runs it).
+    assert tabs == [(blocks, "ADetailer Guide", "adetailer_guide")]
+
+
+def test_a_guide_that_cannot_be_built_adds_no_tab_and_says_so(monkeypatch, capsys):
+    def boom():
+        raise RuntimeError("broken")
+
+    _guide_builder(monkeypatch, boom)
+
+    assert _on_ui_tabs({"ad_show_guide_tab": True}, lambda _choice: None)() == []
+    assert "couldn't build the Guide tab (broken)" in capsys.readouterr().err
+
+
+def test_the_guide_tab_holds_a_closed_part_for_each_topic():
+    # build_guide_blocks itself, on a stand-in for Gradio.
+    made = []
+
+    class Part:
+        def __init__(self, kind, *args, **kwargs):
+            self.kind, self.args, self.kwargs = kind, args, kwargs
+            made.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    gr = SimpleNamespace(**{
+        kind: lambda *args, _kind=kind, **kwargs: Part(_kind, *args, **kwargs)
+        for kind in ("Blocks", "Column", "Accordion", "Markdown")
+    })
+    ui = _load(
+        _UI_PATH, functions=("build_guide_blocks",),
+        assigns=("_GUIDE_INTRO_MD", "_GUIDE_SECTIONS"), gr=gr,
+    )
+
+    blocks = ui.build_guide_blocks()
+
+    assert blocks is made[0]
+    assert blocks.kind == "Blocks"
+    topics = [title for title, _body in ui._GUIDE_SECTIONS]
+    parts = [part for part in made if part.kind == "Accordion"]
+    assert len(topics) > 5
+    assert [part.args[0] for part in parts] == topics
+    assert [part.kwargs["open"] for part in parts] == [True] + [False] * (len(topics) - 1)
+    intro, contents, *texts = [part.args[0] for part in made if part.kind == "Markdown"]
+    assert intro == ui._GUIDE_INTRO_MD
+    assert contents.splitlines()[1:] == [f"1. {title}" for title in topics]
+    assert texts == [body.strip() for _title, body in ui._GUIDE_SECTIONS]

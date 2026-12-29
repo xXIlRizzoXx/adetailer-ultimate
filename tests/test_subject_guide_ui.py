@@ -347,9 +347,13 @@ def test_the_status_of_the_guide_reads_no_formula():
     no_latex = _ui()["_no_latex"]
     for odd in (None, 3, "Markdown", lambda *args, **kwargs: None, len):
         assert no_latex(odd) == {}
-    # The status alone: the intro is the guide's own text.
+    # The status alone: the intro is the guide's own text. The preview of a
+    # preset and the status of "Run ADetailer on an image" quote typed texts too.
     source = _UI_PATH.read_text(encoding="utf-8")
-    assert source.count("**_no_latex(gr.Markdown)") == 1
+    assert source.count("**_no_latex(gr.Markdown)") == 3
+    for name in ("preset_preview", "w.ad_apply_status"):
+        block = source.split(f"{name} = gr.Markdown(")[1].split("\n    )\n")[0]
+        assert "**_no_latex(gr.Markdown)," in block.split("elem_classes")[1][:90]
 
 
 def test_the_status_of_the_guide_does_not_fade_away():
@@ -760,8 +764,8 @@ def test_the_status_cannot_carry_markup_typed_by_the_user():
 
 def test_md_safe_is_left_as_the_presets_use_it():
     # The guide protects the values it quotes by itself (md_plain); the
-    # panel's _md_safe, which the preset preview and the detection status
-    # use as well, does what it did.
+    # panel's _md_safe, which the status of Load uses as well, does what it
+    # did.
     md_safe = _ui()["_md_safe"]
     assert md_safe("a_b *c* `d` [e] | <f> ![g](h) &#95;") == (
         "a_b *c* `d` [e] | &lt;f&gt; !\\[g](h) &#95;"
