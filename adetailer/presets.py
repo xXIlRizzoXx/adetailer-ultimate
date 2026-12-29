@@ -62,6 +62,12 @@ def _load_raw() -> dict[str, Any]:
     return {} if data is None else data
 
 
+def library_unreadable() -> bool:
+    """Whether the library file is there but is damaged or cannot be read
+    right now: the functions below then see it as empty."""
+    return _read_raw()[0] is None
+
+
 # Set when a save had to set an unreadable library aside; shown once by the UI.
 _recovery_note = ""
 

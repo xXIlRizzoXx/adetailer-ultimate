@@ -41,6 +41,42 @@ def test_simultaneous_saves_preserve_both_presets(preset_file, monkeypatch):
     }
 
 
+def test_an_exported_library_imports_whole_into_an_empty_one(
+    preset_file, tmp_path, monkeypatch
+):
+    # The Export button's own content: it is the user's backup copy.
+    library = {
+        "caf\u00e9": {"ad_prompt": "caf\u00e9, __eyes__ \\(a\\)\nline 2", "ad_tab_enable": True},
+        "hands": {"ad_model": "hand_yolov8n.pt", "ad_confidence": 0.45, "ad_prompt": ""},
+    }
+    for name, state in library.items():
+        assert presets.save_preset(name, state)
+    exported = presets.export_presets_json()
+
+    monkeypatch.setattr(presets, "_PRESETS_FILE", tmp_path / "another_webui.json")
+    assert presets.load_presets() == {}
+    assert presets.import_presets_json(exported) == (2, 0, [])
+    assert presets.load_presets() == library
+
+
+def test_delete_and_rename_change_the_file_and_only_the_named_preset(preset_file):
+    face, hand = {"ad_prompt": "face"}, {"ad_prompt": "hand"}
+    assert presets.save_preset("faces", face)
+    assert presets.save_preset("hands", hand)
+
+    # A name already taken: the other preset must not be replaced.
+    assert presets.rename_preset("faces", "hands") == (False, "'hands' already exists")
+    assert presets.load_presets() == {"faces": face, "hands": hand}
+
+    assert presets.rename_preset("faces", "eyes") == (True, "ok")
+    assert presets.load_presets() == {"eyes": face, "hands": hand}
+
+    assert presets.delete_preset("eyes")
+    assert presets.load_presets() == {"hands": hand}
+    assert not presets.delete_preset("eyes")
+    assert presets.load_presets() == {"hands": hand}
+
+
 @pytest.mark.parametrize("operation", ["save", "delete", "rename", "import"])
 def test_failed_writes_are_not_reported_as_success(
     preset_file, monkeypatch, operation
@@ -372,3 +408,25 @@ def test_a_file_system_that_cannot_sync_still_saves(preset_file, monkeypatch):
     assert presets.save_preset("face", {"ad_prompt": "x"})
     assert presets.get_preset("face") == {"ad_prompt": "x"}
     assert not preset_file.with_suffix(".json.tmp").exists()
+
+
+@pytest.mark.parametrize(
+    ("content", "unreadable"),
+    [(None, False), ("{}", False), ('{"faces": {}}', False), ('{"faces": {}', True), ("[]", True)],
+)
+def test_the_library_says_whether_it_can_be_read(preset_file, content, unreadable):
+    # A missing file is an empty library, not one that cannot be read.
+    if content is not None:
+        preset_file.write_text(content, encoding="utf-8")
+    assert presets.library_unreadable() is unreadable
+    assert presets.get_preset_names() == (["faces"] if content == '{"faces": {}}' else [])
+
+
+def test_a_locked_library_cannot_be_read(preset_file, monkeypatch):
+    preset_file.write_text('{"faces": {}}', encoding="utf-8")
+
+    def locked(_self):
+        raise PermissionError(13, "used by another program")
+
+    monkeypatch.setattr(type(preset_file), "read_bytes", locked)
+    assert presets.library_unreadable() is True

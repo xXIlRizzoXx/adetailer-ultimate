@@ -2,6 +2,7 @@
 
 import ast
 import gc
+import html
 import sys
 import tempfile
 import weakref
@@ -41,7 +42,8 @@ def callbacks():
         "_skipped_infotext_keys", "_tab_infotext_fields", "on_cn_model_update",
         "_do_export", "_do_export_status", "_format_preset_preview",
         "_sync_preset_choices", "_model_choices", "_sync_model_choices",
-        "_added_model_update", "_md_safe",
+        "_added_model_update", "_md_safe", "_without_hash", "_same_model",
+        "on_widget_change", "on_generate_click", "_emptied_value",
     }
     functions = [
         node for node in ast.walk(source)
@@ -51,6 +53,7 @@ def callbacks():
             and any(
                 getattr(t, "id", "") in {
                     "_CLASS_FILTER_DEFAULTS", "_PRESET_DROPDOWNS", "_MODEL_DROPDOWNS",
+                    "_PREVIEW_TEXTS", "_EMPTIED_DROPDOWNS",
                 }
                 for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
             )
@@ -76,6 +79,8 @@ def callbacks():
         "get_preset_names": lambda: ["saved"],
         "take_recovery_note": lambda: "",
         "export_presets_json": lambda: '{"saved": {}}',
+        "library_unreadable": lambda: False,
+        "save_tab_state": lambda _mode, _tab, _state: False,
         "cn_module_choices": {
             "inpaint": ["inpaint_global_harmonious", "inpaint_only", "inpaint_only+lama"],
             "openpose": ["openpose", "openpose_face", "openpose_full"],
@@ -150,6 +155,41 @@ def test_plain_paste_still_changes_only_this_tab(callbacks):
     assert pasted["ad_model"]["value"] == "faces.pt"
     for t in (0, 1):
         assert all(u == {} for u in _paste_tab(result, t, tabs, tabs))
+
+
+def test_copy_then_paste_carries_every_setting_of_the_tab(callbacks):
+    # The Copy button itself: the other tests write the clipboard by hand.
+    tabs = 3
+    all_widgets = [widgets() for _ in range(tabs)]
+    copy_buttons = [Component() for _ in range(tabs)]
+    paste_buttons = [Component() for _ in range(tabs)]
+    clipboard = Component()
+    callbacks["_wire_copy_paste"](
+        all_widgets, copy_buttons, paste_buttons, clipboard, tabs,
+        {"faces.pt": "faces.pt"},
+    )
+    attrs = callbacks["_copyable_attrs"]()
+    for tab, button in enumerate(copy_buttons):
+        assert button.inputs == [getattr(all_widgets[tab], a) for a in attrs]
+        assert button.outputs == [clipboard, *paste_buttons]
+
+    # A different value for each setting, so a swapped pair would show. The
+    # detector and its classes go through the class menu: values it knows.
+    copied = {attr: f"value of {attr}" for attr in attrs}
+    copied.update(
+        ad_model="faces.pt", ad_model_classes="hand", ad_model_classes_exclude=False,
+        ad_model_classes_excluded="",
+    )
+    clip, *labels = copy_buttons[0].callback(*copied.values())
+
+    assert clip == (0, list(copied.values()))
+    from_first = {"value": "\U0001F4E5 Paste from 1st tab", "interactive": True}
+    assert labels == [
+        {"value": "\U0001F4E5 Paste settings", "interactive": False}, from_first, from_first
+    ]
+    *pasted, classes = _paste_tab(paste_buttons[1].callback(clip), 1, tabs)
+    assert {a: update["value"] for a, update in zip(attrs, pasted)} == copied
+    assert classes["value"] == ["hand"]
 
 
 def test_swap_exchanges_the_two_tabs_and_empties_the_clipboard(callbacks):
@@ -387,6 +427,53 @@ def test_reset_every_tab_gives_each_tab_its_own_updates(callbacks):
     assert class_values == [[], [], []]
 
 
+@pytest.mark.parametrize("reset_all", [False, True])
+@pytest.mark.parametrize("tab", [0, 1])
+def test_reset_answers_every_output_and_only_the_reset_tabs_lose_their_preset(
+    callbacks, tab, reset_all
+):
+    tabs = 3
+    preset_widgets = [tuple(Component() for _ in range(10)) for _ in range(tabs)]
+    all_widgets = [widgets() for _ in range(tabs)]
+    paste_buttons = [Component() for _ in range(tabs)]
+    clipboard = Component()
+    callbacks["_wire_presets"](
+        all_widgets, preset_widgets, paste_buttons, clipboard, tabs
+    )
+    button = preset_widgets[tab][6]
+    # Where each value goes: with two of the lists swapped, "(none)" went into
+    # the name box and the preset dropdown was emptied.
+    assert button.inputs == [preset_widgets[tab][8]]  # this tab's "Reset every tab"
+    assert button.outputs == [
+        *(p[7] for p in preset_widgets),  # status
+        *(p[0] for p in preset_widgets),  # preset
+        *(p[4] for p in preset_widgets),  # name
+        clipboard,
+        *paste_buttons,
+        *(getattr(w, attr) for w in all_widgets for attr in ALL_ARGS.attrs),
+        *(w.ad_model_classes_dropdown for w in all_widgets),
+    ]
+
+    result = button.callback(reset_all)
+
+    # With fewer values than outputs Gradio stops with an error and the button
+    # does nothing.
+    assert len(result) == len(button.outputs)
+    note = f"\U0001F195 {'All tabs' if reset_all else 'Tab'} reset to defaults."
+
+    def only_reset_tabs(value):
+        return [value if reset_all or t == tab else {} for t in range(tabs)]
+
+    assert result[:tabs] == only_reset_tabs(note)
+    assert result[tabs : 2 * tabs] == only_reset_tabs({"value": "(none)"})
+    assert result[2 * tabs : 3 * tabs] == only_reset_tabs("")  # the name box
+    # The clipboard is one for all the tabs.
+    assert result[3 * tabs] == (-1, [])
+    assert result[3 * tabs + 1 : 4 * tabs + 1] == [
+        {"value": "\U0001F4E5 Paste settings", "interactive": False}
+    ] * tabs
+
+
 def test_reset_leaves_extra_tabs_disabled_like_a_fresh_setup(callbacks):
     # A fresh build starts only the first tab enabled. Reset used the schema
     # default (enabled) for every tab, so all extra tabs came back ticked.
@@ -603,6 +690,76 @@ def test_export_on_gradio_3_sends_the_library_to_save_in_the_browser(
     assert base64.b64decode(match.group(2)).decode("utf-8") == (
         '{"saved": {"prompt": "caf\\u00e9 -->"}}'
     )
+
+
+def _presets_file(monkeypatch, tmp_path, case):
+    """The real preset library in a folder of its own, in the state `case`."""
+    from adetailer import presets
+
+    path = tmp_path / "library" / "user_presets.json"
+    path.parent.mkdir()
+    monkeypatch.setattr(presets, "_PRESETS_FILE", path)
+    if case != "missing":
+        path.write_text('{"faces": {"ad_prompt": "smiling"}}', encoding="utf-8")
+    if case == "damaged":
+        path.write_text('{"faces": {"ad_prompt": "smiling"} "hands": {}}', encoding="utf-8")
+    if case == "locked":
+        def locked(_self):
+            raise PermissionError(13, "used by another program")
+
+        monkeypatch.setattr(Path, "read_bytes", locked)
+    return {
+        name: getattr(presets, name)
+        for name in ("export_presets_json", "get_preset_names", "get_preset", "library_unreadable")
+        if hasattr(presets, name)
+    }
+
+
+@pytest.mark.parametrize("gradio_4", [True, False])
+@pytest.mark.parametrize("case", ["damaged", "locked", "missing", "good"])
+def test_export_never_gives_an_empty_backup_of_a_library_it_cannot_read(
+    callbacks, tmp_path, monkeypatch, gradio_4, case
+):
+    # "✅ Exported 0 preset(s)" and a file with only {} in it, as if the
+    # presets were gone, while the file was there and could not be read.
+    callbacks.update(_presets_file(monkeypatch, tmp_path, case))
+    out = tmp_path / "temp"
+    out.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(out))
+    callbacks["_DownloadButton"] = object if gradio_4 else None
+    callbacks["_export_js_key"] = None if gradio_4 else "_js"
+    callbacks["_EXPORT_MARK"] = "adetailer-export:"
+
+    button, status = callbacks["_do_export"]()
+
+    if case in ("damaged", "locked"):
+        assert button == {}  # nothing to download
+        assert "Exported" not in status
+        assert "adetailer-export:" not in status
+        assert "nothing was exported" in status
+        assert "user_presets.json" in status
+        assert list(out.iterdir()) == []
+        return
+    count = 1 if case == "good" else 0
+    assert f"✅ Exported **{count}** preset(s)." in status
+    assert ("adetailer-export:" in status) is not gradio_4
+    assert len(list(out.iterdir())) == gradio_4
+
+
+@pytest.mark.parametrize("case", ["damaged", "locked", "missing", "good"])
+def test_load_says_when_the_library_cannot_be_read(callbacks, tmp_path, monkeypatch, case):
+    callbacks.update(_presets_file(monkeypatch, tmp_path, case))
+    preset_widgets = [tuple(Component() for _ in range(10))]
+    callbacks["_wire_presets"](
+        [widgets()], preset_widgets, [Component()], Component(), 1, {"faces.pt": "faces.pt"},
+    )
+
+    status, *updates = preset_widgets[0][1].callback("faces")
+
+    assert ("could not be read" in status) is (case in ("damaged", "locked"))
+    assert ("not found" in status) is (case == "missing")
+    if case != "good":
+        assert updates == [{}] * (len(ALL_ARGS.attrs) + 1)
 
 
 def test_only_a_gradio_3_export_button_that_cannot_save_is_marked():
@@ -982,7 +1139,7 @@ def test_restart_splits_a_ticked_old_sampler_name(saved, schedulers, expected, c
     source = ast.parse(path.read_text(encoding="utf-8"))
     names = {
         "inpainting", "elem_id", "_sv", "suffix", "ordinal", "gr_interactive",
-        "split_sampler_name",
+        "split_sampler_name", "_without_hash", "_same_model",
     }
     nodes = [
         node for node in source.body
@@ -1039,7 +1196,7 @@ def test_restart_splits_a_ticked_old_sampler_name(saved, schedulers, expected, c
         assert "saved sampler" not in out
 
 
-def _built_inpainting(saved):
+def _built_inpainting(saved, checkpoints=()):
     """inpainting() of aaaaaa/ui.py with Gradio blocks that record their settings."""
     from functools import partial
 
@@ -1047,7 +1204,7 @@ def _built_inpainting(saved):
     source = ast.parse(path.read_text(encoding="utf-8"))
     names = {
         "inpainting", "elem_id", "_sv", "suffix", "ordinal", "gr_interactive",
-        "split_sampler_name",
+        "split_sampler_name", "_without_hash", "_same_model",
     }
     nodes = [
         node for node in source.body
@@ -1065,11 +1222,45 @@ def _built_inpainting(saved):
     exec(compile(module, str(path), "exec"), namespace)
     webui_info = SimpleNamespace(
         sampler_names=["Euler a"], scheduler_names=[], scheduler_endings=[],
-        checkpoints_list=[], vae_list=[], text_encoders_list=[],
+        checkpoints_list=list(checkpoints), vae_list=[], text_encoders_list=[],
     )
     w = SimpleNamespace()
     namespace["inpainting"](w, 1, False, webui_info, saved)
     return w
+
+
+@pytest.mark.parametrize(
+    ("saved", "checkpoints", "expected"),
+    [
+        # Picked before its first load, the name had no hash yet.
+        ("detail", ["main [aaaaaaaaaa]", "detail [abc1234567]"], "detail [abc1234567]"),
+        # The other way round: the file was replaced or the hash cache lost.
+        ("detail [abc1234567]", ["main [aaaaaaaaaa]", "detail"], "detail"),
+        # In the list as saved: nothing to look for.
+        ("detail", ["detail", "detail [abc1234567]"], "detail"),
+        ("Use same checkpoint", ["detail"], "Use same checkpoint"),
+        # Another file with the same name, or two that fit: not guessed.
+        ("detail [abc1234567]", ["detail [0123456789]"], "Use same checkpoint"),
+        ("detail", ["detail [abc1234567]", "detail [0123456789]"], "Use same checkpoint"),
+        # Gone, or a damaged file of remembered settings.
+        ("detail", ["detail v2 [abc1234567]"], "Use same checkpoint"),
+        ("detail", [], "Use same checkpoint"),
+        (None, ["detail"], "Use same checkpoint"),
+        (5, ["detail"], "Use same checkpoint"),
+    ],
+)
+def test_restart_finds_the_remembered_checkpoint_with_or_without_its_hash(
+    saved, checkpoints, expected
+):
+    # The WebUI adds " [hash]" to a checkpoint's name once it first loads the
+    # file: after a restart the tab silently went back to "Use same
+    # checkpoint", with "Use separate checkpoint" still ticked. Load already
+    # finds the file.
+    w = _built_inpainting({"ad_use_checkpoint": True, "ad_checkpoint": saved}, checkpoints)
+
+    assert w.ad_checkpoint.kwargs["value"] == expected
+    assert w.ad_checkpoint.kwargs["choices"] == ["Use same checkpoint", *checkpoints]
+    assert w.ad_use_checkpoint.kwargs["value"] is True
 
 
 @pytest.mark.parametrize(
@@ -2312,6 +2503,118 @@ def test_load_keeps_an_override_this_webui_has(callbacks, attr, saved, lists, ex
     assert restored["ad_controlnet_module"]["value"] == "inpaint_only"
 
 
+_CLASSES_NOTE = " Without its class filter, the tab details every class."
+
+
+@pytest.mark.parametrize(
+    ("wrong", "named", "expected"),
+    [
+        ({"ad_confidence": 50}, "ad_confidence", {"ad_confidence": 0.3}),
+        (
+            {"ad_steps": 0, "ad_mask_merge_invert": "Join"},
+            "ad_mask_merge_invert, ad_steps", {"ad_steps": 28, "ad_mask_merge_invert": "None"},
+        ),
+        ({"ad_prompt": ["smile"]}, "ad_prompt", {"ad_prompt": ""}),
+        ({"ad_use_steps": "maybe"}, "ad_use_steps", {"ad_use_steps": False}),
+        # The class filter: the menu next to it is emptied too.
+        ({"ad_model_classes": ["face"]}, "ad_model_classes", {"ad_model_classes": ""}),
+        (
+            {"ad_model_classes_exclude": True, "ad_model_classes_excluded": {"a": 1}},
+            "ad_model_classes_excluded", {"ad_model_classes_excluded": ""},
+        ),
+    ],
+)
+def test_load_leaves_out_the_values_that_are_not_valid(callbacks, wrong, named, expected):
+    # A preset file written by hand: Load stopped with an error, or said
+    # "Loaded" and Generate skipped the tab.
+    from adetailer.args import ADetailerArgs
+
+    status, restored = _load_with_lists(
+        callbacks, {"ad_model": "faces.pt", "ad_negative_prompt": "blurry", **wrong}
+    )
+
+    assert status == (
+        f"⚠️ Loaded 'saved', but left out its values that are not valid: {named}."
+        + (_CLASSES_NOTE if "classes" in named else "")
+    )
+    values = {attr: update["value"] for attr, update in restored.items() if "value" in update}
+    assert {attr: values[attr] for attr in expected} == expected
+    assert values["ad_negative_prompt"] == "blurry"
+    # Generate runs the tab: the browser gives the override lists' own texts.
+    assert ADetailerArgs(**values).ad_model == "faces.pt"
+
+
+def test_load_leaves_enable_this_tab_as_it_is_when_its_value_is_wrong(callbacks):
+    status, restored = _load_with_lists(
+        callbacks, {"ad_model": "faces.pt", "ad_tab_enable": "maybe"}
+    )
+    assert status.endswith("left out its values that are not valid: ad_tab_enable.")
+    assert "value" not in restored["ad_tab_enable"]
+
+
+def test_load_takes_an_empty_value_as_a_missing_one(callbacks):
+    status, restored = _load_with_lists(
+        callbacks,
+        {"ad_model": "faces.pt", "ad_prompt": None, "ad_steps": None,
+         "ad_controlnet_module": None, "ad_tab_enable": None},
+    )
+    assert status == "✅ Loaded 'saved'."
+    assert restored["ad_prompt"]["value"] == ""
+    assert restored["ad_steps"]["value"] == 28
+    assert restored["ad_controlnet_module"]["value"] == "None"
+    assert "value" not in restored["ad_tab_enable"]
+
+
+def test_load_reads_a_value_as_generate_does(callbacks):
+    # Accepted by the pass, but not of the control's own type.
+    status, restored = _load_with_lists(
+        callbacks,
+        {"ad_model": "faces.pt", "ad_model_classes": 0, "ad_confidence": "0.5",
+         "ad_model_classes_exclude": "no", "ad_inpaint_masked_content": "Fill",
+         "a_key_of_a_later_version": [1]},
+    )
+    assert status == "✅ Loaded 'saved'."
+    assert restored["ad_model_classes"]["value"] == "0"
+    assert restored["ad_model_classes_exclude"]["value"] is False
+    assert restored["ad_confidence"]["value"] == 0.5
+    assert restored["ad_inpaint_masked_content"]["value"] == "fill"
+
+
+def test_load_names_wrong_values_after_what_this_webui_does_not_have(callbacks):
+    wrong = {"ad_confidence": 50, "ad_model_classes": ["face"]}
+    status, restored = _load_with_lists(
+        callbacks, {"ad_model": "faces.pt", "ad_vae": "gone.pt", **wrong}
+    )
+    assert status.startswith("⚠️ Loaded 'saved', but this WebUI does not have its VAE 'gone.pt'")
+    assert status.endswith(
+        " It also left out the preset's values that are not valid: "
+        "ad_model_classes, ad_confidence." + _CLASSES_NOTE
+    )
+    # A detector that is not installed: the tab keeps its own class filter.
+    status, restored = _load_with_lists(callbacks, {"ad_model": "gone.pt", **wrong})
+    assert "'gone.pt' is not installed" in status
+    assert status.endswith(" the preset's values that are not valid: ad_confidence.")
+    assert "value" not in restored["ad_model_classes"]
+
+
+@pytest.mark.parametrize(
+    ("preset", "shown"),
+    [
+        ({"ad_prompt": None, "ad_negative_prompt": "blurry [SEP]"}, "blurry `[SEP]`"),
+        ({"ad_prompt": "smile", "ad_model_classes": ["face"]}, "smile"),
+        ({"ad_prompt": 5, "ad_class_prompts": {"face": "smile"}}, "**Prompt:** 5"),
+        ({"ad_model": ["faces.pt"], "ad_model_classes_excluded": 7}, "**Classes (exclude):** 7"),
+    ],
+)
+def test_the_preview_shows_a_preset_with_values_of_another_type(
+    callbacks, monkeypatch, preset, shown
+):
+    monkeypatch.setattr("adetailer.presets.get_preset", lambda _name: dict(preset))
+    preview = callbacks["_format_preset_preview"]("saved")
+    assert preview["visible"] is True
+    assert shown in html.unescape(preview["value"])
+
+
 def test_load_does_not_take_another_file_of_the_same_name(callbacks):
     # Two different hashes are two different files: the WebUI would not run
     # the one the preset names either.
@@ -2431,6 +2734,24 @@ def test_detector_change_drops_an_ambiguous_or_unknown_class_name(callbacks):
 
 
 @pytest.mark.parametrize("exclude", [False, True])
+def test_detector_change_keeps_a_name_that_two_classes_have(callbacks, exclude):
+    # As in the engine: "Hand" is every class named "hand", and the last
+    # class keeps its number.
+    callbacks["get_model_class_names"] = lambda path: ["hand", "face", "hand"]
+    csv = "Hand,2,3"
+    result = callbacks["on_ad_model_update"](
+        "faces.pt", [], {"faces.pt": "faces.pt"},
+        current_include="" if exclude else csv,
+        current_exclude=exclude,
+        current_excluded=csv if exclude else "",
+    )
+    assert result[1]["value"] == ["hand", "2"]
+    assert result[1]["choices"] == ["hand", "face", "2"]
+    assert result[0]["value"] == ("" if exclude else "hand,2")
+    assert result[3]["value"] == ("hand,2" if exclude else "")
+
+
+@pytest.mark.parametrize("exclude", [False, True])
 def test_detector_change_keeps_a_numeric_class_id(callbacks, exclude):
     # The API may send a class id ("1" is the 2nd class, hand) and detection
     # accepts it, but the detector change that follows a paste or Load dropped
@@ -2512,6 +2833,92 @@ def test_folder_box_is_never_saved_as_a_startup_default():
     assert "w.ad_apply_save.do_not_save_to_config" not in flagged
 
 
+def test_the_selected_preset_is_never_saved_as_a_startup_default():
+    # Settings -> Defaults -> Apply saved the preset selected in the list too:
+    # every start then showed one the tab had not loaded, and Delete would
+    # have removed it. "Overwrite on conflict" keeps its documented default.
+    path = Path(__file__).resolve().parents[1] / "aaaaaa" / "ui.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    group = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "one_ui_group"
+    )
+    body, i = next(
+        (node.body, i)
+        for node in ast.walk(group)
+        if isinstance(getattr(node, "body", None), list)
+        for i, stmt in enumerate(node.body)
+        if isinstance(stmt, ast.Assign)
+        and ast.unparse(stmt.targets[0]) == "preset_dropdown"
+    )
+    namespace = {
+        "gr": SimpleNamespace(
+            Dropdown=lambda **kw: SimpleNamespace(**kw), Button=lambda **kw: SimpleNamespace(**kw)
+        ),
+        "eid": str, "suffix": str, "n": 0, "PRESET_NONE": "(none)", "initial_presets": [],
+    }
+    exec(compile(ast.Module(body=body[i : i + 2], type_ignores=[]), str(path), "exec"), namespace)
+    assert getattr(namespace["preset_dropdown"], "do_not_save_to_config", False) is True
+    assert "preset_import_overwrite.do_not_save_to_config" not in ast.unparse(tree)
+
+
+# AUTOMATIC1111 (Gradio 3): a click outside a dropdown with a search text in
+# it empties the menu, and None comes in place of its value.
+_EMPTIED = {
+    "ad_sampler": "Use same sampler",
+    "ad_scheduler": "Use same scheduler",
+    "ad_controlnet_model": "None",
+    "ad_controlnet_module": "openpose",  # the model's default
+}
+
+
+@pytest.mark.parametrize("emptied", [*_EMPTIED, "all"])
+@pytest.mark.parametrize("by", ["change", "generate"])
+@pytest.mark.parametrize("ticked", [False, True])
+def test_a_dropdown_emptied_by_a_search_does_not_cost_the_tab(callbacks, emptied, by, ticked):
+    # The whole tab was skipped, also with "Use separate sampler" off.
+    from adetailer.args import ADetailerArgs
+
+    values = {
+        attr: field.default for attr, field in ADetailerArgs.__fields__.items()
+        if attr in ALL_ARGS.attrs
+    }
+    values.update(
+        ad_model="face_yolov8n.pt", ad_use_sampler=ticked, ad_sampler="Euler a",
+        ad_scheduler="Karras", ad_controlnet_model="control_openpose [abc]",
+        ad_controlnet_module="openpose_face",
+    )
+    gone = list(_EMPTIED) if emptied == "all" else [emptied]
+    state = dict(values)
+    if by == "change":
+        for attr in gone:
+            state = callbacks["on_widget_change"](state, None, attr=attr)
+    else:
+        given = {**values, **dict.fromkeys(gone)}
+        state = callbacks["on_generate_click"]({}, *(given[a] for a in ALL_ARGS.attrs))
+
+    args = ADetailerArgs(**state)
+    assert not args.need_skip()
+    expected = {**values, **{attr: _EMPTIED[attr] for attr in gone}}
+    if "ad_controlnet_model" in gone and "ad_controlnet_module" in gone:
+        expected["ad_controlnet_module"] = "None"  # no model, no preprocessor
+    assert {attr: getattr(args, attr) for attr in _EMPTIED} == {
+        attr: expected[attr] for attr in _EMPTIED
+    }
+
+
+def test_an_emptied_detector_menu_or_text_is_left_as_it_comes(callbacks):
+    # Without a detector the tab must not run, and only the dropdowns above
+    # have a choice that means "as without it".
+    for attr in ("ad_model", "ad_prompt", "ad_checkpoint"):
+        assert callbacks["on_widget_change"]({}, None, attr=attr) == {attr: None}
+
+
+def test_the_preprocessor_menu_is_hidden_when_the_controlnet_model_is_emptied(callbacks):
+    update = callbacks["on_cn_model_update"](None, "openpose_full")
+    assert update == {"visible": False, "choices": ["None"], "value": "None"}
+
+
 def test_preset_save_delete_rename_keep_other_tabs_selection(callbacks, monkeypatch):
     # Save, Delete and Rename refresh every tab's list of presets, but they
     # also moved every tab's selection to the acting tab's preset (or to
@@ -2558,8 +2965,15 @@ def test_preset_save_delete_rename_keep_other_tabs_selection(callbacks, monkeypa
     delete = preset_widgets[1][3].callback
     assert chosen(delete("eyes", "(none)", "hands")) == ["eyes", "(none)", "hands"]
     # Deleting "eyes" in tab 2 clears it there and in tab 1, which showed it.
-    assert chosen(delete("eyes", "eyes", "hands")) == ["(none)", "(none)", "hands"]
+    result = delete("eyes", "eyes", "hands")
+    assert "Deleted 'eyes'" in result[0]
+    assert chosen(result) == ["(none)", "(none)", "hands"]
     assert "eyes" not in disk
+    # The file cannot be written: said, and no tab changes.
+    callbacks["delete_preset"] = lambda _name: False
+    result = delete("faces", "hands", "hands")
+    assert "Could not delete preset 'hands'" in result[0]
+    assert chosen(result) == ["faces", "hands", "hands"]
     # Every tab that showed the renamed preset follows its new name.
     rename_cb = preset_widgets[1][2].callback
     assert chosen(rename_cb("hand", "hands", "hands", "faces")) == [
@@ -2569,6 +2983,29 @@ def test_preset_save_delete_rename_keep_other_tabs_selection(callbacks, monkeypa
     result = save("faces", *values, "(none)", "hand", "faces")
     assert len({id(u) for u in result[1 : 1 + tabs]}) == tabs
     assert all(u["choices"] == ["(none)", "faces", "hand"] for u in result[1 : 1 + tabs])
+
+
+def test_a_preset_saved_with_an_emptied_menu_keeps_what_generate_uses(callbacks):
+    # The preset kept null, and Load picked the first sampler of the list
+    # where Generate had used the main one.
+    disk = {}
+    callbacks.update(
+        get_preset_names=lambda: sorted(disk),
+        is_valid_name=lambda _name: True,
+        save_preset=lambda name, state: disk.__setitem__(name, state) is None,
+    )
+    preset_widgets = [tuple(Component() for _ in range(10))]
+    callbacks["_wire_presets"]([widgets()], preset_widgets, [Component()], Component(), 1)
+    values = {
+        **dict.fromkeys(ALL_ARGS.attrs, "kept"),
+        **dict.fromkeys(_EMPTIED),
+        "ad_model": None, "ad_controlnet_model": "control_openpose [abc]",
+    }
+    preset_widgets[0][5].callback("mine", *(values[a] for a in ALL_ARGS.attrs), "(none)")
+    assert disk["mine"] == {
+        **values, **_EMPTIED,
+        "ad_model": None, "ad_controlnet_model": "control_openpose [abc]",
+    }
 
 
 def test_save_over_the_selected_preset_refreshes_its_preview(callbacks, monkeypatch):
@@ -2643,10 +3080,12 @@ def test_import_replacing_the_selected_preset_refreshes_its_preview(
         "value": "", "visible": False,
     }
     assert callbacks["_do_import"](str(tmp_path / "missing.json"), True, "faces")[2] == {}
-    # A selected preset the preview cannot show (edited by hand) does not
-    # cost the import its status.
-    disk["hands"] = {"ad_prompt": None, "ad_negative_prompt": None}
-    _choices, status, preview = callbacks["_do_import"](str(uploaded), True, "hands")
+    # A preview that fails does not cost the import its status.
+    def broken(_name):
+        raise TypeError
+
+    monkeypatch.setitem(callbacks, "_format_preset_preview", broken)
+    _choices, status, preview = callbacks["_do_import"](str(uploaded), True, "faces")
     assert "replaced" in status
     assert preview == {}
     # The upload reads the tab's dropdown and updates its preview.
@@ -3314,7 +3753,8 @@ def test_preset_preview_says_nothing_of_an_unclosed_prompt_token(callbacks, monk
     disk = {"eyes": {"ad_prompt": "close-up, [PROMPT=eyes", "ad_negative_prompt": ""}}
     monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
     value = callbacks["_format_preset_preview"]("eyes")["value"]
-    assert "close-up, [PROMPT=eyes" in value
+    assert "close-up, [PROMPT=eyes" in html.unescape(value)
+    assert "`" not in value
     assert "will be expanded" not in value
 
 
@@ -3343,7 +3783,8 @@ def test_preset_preview_shows_the_class_of_a_class_prompt_as_text(callbacks, mon
     disk = {"eyes": {"ad_class_prompts": "<img src=x>:blue eyes\n![a](b):red eyes"}}
     monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
     value = callbacks["_format_preset_preview"]("eyes")["value"]
-    assert "- **Class-specific prompts:** &lt;img src=x&gt;, !\\[a](b)" in value
+    assert "![" not in value and "<" not in value
+    assert "- **Class-specific prompts:** <img src=x>, ![a](b)" in html.unescape(value)
 
 
 def test_preset_preview_shows_the_name_of_a_preset_as_text(callbacks, monkeypatch):
@@ -3363,7 +3804,8 @@ def test_preset_preview_keeps_the_text_of_an_ordinary_preset(callbacks, monkeypa
     monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
     assert callbacks["_format_preset_preview"]("eyes")["value"].splitlines() == [
         "**Preview — eyes**",
-        "- **Detector:** face_yolov8n.pt",
+        # "_" is written as its character reference, which shows as "_".
+        "- **Detector:** face&#95;yolov8n.pt",
         "- **Classes (include):** face,hand",
         # Shown as typed (the preview dropped the LoRA's angle brackets).
         "- **Prompt:** `[SEP]` detailed eyes, &lt;lora:eyes:0.8&gt;!",
@@ -3378,8 +3820,81 @@ def test_preset_preview_shows_a_token_with_a_lora_as_typed(callbacks, monkeypatc
     disk = {"eyes": {"ad_prompt": "[PROMPT=<lora:eyes:1>], [PROMPT=hair]"}}
     monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
     value = callbacks["_format_preset_preview"]("eyes")["value"]
-    assert "- **Prompt:** [PROMPT=&lt;lora:eyes:1&gt;], `[PROMPT=hair]`\n" in value
+    assert "&lt;lora:eyes:1&gt;" in value
+    assert (
+        "- **Prompt:** [PROMPT=<lora:eyes:1>], `[PROMPT=hair]`\n" in html.unescape(value)
+    )
     assert "tokens will be expanded" in value
+
+
+# What a prompt can hold that Markdown reads as markup: a wildcard, protected
+# parentheses, a comment line, a list, emphasis, code, a formula, a reference.
+_MARKUP_PROMPTS = [
+    "close-up, __eyecolor__ eyes, miku \\(vocaloid\\)",
+    "blue eyes\n# note for me\nsmile",
+    "blue eyes\n\n- one\n1. two\n---\n> three",
+    "*soft* light, ~~old~~, `code`, a|b, &amp; &#95;",
+    "{2$$red|blue}, {3$$green|grey}, $a$",
+]
+
+
+@pytest.mark.parametrize("text", _MARKUP_PROMPTS)
+@pytest.mark.parametrize(
+    ("key", "title"),
+    [
+        ("ad_prompt", "Prompt"), ("ad_negative_prompt", "Negative"),
+        ("ad_model", "Detector"), ("ad_model_classes", "Classes (include)"),
+        ("ad_model_classes_excluded", "Classes (exclude)"),
+    ],
+)
+def test_preset_preview_shows_a_value_as_typed(callbacks, monkeypatch, key, title, text):
+    # The preview is Markdown: "__eyecolor__" was shown in bold without its
+    # underscores, "\\(" without its backslash, and a "#" line as a title that
+    # cut the list, as if the preset did not hold them.
+    disk = {"eyes": {"ad_model": "faces.pt", key: text}}
+    monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
+    lines = callbacks["_format_preset_preview"]("eyes")["value"].split("\n")
+    assert all(line.startswith(("**Preview", "- **")) for line in lines)
+    (line,) = [line for line in lines if line.startswith(f"- **{title}:** ")]
+    value = line[len(f"- **{title}:** "):]
+    assert not any(mark in value for mark in "\\`*_|~$<>")
+    # On one line, each character as typed.
+    assert html.unescape(value) == text.replace("\n", " ")
+
+
+def test_preset_preview_flags_the_tokens_next_to_markup(callbacks, monkeypatch):
+    # A token keeps its box and is written as it is inside it, where a
+    # character reference would be shown as such.
+    disk = {"eyes": {
+        "ad_prompt": "__eye__ [SEP] \\(a\\) [PROMPT=blue_eyes,-dress]\n# b [PROMPT][SEP]",
+    }}
+    monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
+    value = callbacks["_format_preset_preview"]("eyes")["value"]
+    assert (
+        "- **Prompt:** &#95;&#95;eye&#95;&#95; `[SEP]` &#92;(a&#92;)"
+        " `[PROMPT=blue_eyes,-dress]` # b `[PROMPT][SEP]`\n"
+    ) in value
+
+
+def test_preset_preview_shows_the_name_and_the_classes_of_the_lines_as_typed(
+    callbacks, monkeypatch
+):
+    disk = {"_mine_": {"ad_class_prompts": "_left_ eye: blue\n*: red"}}
+    monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
+    first, *_, last = callbacks["_format_preset_preview"]("_mine_")["value"].split("\n")
+    assert first == "**Preview — &#95;mine&#95;**"
+    assert last == "- **Class-specific prompts:** &#95;left&#95; eye, &#42;"
+    assert "'&#95;gone&#95;'" in callbacks["_format_preset_preview"]("_gone_")["value"]
+
+
+def test_preset_preview_shortens_a_long_prompt_before_it_is_protected(
+    callbacks, monkeypatch
+):
+    # 140 characters of the prompt, not of the character references.
+    disk = {"eyes": {"ad_prompt": "_" * 200}}
+    monkeypatch.setattr("adetailer.presets.get_preset", lambda name: disk.get(name, {}))
+    value = callbacks["_format_preset_preview"]("eyes")["value"]
+    assert html.unescape(value).endswith("- **Prompt:** " + "_" * 139 + "…")
 
 
 def test_load_status_shows_a_preset_s_markup_as_text(callbacks):

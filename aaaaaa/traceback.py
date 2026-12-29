@@ -108,14 +108,42 @@ def library_version():
     return d
 
 
+# The launch arguments whose value is a password or a token.
+_SECRET_ARGS = ("--gradio-auth", "--api-auth", "--ngrok", "--ngrok-options")
+
+
+def _shown_argv() -> list[Any]:
+    """A copy of the launch arguments with "<hidden>" in place of passwords
+    and tokens. The panel becomes the text of the error, which the WebUI also
+    writes in the file of Settings > Sysinfo, where it hides them itself."""
+    shown: list[Any] = []
+    hide_next = False
+    for arg in sys.argv:
+        name, sep, _value = arg.partition("=") if isinstance(arg, str) else ("", "", "")
+        if hide_next:
+            shown.append("<hidden>")
+            hide_next = False
+        elif name in _SECRET_ARGS and sep:
+            shown.append(f"{name}=<hidden>")
+        else:
+            shown.append(arg)
+            hide_next = name in _SECRET_ARGS
+    return shown
+
+
 def sys_info() -> dict[str, Any]:
     try:
         import launch
 
         version = launch.git_tag()
-        commit = launch.commit_hash()
     except Exception:
         version = "Unknown (too old or vladmandic)"
+    # On its own: Forge Neo's launch has no commit_hash.
+    try:
+        import launch
+
+        commit = launch.commit_hash()
+    except Exception:
         commit = "Unknown"
 
     return {
@@ -123,7 +151,7 @@ def sys_info() -> dict[str, Any]:
         "Python": sys.version,
         "Version": version,
         "Commit": commit,
-        "Commandline": sys.argv,
+        "Commandline": _shown_argv(),
         "Libraries": library_version(),
     }
 
@@ -170,6 +198,9 @@ def rich_traceback(func: Callable[P, T]) -> Callable[P, T]:
 
             try:
                 error = e.__class__(output)
+                # A KeyError shows its text as a repr: the whole panel on one line.
+                if output not in str(error):
+                    error = RuntimeError(output)
             except Exception:
                 error = RuntimeError(output)
             raise error from None

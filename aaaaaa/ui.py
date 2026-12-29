@@ -28,6 +28,7 @@ from adetailer.presets import (
     get_preset_names,
     import_presets_json,
     is_valid_name,
+    library_unreadable,
     rename_preset,
     save_preset,
     take_recovery_note,
@@ -106,6 +107,34 @@ def _apply_exif_orientation(im):
     except Exception:  # noqa: BLE001
         pass
     return im
+
+
+def _gray16_to_8bit(im):
+    """Scale a 16-bit grayscale picture (a scan) down to 8 bits.
+
+    Pillow's convert cuts every value over 255 instead, so such a picture
+    became almost white. Its 16-bit PNG has the mode "I" in Pillow 9.5
+    (AUTOMATIC1111) and "I;16" in later ones. Every other picture, one whose
+    values do not go over 255 included, is returned unchanged."""
+    try:
+        if im.mode != "I" and not im.mode.startswith("I;16"):
+            return im
+        import numpy as np
+        from PIL import Image as _PImg
+
+        values = np.asarray(im).astype("int64")
+        if not 255 < values.max() <= 65535:
+            return im
+        gray = _PImg.fromarray(((values.clip(0) + 128) // 257).astype("uint8"))
+        # The PNG's transparent colour, if any, is one of the 16-bit values.
+        clear = im.info.get("transparency")
+        if isinstance(clear, int):
+            gray.putalpha(_PImg.fromarray(((values != clear) * 255).astype("uint8")))
+        # The saved prompt and the other notes, as convert keeps them.
+        gray.info = {k: v for k, v in im.info.items() if k != "transparency"}
+        return gray
+    except Exception:  # noqa: BLE001 -- as before
+        return im
 
 
 class Widgets(SimpleNamespace):
@@ -311,7 +340,7 @@ Use different settings **only** for the detail pass; each is off (inherits the m
 - **Sampler / scheduler / steps / CFG scale / CLIP skip** — per-pass sampling settings.
 - **Why the detail pass runs fewer steps** — it is an img2img pass, and img2img runs only about steps × denoising strength (30 steps at 0.4 denoise ≈ 12), also with *Use separate steps*. To run the full number, turn on the WebUI option `Settings → img2img → With img2img, do exactly the amount of steps the slider specifies` (Forge Neo: *During img2img, do exactly the number of Steps the slider specifies*). It applies to every img2img generation, not only to ADetailer.
 - **Apply only on hires. fix** — run this tab only when hires.fix is on.
-- With hires fix, detail with the hires checkpoint (Settings → ADetailer, off by default) — after a txt2img hires fix with its own Hires checkpoint, the tabs without their own checkpoint detail the upscaled picture with that checkpoint instead of the main one; on Forge and Forge Neo with the hires VAE / text encoder choices and the Hires Distilled CFG Scale. Tabs with their own checkpoint keep it. No effect without hires fix, in img2img and in Run ADetailer on an image.
+- With hires fix, detail with the hires checkpoint (Settings → ADetailer, off by default) — after a txt2img hires fix with its own Hires checkpoint, the tabs without their own checkpoint detail the upscaled picture with that checkpoint instead of the main one; on Forge and Forge Neo with the hires VAE / text encoder choices, the Hires Distilled CFG Scale and the Hires CFG Scale. Tabs with their own checkpoint keep it. No effect without hires fix, in img2img and in Run ADetailer on an image.
 - A checkpoint of another model family — on Forge and Forge Neo, when a tab's own checkpoint is of another family than the main model (one of them SD 1.5, SD 2 or SDXL) and its pass kept the main model's VAE or text encoder files, the console warns once per generation and tab (in a folder batch of Run ADetailer on an image, once for the whole folder), and a single Run ADetailer on an image also says it in its status line: give the tab Use separate text encoder with None (use detailer checkpoint's own) and Use separate VAE with Automatic, or, when the line says that Automatic would keep the main model's VAE file, a VAE file of the checkpoint's family in Use separate VAE. When the line says that Use separate VAE already has a VAE file of the checkpoint's family, set only the text encoder; the line is not printed when no other file of the main model is kept. When the line says that no choice of the tab takes out a file of the main model, move that file into the folder the line names and pick it again in the WebUI's VAE / Text Encoder list. When the tab's checkpoint cannot be loaded at all with those files, the console says that instead, and on Forge Neo the whole generation can then fail; the next point says when ADetailer prevents it.
 - A tab skipped for its checkpoint — on Forge and Forge Neo, before a tab's pass ADetailer reads the header of the safetensors files and skips the tab when its checkpoint cannot be loaded with the VAE file of the pass: a VAE file kept from the main model (an SD 1.5 or SDXL checkpoint in the tab with the VAE file of a Flux main model, or a Flux checkpoint in the tab with the VAE file of an SDXL main model), or the VAE file chosen in the tab's own Use separate VAE. The other tabs run and the picture is saved, instead of the whole generation failing. The console and the text under the results say what to set in the tab, or first to move a file of the main model into the VAE or text encoder folder they name, and Run ADetailer on an image says that ADetailer did not run. In any doubt (a ckpt or GGUF file, a checkpoint whose family is not recognised, the hires fix checkpoint) nothing is skipped. Only the VAE file is checked: a Flux checkpoint without text encoders inside still fails in a tab, so use one that holds them.
 """,
@@ -419,6 +448,12 @@ def _md_safe(text: str) -> str:
     return text.replace("<", "&lt;").replace(">", "&gt;").replace("![", "!\\[")
 
 
+_PREVIEW_TEXTS = {
+    "ad_model", "ad_model_classes", "ad_model_classes_excluded",
+    "ad_prompt", "ad_negative_prompt", "ad_class_prompts",
+}
+
+
 def _format_preset_preview(name: str | None):
     """Build a compact markdown summary of a preset's contents for the
     live preview area below the preset dropdown.
@@ -439,14 +474,24 @@ def _format_preset_preview(name: str | None):
     """
     from adetailer.presets import get_preset
 
+    # Every value as typed, none of its characters read as Markdown:
+    # "__eyecolor__" is a wildcard, not bold text.
+    from adetailer.subject_guide import md_plain
+
     name = (name or "").strip()
     if not name or name == PRESET_NONE:
         return gr.update(value="", visible=False)
     data = get_preset(name)
     if not data:
         return gr.update(
-            value=f"_(preset '{_md_safe(name)}' not found on disk)_", visible=True
+            value=f"_(preset '{md_plain(name)}' not found on disk)_", visible=True
         )
+    # A file written by hand can hold a null, a list or a number for a text.
+    data = {
+        k: v if isinstance(v, str) or k not in _PREVIEW_TEXTS
+        else "" if v is None else str(v)
+        for k, v in data.items()
+    }
 
     def _trunc(s: str, n: int = 140) -> str:
         s = (s or "").strip()
@@ -455,26 +500,25 @@ def _format_preset_preview(name: str | None):
     def _flag_tokens(s: str) -> str:
         # Wrap [SEP]/[PROMPT]/[PROMPT=words] in backticks so they're visually
         # distinct — note to the user that these are placeholders, not literals.
-        # A token with an escaped < or > stays plain: a code span would show
-        # the escape.
+        # A code span shows its text as it is, so only the rest is protected;
+        # a token with a < or > (a LoRA) stays plain, with them escaped.
         import re
 
-        return re.sub(
-            r"\[PROMPT=[^\]`&]*\]",
-            lambda m: f"`{m.group(0)}`",
-            (s or "")
-            .replace("[SEP]", "`[SEP]`")
-            .replace("[PROMPT]", "`[PROMPT]`"),
+        parts = re.split(
+            r"((?:\[SEP\]|\[PROMPT\]|\[PROMPT=[^\]`<>&\r\n]*\])+)", s or ""
+        )
+        return "".join(
+            f"`{part}`" if i % 2 else md_plain(part) for i, part in enumerate(parts)
         )
 
-    pos = _flag_tokens(_md_safe(_trunc(data.get("ad_prompt", ""))))
-    neg = _flag_tokens(_md_safe(_trunc(data.get("ad_negative_prompt", ""))))
-    model = _md_safe((data.get("ad_model") or "").strip()) or "_(not set)_"
-    classes = _md_safe((data.get("ad_model_classes") or "").strip())
-    excluded = _md_safe((data.get("ad_model_classes_excluded") or "").strip())
+    pos = _flag_tokens(_trunc(data.get("ad_prompt", "")))
+    neg = _flag_tokens(_trunc(data.get("ad_negative_prompt", "")))
+    model = md_plain((data.get("ad_model") or "").strip()) or "_(not set)_"
+    classes = md_plain((data.get("ad_model_classes") or "").strip())
+    excluded = md_plain((data.get("ad_model_classes_excluded") or "").strip())
     seq = bool(data.get("ad_classes_sequential", False))
 
-    lines: list[str] = [f"**Preview — {_md_safe(name)}**"]
+    lines: list[str] = [f"**Preview — {md_plain(name)}**"]
     lines.append(f"- **Detector:** {model}")
     if classes:
         lines.append(f"- **Classes (include):** {classes}")
@@ -490,7 +534,7 @@ def _format_preset_preview(name: str | None):
     class_prompts = (data.get("ad_class_prompts") or "").strip()
     if class_prompts:
         first_classes = [
-            _md_safe(line.split(":", 1)[0].strip())
+            md_plain(line.split(":", 1)[0].strip())
             for line in class_prompts.splitlines()
             if ":" in line
         ][:5]
@@ -523,10 +567,30 @@ def suffix(n: int, c: str = " ") -> str:
     return "" if n == 0 else c + ordinal(n + 1)
 
 
+# What an emptied dropdown of a tab counts as. Gradio 3 empties one left with a
+# search text in it (a click outside the menu) and sends None, which
+# ADetailerArgs refuses: the whole tab was skipped, also with the option the
+# dropdown belongs to off. Only here: a null in an API request stays an error.
+_EMPTIED_DROPDOWNS = {
+    "ad_sampler": "Use same sampler",
+    "ad_scheduler": "Use same scheduler",
+    "ad_controlnet_model": "None",
+}
+
+
+def _emptied_value(attr: str, cn_model_name: str | None = None):
+    if attr == "ad_controlnet_module":
+        # The model's default, as when the model is picked.
+        return on_cn_model_update(cn_model_name)["value"]
+    return _EMPTIED_DROPDOWNS.get(attr)
+
+
 def on_widget_change(state: dict, value: Any, *, attr: str):
     if "is_api" in state:
         state = state.copy()
         state.pop("is_api")
+    if value is None:
+        value = _emptied_value(attr, state.get("ad_controlnet_model"))
     state[attr] = value
     return state
 
@@ -535,7 +599,9 @@ def on_generate_click(
     state: dict, *values: Any, mode: str = "txt2img", tab_index: int = 0
 ):
     for attr, value in zip(ALL_ARGS.attrs, values):
-        state[attr] = value  # noqa: PERF403
+        if value is None:
+            value = _emptied_value(attr, state.get("ad_controlnet_model"))  # noqa: PLW2901
+        state[attr] = value
     state["is_api"] = ()
     # Best-effort persistence: stash the just-clicked values so they come
     # back as the defaults at next WebUI start. The (mode, tab_index)
@@ -660,11 +726,12 @@ def on_ad_model_update(
     # Preserve requested values if metadata could not be read; silently
     # erasing the filter would mean "detect every class". A name in another
     # case maps to the model's own name, as in resolve_class_ids (an exact
-    # match wins; a name matching several classes is dropped). A class id
+    # match wins; one matching several different names is dropped). A class id
     # ("1") detection accepts is kept as written; the MediaPipe face features
     # match names only. A number that cannot be converted is dropped like
     # any unknown name.
-    folded = [n.casefold() for n in names]
+    distinct = list(dict.fromkeys(names))
+    folded = [n.casefold() for n in distinct]
 
     def _is_id(s: str) -> bool:
         if model == MEDIAPIPE_FACE_FEATURES_MODEL or not s.isdecimal():
@@ -678,7 +745,7 @@ def on_ad_model_update(
         dict.fromkeys(
             s
             if not names or s in names or _is_id(s)
-            else names[folded.index(s.casefold())]
+            else distinct[folded.index(s.casefold())]
             for s in requested
             if not names or s in names or _is_id(s) or folded.count(s.casefold()) == 1
         )
@@ -900,10 +967,13 @@ def _sync_class_dropdown(selected: list[str] | None, exclude: bool, model: str):
 
 
 def on_cn_model_update(
-    cn_model_name: str, current_module: str | None = None, keep_none: bool = False
+    cn_model_name: str | None,
+    current_module: str | None = None,
+    keep_none: bool = False,
 ):
     # The model list matches its type in any case (OpenPoseXL2): so does this.
-    cn_model_name = cn_model_name.lower().replace("inpaint_depth", "depth")
+    # None: an emptied dropdown (_EMPTIED_DROPDOWNS).
+    cn_model_name = (cn_model_name or "None").lower().replace("inpaint_depth", "depth")
     cn_model_name = cn_model_name.replace("any-test", "anytest")
     cn_model_name = cn_model_name.replace("any_test", "anytest")
     for t in cn_module_choices:
@@ -1102,8 +1172,9 @@ def adui(
     _MAIN_ACCORDIONS["img2img" if is_img2img else "txt2img"] = ad_enable
 
     # What the host's API gives the 1st tab when a request leaves it out. A
-    # request in the short form [{...}] (no enable / skip values) moves it to
-    # the 3rd place, where is_ad_enabled / get_args find and drop it.
+    # request in the short form [{...}] (no enable / skip values), or [true,
+    # {...}] (no skip value), leaves it in the 3rd place, where is_ad_enabled /
+    # get_args find and drop it.
     if script is not None and states:
         try:
             script._ad_api_default_tab = states[0].value
@@ -1500,13 +1571,21 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                     return None, "⚠️ ADetailer run isn't available here."
                 from adetailer.args import ADetailerArgs
 
-                arg_vals = flat[num_models * 5 :]
+                arg_vals = dict(zip(list(ALL_ARGS.attrs), flat[num_models * 5 :]))
+                # An emptied dropdown (see _EMPTIED_DROPDOWNS): not an error of
+                # the settings, as the classes below would call it.
+                if arg_vals.get("ad_model") is None:
+                    return None, "⚠️ Pick a detector model first."
                 try:
+                    for attr in [a for a, v in arg_vals.items() if v is None]:
+                        arg_vals[attr] = _emptied_value(
+                            attr, arg_vals.get("ad_controlnet_model")
+                        )
                     # is_api's pre-validator resolves the () sentinel to False
                     # (a plain False would be inverted to True); () is exactly
                     # what a real UI generation pass sends, so this is parity.
                     args_obj = ADetailerArgs(
-                        **dict(zip(list(ALL_ARGS.attrs), arg_vals)),
+                        **arg_vals,
                         is_api=(),
                     )
                 except Exception as e:  # noqa: BLE001
@@ -1516,6 +1595,19 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                 return script.run_detailer_on_image(
                     image, args_obj, save=save, tab=tab_idx
                 )
+
+            # A cut-out: its see-through part filled as "Run ADetailer on an
+            # image" fills it. The colours left under it gave the detector
+            # faces that the run does not see, and other numbers.
+            if getattr(image, "mode", None) == "RGBA":
+                try:
+                    from modules import images as _images
+                    from modules import shared as _host
+
+                    image = _images.flatten(image, _host.opts.img2img_background_color)
+                except Exception:  # noqa: BLE001 — with those colours, as before
+                    pass
+                image = image.convert("RGB")
 
             # Single-tab: reuse the rich ultralytics/mediapipe plot (class
             # labels + confidence baked in by the detector's own plotter).
@@ -1789,6 +1881,9 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
             import re as _re
             from pathlib import Path as _Path
 
+            # The status is Markdown: a path in it is shown as typed.
+            from adetailer.subject_guide import md_plain
+
             # Recognise this tool's own outputs: "<name>-ad" or "<name>-ad-<n>".
             _AD_OUT_RE = _re.compile(r"-ad(?:-\d+)?$", _re.IGNORECASE)
 
@@ -1796,9 +1891,9 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                 base = _Path(folder)
                 is_dir = base.is_dir()
             except Exception:  # noqa: BLE001
-                return None, f"⚠️ Invalid folder path: {folder}"
+                return None, f"⚠️ Invalid folder path: {md_plain(folder)}"
             if not is_dir:
-                return None, f"⚠️ Folder not found: {folder}"
+                return None, f"⚠️ Folder not found: {md_plain(folder)}"
 
             exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
             try:
@@ -1814,7 +1909,7 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                     f for f in images if not (same_folder and _AD_OUT_RE.search(f.stem))
                 ]
             except Exception as e:  # noqa: BLE001
-                return None, f"⚠️ Couldn't read the folder: {e}"
+                return None, f"⚠️ Couldn't read the folder: {md_plain(e)}"
             earlier = len(images) - len(files)
             if not files:
                 if earlier:
@@ -1940,7 +2035,7 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                         # Opened straight from disk (not via Gradio), so honour
                         # the EXIF orientation ourselves or a rotated photo won't
                         # be detected.
-                        im = _apply_exif_orientation(_im)
+                        im = _gray16_to_8bit(_apply_exif_orientation(_im))
                         # Keep transparency: the pass fills it with the WebUI's
                         # img2img background colour (a plain RGB convert
                         # turned it black).
@@ -3006,6 +3101,23 @@ def _wire_copy_paste(
         )
 
 
+def _without_hash(name: str) -> str:
+    head, sep, tail = name.rpartition(" [")
+    if sep and len(tail) > 1 and tail.endswith("]") and all(
+        c in "0123456789abcdefABCDEF" for c in tail[:-1]
+    ):
+        return head
+    return name
+
+
+def _same_model(a: str, b: str) -> bool:
+    # A checkpoint's short name gains " [hash]" once the WebUI first loads
+    # it, and ControlNet names carry it on some WebUIs only: a name
+    # without its hash is the same model. Two different hashes are not.
+    bare = _without_hash(a)
+    return bare == _without_hash(b) and (bare == a or _without_hash(b) == b)
+
+
 def _wire_presets(
     all_widgets: list[Widgets],
     all_presets: list[tuple],
@@ -3065,6 +3177,13 @@ def _wire_presets(
         if a in ADetailerArgs.__fields__
     }
 
+    # What Load checks on its own: the detector and the lists that depend on
+    # this WebUI.
+    _CHECKED_BELOW = {
+        "ad_model", "ad_checkpoint", "ad_vae", "ad_text_encoder", "ad_sampler",
+        "ad_scheduler", "ad_controlnet_model",
+    }
+
     def _refresh_dropdowns_update(
         current: list,
         idx: int | None = None,
@@ -3112,21 +3231,6 @@ def _wire_presets(
         if names is not None
     ]
 
-    def _without_hash(name: str) -> str:
-        head, sep, tail = name.rpartition(" [")
-        if sep and len(tail) > 1 and tail.endswith("]") and all(
-            c in "0123456789abcdefABCDEF" for c in tail[:-1]
-        ):
-            return head
-        return name
-
-    def _same_model(a: str, b: str) -> bool:
-        # A checkpoint's short name gains " [hash]" once the WebUI first loads
-        # it, and ControlNet names carry it on some WebUIs only: a name
-        # without its hash is the same model. Two different hashes are not.
-        bare = _without_hash(a)
-        return bare == _without_hash(b) and (bare == a or _without_hash(b) == b)
-
     for idx in range(num_models):
         (
             dropdown,
@@ -3155,7 +3259,10 @@ def _wire_presets(
                 preset = get_preset(selected)
                 if not preset:
                     return [
-                        f"⚠️ Preset '{selected}' not found.",
+                        "⚠️ The preset file could not be read, so nothing was "
+                        "loaded: check user_presets.json in the extension folder."
+                        if library_unreadable()
+                        else f"⚠️ Preset '{selected}' not found.",
                         *(gr.update() for _ in range(n_attrs)),
                         gr.update(),
                     ]
@@ -3182,6 +3289,29 @@ def _wire_presets(
                 # that does not split into two choices takes the first sampler
                 # below.
                 state = {**filled, **preset}
+                # A file written by hand can hold values the pass refuses (a
+                # list for a text, a percentage for 0-1): Generate would skip
+                # the tab. Each of them counts as missing and the status names
+                # it; a null is a missing value too. The detector and the
+                # lists checked against this WebUI's choices have their own
+                # rules below.
+                _wrong = []
+                for attr in attrs:
+                    if attr not in preset or attr in _CHECKED_BELOW:
+                        continue
+                    _value, _error = preset[attr], None
+                    if _value is not None:
+                        _value, _error = ADetailerArgs.__fields__[attr].validate(
+                            _value, {}, loc=attr
+                        )
+                    if _error:
+                        _wrong.append(attr)
+                    if not _error and _value is not None:
+                        state[attr] = _value
+                    elif attr in filled:
+                        state[attr] = filled[attr]
+                    else:
+                        state.pop(attr)
                 for attr, same in (
                     ("ad_checkpoint", "Use same checkpoint"),
                     ("ad_vae", "Use same VAE"),
@@ -3297,6 +3427,23 @@ def _wire_presets(
                         if status.startswith("⚠️")
                         else f"⚠️ Loaded '{selected}', but this WebUI {_note}"
                     )
+                # A tab that keeps its own class filter loses nothing of it.
+                if "ad_model" not in state:
+                    _wrong = [a for a in _wrong if a not in _CLASS_FILTER_DEFAULTS]
+                if _wrong:
+                    _note = f"values that are not valid: {', '.join(_wrong)}."
+                    status = (
+                        f"{status} It also left out the preset's {_note}"
+                        if status.startswith("⚠️")
+                        else f"⚠️ Loaded '{selected}', but left out its {_note}"
+                    )
+                    _filter = (
+                        "ad_model_classes_excluded"
+                        if state.get("ad_model_classes_exclude")
+                        else "ad_model_classes"
+                    )
+                    if _filter in _wrong:
+                        status += " Without its class filter, the tab details every class."
                 updates = _restored_tab_updates(state, attrs, model_mapping)
                 if _names is not None:
                     # Its menu lists the detectors read now, as after 🔄 (on
@@ -3348,6 +3495,12 @@ def _wire_presets(
                         *keep_previews,
                     ]
                 state_dict = {a: v for a, v in zip(attrs, values)}
+                # An emptied dropdown (see _EMPTIED_DROPDOWNS), as Generate
+                # reads it.
+                for attr in [a for a, v in state_dict.items() if v is None]:
+                    state_dict[attr] = _emptied_value(
+                        attr, state_dict.get("ad_controlnet_model")
+                    )
                 ok = save_preset(name, state_dict)
                 note = take_recovery_note()
                 if not ok:
@@ -3593,7 +3746,13 @@ def one_ui_group(
     w = Widgets()
     eid = partial(elem_id, n=n, is_img2img=is_img2img)
 
-    saved = saved_tab_state or {}
+    # Without the classes when they are not text (a user_state.json edited by
+    # hand): split below, a list stopped the whole panel at every start.
+    saved = {
+        attr: value for attr, value in (saved_tab_state or {}).items()
+        if isinstance(value, str)
+        or attr not in ("ad_model_classes", "ad_model_classes_excluded")
+    }
     sv = partial(_sv, saved)
 
     model_choices = (
@@ -3704,6 +3863,13 @@ def one_ui_group(
             scale=4,
             elem_id=eid("ad_preset_dropdown"),
         )
+        # A selection, not a setting: kept out of the host's ui-config.json,
+        # as "Reset every tab" below, or every start showed a preset the tab
+        # had not loaded.
+        try:
+            preset_dropdown.do_not_save_to_config = True
+        except Exception:  # noqa: BLE001 — never break UI build over a flag
+            pass
         preset_load_btn = gr.Button(
             value="\U0001F4C2 Load",
             elem_id=eid("ad_preset_load"),
@@ -3829,6 +3995,7 @@ def one_ui_group(
         visible=False,
         elem_id=eid("ad_preset_preview"),
         elem_classes=["ad-preset-preview"],
+        **_no_latex(gr.Markdown),
     )
     preset_dropdown.change(
         fn=_format_preset_preview,
@@ -3849,12 +4016,19 @@ def one_ui_group(
         import tempfile
         from pathlib import Path
 
+        if _DownloadButton is None and _export_js_key is None:
+            return gr.update(), _do_export_status()
+        if library_unreadable():
+            # Not an empty backup reported as a good one. The front-end step
+            # finds nothing to download.
+            return gr.update(), (
+                "⚠️ The preset file could not be read, so nothing was exported: "
+                "check user_presets.json in the extension folder."
+            )
         if _DownloadButton is None:
             # Gradio 3 fallback Button: a path would become its label. Leave
             # the button as it is; the library goes in the status for
             # _EXPORT_BLOB_JS, when that step can run.
-            if _export_js_key is None:
-                return gr.update(), _do_export_status()
             import base64
 
             token = base64.b64encode(export_presets_json().encode("utf-8")).decode(
@@ -4392,6 +4566,9 @@ def one_ui_group(
                     w.ad_preview_input = gr.Image(
                         label="Input",
                         type="pil",
+                        # Not Gradio's "RGB", which drops a cut-out's alpha
+                        # channel before _run can fill it.
+                        image_mode="RGBA",
                         interactive=True,
                         elem_id=eid("ad_preview_input"),
                     )
@@ -4535,6 +4712,7 @@ def one_ui_group(
                         value="",
                         elem_id=eid("ad_apply_status"),
                         elem_classes=["ad-preview-status"],
+                        **_no_latex(gr.Markdown),
                     )
 
         with gr.Accordion(
@@ -4999,7 +5177,12 @@ def inpainting(  # noqa: PLR0915
                 ckpts = ["Use same checkpoint", *webui_info.checkpoints_list]
                 _saved_ckpt = sv("ad_checkpoint", ckpts[0])
                 if _saved_ckpt not in ckpts:
-                    _saved_ckpt = ckpts[0]
+                    # As Load: the name gained (or lost) its " [hash]" since.
+                    _found = [
+                        c for c in ckpts
+                        if isinstance(_saved_ckpt, str) and _same_model(_saved_ckpt, c)
+                    ]
+                    _saved_ckpt = _found[0] if len(_found) == 1 else ckpts[0]
 
                 w.ad_checkpoint = gr.Dropdown(
                     label="ADetailer checkpoint" + suffix(n),

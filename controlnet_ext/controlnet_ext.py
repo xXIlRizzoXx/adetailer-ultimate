@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import builtins
 import importlib
 import sys
+from copy import copy
 from functools import lru_cache
 from pathlib import Path
 
@@ -33,6 +35,35 @@ if controlnet_path is not None:
         target_path = str(sd_webui_controlnet_path.parent)
         if target_path not in sys.path:
             sys.path.append(target_path)
+
+
+def _give_controlnet_runner(p):
+    """Give a pass without a script runner ("Run ADetailer on an image" and its
+    folder batch) one with the ControlNet script only, as Forge's backend does:
+    the WebUI runs no script on a pass without a runner. Returns the script, or
+    None when the WebUI has no ControlNet script."""
+    from modules import scripts
+
+    # The one of the tab the run starts from (update_controlnet_args says which),
+    # and the script itself, not a copy, as in a generation of that tab: it keeps
+    # the hook it puts on the model, and only it takes the hook off, at its next
+    # run after an error. The other tab's when that one has none.
+    names = ["scripts_img2img", "scripts_txt2img"]
+    if not getattr(p, "_ad_img2img_tab", True):
+        names.reverse()
+    for name in names:
+        main = getattr(scripts, name, None)
+        for script in getattr(main, "alwayson_scripts", None) or []:
+            if script.title().lower() == "controlnet" and script.args_to is not None:
+                runner = copy(main)
+                runner.callback_map = {}
+                runner.alwayson_scripts = [script]
+                p.scripts = runner
+                # Its units go in the places it has in the WebUI's list of
+                # arguments.
+                p.script_args_value = [None] * script.args_to
+                return script
+    return None
 
 
 class ControlNetExt:
@@ -85,6 +116,18 @@ class ControlNetExt:
             )
         ]
 
+        script = None
+        if getattr(p, "scripts", True) is None:
+            script = _give_controlnet_runner(p)
+            if script is None:
+                print(
+                    "[-] ADetailer: the WebUI's ControlNet script was not found: "
+                    f"this pass runs without the ControlNet model {model!r}.",
+                    file=sys.stderr,
+                )
+                return
+            args_to = script.args_to
+
         try:
             self.external_cn.update_cn_script_in_processing(p, cn_units)
         except AttributeError as e:
@@ -92,6 +135,11 @@ class ControlNetExt:
                 raise
             msg = "[-] Adetailer: ControlNet option not available in WEBUI version lower than 1.6.0 due to updates in ControlNet"
             raise RuntimeError(msg) from e
+        finally:
+            # ControlNet writes there how many units it was given: the script
+            # is the main generation's too, with its other scripts after it.
+            if script is not None:
+                script.args_to = args_to
 
 
 def get_cn_model_dirs() -> list[Path]:
@@ -111,6 +159,23 @@ def get_cn_model_dirs() -> list[Path]:
     return dirs
 
 
+def _say_unreadable(path: Path, error: OSError) -> None:
+    """One console line for a ControlNet folder or file that is skipped. Its
+    name only: the full path, which the error's own text holds too, can show
+    the user name."""
+    try:
+        reason = error.strerror or type(error).__name__
+        msg = (
+            f"[-] ADetailer: the ControlNet folder or file {path.name or '/'!r}"
+            f" cannot be read ({reason}), so it is skipped."
+        )
+        builtins.print(
+            msg.encode("ascii", "backslashreplace").decode("ascii"), file=sys.stderr
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @lru_cache
 def _get_cn_models() -> list[str]:
     """
@@ -124,24 +189,34 @@ def _get_cn_models() -> list[str]:
 
     model_paths = []
 
+    # A folder or a file that the system does not let be read is skipped: an
+    # error here would leave the WebUI without the ADetailer panel.
     for base in dirs:
-        if not base.exists():
-            continue
+        try:
+            if not base.exists():
+                continue
 
-        for p in base.rglob("*"):
-            if (
-                p.is_file()
-                and p.suffix in cn_model_exts
-                and cn_model_regex.search(p.name)
-            ):
+            for p in base.rglob("*"):
+                if p.suffix not in cn_model_exts or not cn_model_regex.search(p.name):
+                    continue
                 if name_filter and name_filter not in p.name.lower():
                     continue
-                model_paths.append(p)
+                try:
+                    if p.is_file():
+                        model_paths.append(p)
+                except OSError as e:
+                    _say_unreadable(p, e)
+        except OSError as e:
+            _say_unreadable(base, e)
     model_paths.sort(key=lambda p: p.name)
 
     models = []
     for p in model_paths:
-        model_hash = sd_models.model_hash(p)
+        try:
+            model_hash = sd_models.model_hash(p)
+        except OSError as e:
+            _say_unreadable(p, e)
+            continue
         name = f"{p.stem} [{model_hash}]"
         models.append(name)
     return models

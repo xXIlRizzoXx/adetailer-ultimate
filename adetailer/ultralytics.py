@@ -153,6 +153,45 @@ def _disable_ultralytics_events() -> None:
             continue
 
 
+# The old official weights that Ultralytics swaps for its newer "u" ones.
+_RENAMED_WEIGHTS = re.compile(r"yolov5[nsmlx]6?\.pt|yolov3(-tiny|-spp)?\.pt")
+
+
+def _open_files_by_their_own_path() -> None:
+    """Make Ultralytics open a file that exists with the path it is given.
+
+    It takes the apostrophes out of the path of every .pt before it looks for
+    the file, so no YOLO detector loaded from a folder such as "it's here",
+    and it can give a "hand_yolov5s.pt" the "u" name of its own YOLOv5
+    weights. Anything that is not a file (a text model it downloads), and
+    those weights themselves (_RENAMED_WEIGHTS), still go through its own
+    function. Put in place once and left there: two threads can load a
+    detector at the same time. Best-effort, as above: without that function
+    nothing changes.
+    """
+    import importlib
+
+    try:
+        downloads = importlib.import_module("ultralytics.utils.downloads")
+        original = downloads.attempt_download_asset
+        if getattr(original, "_adetailer", False):
+            return
+
+        def attempt_download_asset(file, *args, **kwargs):
+            try:
+                path = Path(file)
+                if path.is_file() and not _RENAMED_WEIGHTS.fullmatch(path.name):
+                    return str(file)
+            except Exception:  # noqa: BLE001 — not a path
+                pass
+            return original(file, *args, **kwargs)
+
+        attempt_download_asset._adetailer = True
+        downloads.attempt_download_asset = attempt_download_asset
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # Detectors kept loaded while one WebUI job runs (one click on Generate with
 # all its images, tabs and X/Y/Z cells, or one "Run ADetailer on an image"
 # with its whole folder), so the .pt file is not read and the model rebuilt
@@ -192,7 +231,7 @@ def _job_id() -> tuple | None:
         return None
 
 
-def _detector_key(model_path: str | Path, device: str) -> tuple | None:
+def _detector_key(model_path: str | Path, device: Any) -> tuple | None:
     """The file as it is now and the device; None if the file cannot be read
     (then the detector is loaded as before and its own error is raised)."""
     try:
@@ -269,7 +308,7 @@ def _start_watch(owner: tuple) -> None:
     ).start()
 
 
-def _load_detector(YOLO, model_path: str | Path, device: str, keep: bool) -> tuple[Any, Any]:  # noqa: N803
+def _load_detector(YOLO, model_path: str | Path, device: Any, keep: bool) -> tuple[Any, Any]:  # noqa: N803
     """(model, its own detection size if it is a kept one, else None).
 
     With `keep`, inside a WebUI job and on the job's thread, the model loaded
@@ -378,7 +417,7 @@ def ultralytics_predict(
     model_path: str | Path,
     image: Image.Image,
     confidence: float = 0.3,
-    device: str = "",
+    device: Any = "",  # a text, or a torch.device
     classes: str = "",
     exclude_classes: str = "",
     use_bbox_mask: bool = False,
@@ -395,6 +434,7 @@ def ultralytics_predict(
         raise
 
     _disable_ultralytics_events()
+    _open_files_by_their_own_path()
     try:
         # keep_loaded: reuse the model loaded earlier in the same WebUI job.
         model, kept_imgsz = _load_detector(YOLO, model_path, device, keep_loaded)
@@ -489,7 +529,6 @@ def ultralytics_predict(
                 i
                 for i, cid in enumerate(cls_ids)
                 if (names[cid] if 0 <= cid < len(names) else str(cid)) not in excluded
-                and str(cid) not in excluded
                 and cid not in excluded_ids
             ]
             if not keep:
@@ -553,7 +592,14 @@ def ultralytics_predict(
         except (AttributeError, TypeError):
             pass
 
-    preview = pred[0].plot()
+    # Without a network and its Unicode font, Ultralytics draws the names with
+    # Pillow's built-in font, which before Pillow 10.1 (AUTOMATIC1111) has no
+    # letters outside Latin-1: the regions are already found, so draw them
+    # without names and scores instead of losing the whole pass.
+    try:
+        preview = pred[0].plot()
+    except UnicodeError:
+        preview = pred[0].plot(labels=False, conf=False)
     preview = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
     preview = Image.fromarray(preview)
 

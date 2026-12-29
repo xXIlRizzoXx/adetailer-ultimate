@@ -107,6 +107,18 @@ def _predict(path, **kwargs):
     return ultralytics_predict(str(path), Image.new("RGB", (4, 4)), **kwargs)
 
 
+@pytest.mark.parametrize(("imgsz", "size"), [(1024, {"imgsz": 1024}), (0, {})])
+def test_yolo_world_detects_with_the_confidence_and_resolution_of_the_tab(
+    tmp_path, monkeypatch, job, imgsz, size
+):
+    _loads, calls = _fake_ultralytics(monkeypatch)
+    world = _model(tmp_path, "yolov8x-worldv2.pt")
+
+    _predict(world, confidence=0.45, imgsz=imgsz, classes="face", device="cpu")
+
+    assert calls == [{"set_classes": ["face"]}, {"conf": 0.45, "device": "cpu", **size}]
+
+
 def test_two_detections_of_one_job_load_the_detector_once(tmp_path, monkeypatch, job):
     loads, _calls = _fake_ultralytics(monkeypatch)
     face = _model(tmp_path)

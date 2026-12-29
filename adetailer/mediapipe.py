@@ -17,6 +17,7 @@ from adetailer.common import (
     create_bbox_from_mask,
     create_mask_from_bbox,
     _short_path,
+    _without_folders,
     describe_file,
     say_progress,
 )
@@ -89,6 +90,8 @@ _FACEMESH_NOSE_FALLBACK = frozenset(
 _DOWNLOAD_FAILED: set[str] = set()
 # The incomplete model files that could not be removed, already told.
 _STUCK_SAID: set[str] = set()
+# The same for those that are large enough but did not load.
+_BROKEN_SAID: set[str] = set()
 # When each of them was last told as missing: (generation, time.monotonic()).
 _MISSING_SAID: dict[str, tuple[str | None, float]] = {}
 # Without a WebUI to ask which generation runs, and outside a job (the
@@ -141,21 +144,24 @@ def _say_still_missing(name: str) -> None:
     )
 
 
-def _say_stuck(name: str, dst: Path) -> None:
-    """An incomplete model file that cannot be removed: told once per session
-    and model, then with the short reminder."""
-    if name in _STUCK_SAID:
+def _say_stuck(name: str, dst: Path, *, broken: bool = False) -> None:
+    """An incomplete model file (or, with broken, one that did not load) that
+    cannot be removed: told once per session and model, then with the short
+    reminder."""
+    told = _BROKEN_SAID if broken else _STUCK_SAID
+    if name in told:
         _say_still_missing(name)
         return
-    _STUCK_SAID.add(name)
+    told.add(name)
     _MISSING_SAID[name] = (_generation(), time.monotonic())
     # As "adetailer/adetailer/_mediapipe_models/<file>", never the full path.
     try:
         short = _short_path(_MODEL_DIR.parent.parent, dst)
     except Exception:  # noqa: BLE001
         short = name
+    what = "did not load (damaged or incomplete)" if broken else "is incomplete"
     print(
-        f"[-] ADetailer: MediaPipe model file {short!r} is incomplete and"
+        f"[-] ADetailer: MediaPipe model file {short!r} {what} and"
         " could not be removed (read-only or in use by another program)."
         " Remove or replace it manually to use this detector.",
         file=sys.stderr,
@@ -200,6 +206,7 @@ def _ensure_model(name: str, url: str, min_bytes: int = 1024) -> str | None:
             # No file (a stuck one was removed by hand): a later file that
             # is stuck is told anew.
             _STUCK_SAID.discard(name)
+            _BROKEN_SAID.discard(name)
     except Exception:  # noqa: BLE001
         return None
     try:
@@ -294,11 +301,20 @@ _LANDMARKER_CACHE: dict[tuple[float, int], object] = {}
 def _discard_model(path: str) -> None:
     """Delete a cached model asset that failed to load (corrupt / truncated but
     over the size floor) so the NEXT run re-downloads it, instead of returning the
-    same broken file forever until the user manually clears the folder."""
+    same broken file forever until the user manually clears the folder. Told: the
+    file may have been put there by hand, and the image only looks like one without
+    a face."""
+    name = Path(path).name
     try:
         Path(path).unlink(missing_ok=True)
     except Exception:  # noqa: BLE001
-        pass
+        _say_stuck(name, Path(path), broken=True)
+        return
+    print(
+        f"[-] ADetailer: MediaPipe model file {name!r} did not load (damaged or"
+        " incomplete), so it was removed. The next detection downloads it again.",
+        file=sys.stderr,
+    )
 
 
 def _release_tuple(installed: str) -> tuple[int, int, int]:
@@ -370,9 +386,12 @@ def _report_mediapipe_unavailable(exc: BaseException) -> None:
     if _UNAVAILABLE_REPORTED:
         return
     _UNAVAILABLE_REPORTED = True
+    # Windows names the full path of a library that does not load.
+    detail = _without_folders(str(exc))
+    reason = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
     msg = (
-        f"[-] ADetailer: MediaPipe could not be loaded ({type(exc).__name__}:"
-        f" {exc}), so the MediaPipe detectors may find nothing until it is"
+        f"[-] ADetailer: MediaPipe could not be loaded ({reason}), so the"
+        " MediaPipe detectors may find nothing until it is"
         " fixed (reinstall mediapipe in the WebUI's environment)."
     )
     try:

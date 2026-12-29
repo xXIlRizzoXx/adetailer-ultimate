@@ -13,6 +13,7 @@ from adetailer.mask import (
     bbox_ratio_label,
     dilate_erode,
     filter_by_ratio,
+    filter_k_by,
     filter_overlapping,
     has_intersection,
     is_all_black,
@@ -53,6 +54,19 @@ def test_dilate_positive_value():
         ],
         dtype=np.uint8,
     )
+    assert np.array_equal(np.array(result), expect)
+
+
+def test_erode_negative_value():
+    img = Image.new("L", (10, 10), color="black")
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((3, 3, 7, 7), fill="white")
+
+    result = dilate_erode(img, -3)
+
+    assert isinstance(result, Image.Image)
+    expect = np.zeros((10, 10), dtype=np.uint8)
+    expect[4:7, 4:7] = 255
     assert np.array_equal(np.array(result), expect)
 
 
@@ -106,29 +120,72 @@ def test_offset_clips_at_image_edges(bbox, x, y, expected):
 
 
 @pytest.mark.parametrize("merge_invert", ["None", "Merge", "Merge and Invert"])
-def test_offset_drops_off_canvas_masks_and_keeps_source_indices(merge_invert):
+@pytest.mark.parametrize(
+    ("gone", "shift"),
+    [
+        ((8, 4, 9, 5), {"x_offset": 2}),
+        ((3, 0, 4, 1), {"y_offset": 2}),
+        ((3, 8, 4, 9), {"y_offset": -2}),
+    ],
+)
+def test_offset_drops_off_canvas_masks_and_keeps_source_indices(merge_invert, gone, shift):
     masks = [Image.new("L", (10, 10), 0) for _ in range(2)]
-    ImageDraw.Draw(masks[0]).rectangle((8, 4, 9, 5), fill=255)
+    ImageDraw.Draw(masks[0]).rectangle(gone, fill=255)
     ImageDraw.Draw(masks[1]).rectangle((3, 4, 4, 5), fill=255)
 
-    processed, groups = mask_preprocess(
-        masks, x_offset=2, merge_invert=merge_invert
-    )
+    processed, groups = mask_preprocess(masks, merge_invert=merge_invert, **shift)
 
     assert len(processed) == 1
     assert groups == [[1]]
 
 
-def test_offset_drops_all_off_canvas_masks():
+@pytest.mark.parametrize("shift", [{"x_offset": 10}, {"y_offset": 10}, {"y_offset": -10}])
+def test_offset_drops_all_off_canvas_masks(shift):
     mask = Image.new("L", (10, 10), 255)
 
-    assert mask_preprocess([mask], x_offset=10) == ([], [])
+    assert mask_preprocess([mask], **shift) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("merge_invert", "boxes", "groups"),
+    [
+        ("None", [(3, 3, 9, 9), (23, 23, 33, 33)], [[0], [2]]),
+        ("Merge", [(3, 3, 33, 33)], [[0, 2]]),
+    ],
+)
+def test_erosion_drops_a_small_mask_and_keeps_the_source_indices(merge_invert, boxes, groups):
+    masks = [Image.new("L", (40, 40), 0) for _ in range(3)]
+    for mask, box in zip(masks, [(2, 2, 9, 9), (15, 15, 16, 16), (22, 22, 33, 33)]):
+        ImageDraw.Draw(mask).rectangle(box, fill=255)
+
+    processed, kept = mask_preprocess(masks, kernel=-3, merge_invert=merge_invert)
+
+    assert [mask.getbbox() for mask in processed] == boxes
+    assert kept == groups
+    # Nothing is left of the small one on its own.
+    assert mask_preprocess([masks[1]], kernel=-3, merge_invert=merge_invert) == ([], [])
 
 
 def _box_mask(box):
     mask = Image.new("L", (10, 10), 0)
     ImageDraw.Draw(mask).rectangle(box, fill=255)
     return mask
+
+
+@pytest.mark.parametrize(
+    ("x", "y", "expected"),
+    [
+        (2, 0, (5, 4, 7, 6)),
+        (0, 2, (3, 2, 5, 4)),  # a positive y goes up
+        (0, -2, (3, 6, 5, 8)),
+        (2, 2, (5, 2, 7, 4)),
+    ],
+)
+def test_each_offset_moves_the_mask_also_on_its_own(x, y, expected):
+    processed, groups = mask_preprocess([_box_mask((3, 4, 4, 5))], x_offset=x, y_offset=y)
+
+    assert [mask.getbbox() for mask in processed] == [expected]
+    assert groups == [[0]]
 
 
 @pytest.mark.parametrize(
@@ -807,3 +864,90 @@ def test_sort_by_confidence_keeps_the_detector_order_on_equal_scores():
     original = _sort_pred((0.8, 0.8, 0.9))
     pred = sort_bboxes(_sort_pred((0.8, 0.8, 0.9)), SortBy.CONFIDENCE)
     assert pred.bboxes == [original.bboxes[i] for i in (2, 0, 1)]
+
+
+_FACE_PARTS = ["eyes", "mouth", "nose", "eyebrows", "face"]
+
+
+def _scored(confidences, class_names=_FACE_PARTS, sizes=None):
+    n = len(confidences)
+    sizes = sizes or [20] * n
+    return PredictOutput(
+        bboxes=[[30 * i, 0, 30 * i + s, 20] for i, s in enumerate(sizes)],
+        masks=[Image.new("L", (200, 20), i + 1) for i in range(n)],
+        confidences=list(confidences),
+        class_names=list(class_names[:n]),
+    )
+
+
+def _kept(pred):
+    """The numbers of the kept detections; every parallel list must agree."""
+    numbers = [m.getpixel((0, 0)) for m in pred.masks]
+    assert [b[0] // 30 + 1 for b in pred.bboxes] == numbers
+    if pred.class_names:
+        assert pred.class_names == [_FACE_PARTS[i - 1] for i in numbers]
+    return numbers
+
+
+@pytest.mark.parametrize("by", ["Confidence", "Area"])
+@pytest.mark.parametrize(
+    ("k", "kept"),
+    [(0, [1, 2, 3, 4, 5]), (1, [1]), (2, [1, 2]), (5, [1, 2, 3, 4, 5]), (10, [1, 2, 3, 4, 5])],
+)
+def test_top_k_keeps_the_detector_order_on_a_tie(by, k, kept):
+    # The MediaPipe landmark detectors give every detection the score 1.0: the
+    # last ones were kept, in reverse order, also when none was dropped, so
+    # the [SEP] parts went to the wrong regions and the face came first.
+    pred = filter_k_by(_scored([1.0] * 5), k=k, by=by)
+    assert _kept(pred) == kept
+    # A detector without class names (mediapipe_face_mesh).
+    pred = filter_k_by(_scored([1.0] * 5, class_names=()), k=k, by=by)
+    assert _kept(pred) == kept
+    # "Confidence" as the sort order keeps the detector's order too.
+    pred = sort_bboxes(filter_k_by(_scored([1.0] * 5), k=k, by=by), SortBy.CONFIDENCE)
+    assert _kept(pred) == kept
+
+
+def test_top_k_still_ranks_different_scores_and_areas():
+    scores = [0.5, 0.9, 0.7, 0.8]
+    sizes = [5, 9, 7, 8]
+    for k, kept in ((1, [2]), (2, [2, 4]), (4, [2, 4, 3, 1]), (9, [2, 4, 3, 1])):
+        pred = filter_k_by(_scored(scores), k=k, by="Confidence")
+        assert _kept(pred) == kept
+        assert pred.confidences == [scores[i - 1] for i in kept]
+        pred = filter_k_by(_scored([1.0] * 4, sizes=sizes), k=k, by="Area")
+        assert _kept(pred) == kept
+    # A tie among the best ones only.
+    assert _kept(filter_k_by(_scored([0.9, 0.5, 0.9]), k=2, by="Confidence")) == [1, 3]
+
+
+@pytest.mark.parametrize(
+    ("by", "k", "kept"),
+    [
+        ("Confidence", 1, [2]),
+        ("Confidence", 2, [2, 1]),
+        ("Confidence", 9, [2, 1, 3]),
+        ("Area", 1, [3]),
+        ("Area", 2, [3, 1]),
+        # Zero keeps every detection, in the detector's order.
+        ("Confidence", 0, [1, 2, 3]),
+        ("Area", 0, [1, 2, 3]),
+    ],
+)
+def test_top_k_by_confidence_and_by_area_pick_their_own_detections(by, k, kept):
+    # The surest detection is the smallest one, the largest the least sure.
+    scores, sizes = [0.5, 0.9, 0.3], [12, 4, 20]
+    pred = filter_k_by(_scored(scores, sizes=sizes), k=k, by=by)
+    assert _kept(pred) == kept
+    assert pred.confidences == [scores[i - 1] for i in kept]
+
+
+def test_top_k_by_confidence_without_scores_keeps_every_detection():
+    pred = _scored([0.5, 0.9, 0.3])
+    pred.confidences = []
+    assert _kept(filter_k_by(pred, k=1, by="Confidence")) == [1, 2, 3]
+
+
+def test_top_k_refuses_an_unknown_method():
+    with pytest.raises(RuntimeError):
+        filter_k_by(_scored([0.5, 0.9]), k=1, by="Size")

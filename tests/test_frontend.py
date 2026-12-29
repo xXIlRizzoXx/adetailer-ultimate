@@ -289,7 +289,7 @@ def run_js(tmp_path: Path, script: str, scenario: str):
     return json.loads(result.stdout)
 
 
-CLASS_SYNC = r"""
+CLASS_SYNC_PAGE = r"""
 const P = "script_txt2img_adetailer_";
 const token = (s) => new El("div", { class: "token" }, [
     new El("span", {}, [s]), new El("div", { class: "token-remove" }, ["x"])]);
@@ -306,7 +306,11 @@ const body = new El("body", {}, [
         new El("input", { type: "checkbox" })]),
 ]);
 run(SCRIPT, body, { localization: CASE.localization });
-// Generate click: the capture-phase listener syncs every tab.
+"""
+
+# The script already filled the field when it loaded: this Generate click must
+# only leave it as it is. LATE_CHOICE below tests what each trigger writes.
+CLASS_SYNC = CLASS_SYNC_PAGE + r"""
 (listeners.click || []).forEach((f) => f({ target: new El("button") }));
 console.log(JSON.stringify(include.value));
 """
@@ -357,6 +361,49 @@ def test_class_sync_leaves_the_typed_classes_of_a_yoloe_detector(
     scenario = f"const CASE = {case};\n" + CLASS_SYNC.replace(
         '{ value: "faces.pt" }', "{ value: " + json.dumps(model) + " }"
     )
+    assert run_js(tmp_path, "class-sync.js", scenario) == expected
+
+
+LATE_CHOICE = CLASS_SYNC_PAGE + r"""
+const excluded = body.querySelectorAll("textarea")[1];
+const flag = body.querySelector('input[type="checkbox"]');
+// Chosen once the page is open, as a user does.
+body.querySelector(".wrap-inner").append(token("hand"));
+include.events = [];
+excluded.events = [];
+const fire = (type, event) => (listeners[type] || []).forEach((f) => f(event));
+({
+    // Only the observers that really watch the page.
+    observer: () => observers.filter((o) => o.target === body && o.options.childList
+        && o.options.subtree).forEach((o) => o.cb([])),
+    click: () => fire("click", { target: new El("button") }),
+    keydown: () => fire("keydown", { key: "Enter", ctrlKey: true }),
+    exclude: () => { flag.checked = true; fire("change", { target: flag }); },
+})[CASE.trigger]();
+console.log(JSON.stringify(
+    [include.value, excluded.value, include.events, excluded.events]));
+"""
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("trigger", "expected"),
+    [
+        ("observer", ["face,hand", "", ["input"], []]),
+        ("click", ["face,hand", "", ["input"], []]),
+        ("keydown", ["face,hand", "", ["input"], []]),
+        # "Exclude selected (NOT)": the classes move to the other field.
+        ("exclude", ["", "face,hand", ["input"], ["input"]]),
+    ],
+)
+def test_class_sync_copies_a_later_choice_at_once(tmp_path, trigger, expected):
+    # Each trigger alone, without the others: the hidden field gets the classes
+    # and Gradio is told with an `input` event, or a Generate started while the
+    # queue is busy uses the old filter (an empty one inpaints every class).
+    case = json.dumps(
+        {"tokens": ["face"], "localization": {}, "backstop": "", "trigger": trigger}
+    )
+    scenario = f"const CASE = {case};\n" + LATE_CHOICE
     assert run_js(tmp_path, "class-sync.js", scenario) == expected
 
 
@@ -2069,3 +2116,103 @@ def test_option_tooltips_are_one_plain_text_block():
         assert text and text == text.strip(), key
         assert not re.search(r"\*|`|\[[^\]]*\]\(|\n|<", text), key
         assert text.isascii(), key
+
+
+# guide-button.js writes on the page more than the other scripts do, and looks
+# for its elements by id and by the element around them.
+GUIDE_LINK = r"""
+Object.defineProperty(El.prototype, "dataset", { get() { return (this.data_ = this.data_ || {}); } });
+Object.defineProperty(El.prototype, "firstChild", { get() { return this.children[0] || null; } });
+El.prototype.setAttribute = function (name, value) { this[name] = value; };
+const simple = El.prototype.matches;
+El.prototype.matches = function (selectors) {
+    return selectors.split(",").some((selector) => {
+        const steps = selector.trim().replace(/#([\w-]+)/g, '[id="$1"]')
+            .replace(/((?:\[[^\]]+\])+)((?:\.[\w-]+)+)/g, "$2$1").split(/\s+/);
+        let el = this;
+        if (!simple.call(el, steps.pop())) return false;
+        while (steps.length) {
+            const child = steps[steps.length - 1] === ">" && steps.pop();
+            const step = steps.pop();
+            el = el.parentElement;
+            while (!child && el && !simple.call(el, step)) el = el.parentElement;
+            if (!el || !simple.call(el, step)) return false;
+        }
+        return true;
+    });
+};
+const names = ["txt2img", "img2img", "extras"];
+if (CASE.id) names.push(CASE.id);
+names.push("settings");
+// Another "tab-nav" comes first on the page: the bar of an inner gr.Tabs.
+const inner = new El("div", { class: "tab-nav" }, [new El("button", {}, ["1st"])]);
+const badge = (mode) => new El("div", {
+    id: "script_" + mode + "_adetailer_ad_version", class: "ad-version-overlay",
+}, [new El("p", {}, ["v1"])]);
+const bar = new El("div", { class: "tab-nav" }, names.map((name) =>
+    new El("button", {}, [name === CASE.id ? CASE.label : "tab " + name])));
+const body = new El("body", {}, [inner, new El("div", { id: "tabs" }, [bar].concat(
+    names.map((name) => new El("div", { id: "tab_" + name },
+        name.endsWith("2img") ? [badge(name)] : []))))]);
+// The page's document, as run() makes it, with what this script needs.
+const runIn = vm.runInContext;
+vm.runInContext = (code, ctx) => {
+    ctx.document.createTextNode = (text) => new Text(text);
+    ctx.document.querySelector = (selector) => body.querySelector(selector);
+    return runIn(code, ctx);
+};
+run(SCRIPT, body);
+const texts = () => body.querySelectorAll("p").map((p) => p.textContent);
+const first = texts();
+// The panel is drawn again: the observer runs, with nothing new and then with
+// a new badge.
+observers.forEach((o) => o.cb([]));
+const again = texts();
+const overlay = body.querySelector(".ad-version-overlay");
+overlay.children = [];
+overlay.append(new El("p", {}, ["v2"]));
+observers.forEach((o) => o.cb([]));
+const events = [];
+body.querySelectorAll("a").forEach((link) => link.handlers.click.forEach((f) => f({
+    preventDefault: () => events.push("prevent"), stopPropagation: () => events.push("stop"),
+})));
+console.log(JSON.stringify({
+    first, again, redrawn: texts(), events,
+    clicked: bar.children.concat(inner.children).filter((b) => b.clicks)
+        .map((b) => [b.textContent, b.clicks]),
+}));
+"""
+
+
+def _guide_tab() -> tuple[str, str]:
+    """The label and the id that on_ui_tabs gives the Guide tab."""
+    source = (ROOT / "scripts" / "!adetailer.py").read_text(encoding="utf-8")
+    (tab,) = re.findall(r'\(build_guide_blocks\(\), "([^"]+)", "([^"]+)"\)', source)
+    return tab
+
+
+@needs_node
+@pytest.mark.parametrize("translated", [False, True])
+def test_the_guide_link_opens_the_guide_tab(tmp_path, translated):
+    label, tab_id = _guide_tab()
+    if translated:
+        label = "Guide d'ADetailer"
+    case = {"id": tab_id, "label": label}
+    out = run_js(
+        tmp_path, "guide-button.js", f"const CASE = {json.dumps(case)};\n" + GUIDE_LINK
+    )
+    link = "\U0001F4D6 Guide · "
+    # One link for each panel (txt2img and img2img), never a second one.
+    assert out["first"] == out["again"] == [link + "v1"] * 2
+    assert out["redrawn"] == [link + "v2", link + "v1"]
+    # Both links press the Guide's button, and not the panel's title under it.
+    assert out["clicked"] == [[label, 2]]
+    assert out["events"] == ["prevent", "stop"] * 2
+
+
+@needs_node
+def test_there_is_no_guide_link_without_the_guide_tab(tmp_path):
+    out = run_js(tmp_path, "guide-button.js", "const CASE = {};\n" + GUIDE_LINK)
+    assert out["first"] == out["again"] == ["v1"] * 2
+    assert out["redrawn"] == ["v2", "v1"]
+    assert out["clicked"] == out["events"] == []

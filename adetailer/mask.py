@@ -475,8 +475,8 @@ def filter_k_largest(pred: PredictOutput[T], k: int = 0) -> PredictOutput[T]:
     if not pred.bboxes or k == 0:
         return pred
     areas = [bbox_area(bbox) for bbox in pred.bboxes]
-    idx = np.argsort(areas)[-k:]
-    idx = idx[::-1]
+    # Stable: on a tie the earlier detection wins, as in filter_overlapping.
+    idx = sorted(range(len(areas)), key=lambda i: -areas[i])[:k]
     pred.bboxes = [pred.bboxes[i] for i in idx]
     pred.masks = [pred.masks[i] for i in idx]
     pred.confidences = [pred.confidences[i] for i in idx]
@@ -488,8 +488,9 @@ def filter_k_largest(pred: PredictOutput[T], k: int = 0) -> PredictOutput[T]:
 def filter_k_most_confident(pred: PredictOutput[T], k: int = 0) -> PredictOutput[T]:
     if not pred.bboxes or not pred.confidences or k == 0:
         return pred
-    idx = np.argsort(pred.confidences)[-k:]
-    idx = idx[::-1]
+    # Stable, as above: the MediaPipe landmark detectors give every detection the
+    # same score, and their order must stay.
+    idx = sorted(range(len(pred.confidences)), key=lambda i: -pred.confidences[i])[:k]
     pred.bboxes = [pred.bboxes[i] for i in idx]
     pred.masks = [pred.masks[i] for i in idx]
     pred.confidences = [pred.confidences[i] for i in idx]

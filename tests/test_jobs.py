@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import ast
+import html
 import io
 import json
 import sys
+import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Event, Lock
 from types import ModuleType, SimpleNamespace
 
+import numpy as np
 import pytest
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 from aaaaaa.jobs import wrap_adetailer_detection, wrap_adetailer_job
 
@@ -21,6 +25,10 @@ from aaaaaa.jobs import wrap_adetailer_detection, wrap_adetailer_job
 # Its first import loads torch and takes seconds: done here, it stays out of
 # the short waits of the lock tests, also when this file runs on its own.
 import adetailer.ultralytics  # noqa: F401, E402
+
+# Imported inside the run on a folder too, where a test has a stand-in for the
+# adetailer.args that it reads.
+import adetailer.subject_guide  # noqa: F401, E402
 
 _UI_PATH = Path(__file__).resolve().parents[1] / "aaaaaa" / "ui.py"
 
@@ -303,22 +311,31 @@ def test_the_listener_count_leaves_out_the_plain_methods_of_the_same_name(source
     assert _listener_calls(source) == []
 
 
-def _wired_apply(monkeypatch, script, upright=False):
+def _wired_apply(monkeypatch, script, upright=False, attrs=("ad_model",)):
     """Execute the actual callback wiring, omitting only WebUI import side effects.
-    `upright`: with the real _apply_exif_orientation, not one that does nothing."""
+    `upright`: with the real _apply_exif_orientation and _gray16_to_8bit, not
+    two that do nothing. `attrs`: the tab's fields."""
     args_module = ModuleType("adetailer.args")
     args_module.ADetailerArgs = SimpleNamespace
     monkeypatch.setitem(sys.modules, "adetailer.args", args_module)
     tree = ast.parse(_UI_PATH.read_text(encoding="utf-8"))
     body = ast.parse("from __future__ import annotations").body
-    names = {"_wire_detection_previews"} | ({"_apply_exif_orientation"} if upright else set())
+    names = {"_wire_detection_previews", "_emptied_value"}
+    if upright:
+        names |= {"_apply_exif_orientation", "_gray16_to_8bit"}
     body.extend(
         node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
+        if (isinstance(node, ast.FunctionDef) and node.name in names)
+        or (
+            isinstance(node, ast.Assign)
+            and getattr(node.targets[0], "id", "") == "_EMPTIED_DROPDOWNS"
+        )
     )
     namespace = {
-        "ALL_ARGS": SimpleNamespace(attrs=("ad_model",)),
+        "ALL_ARGS": SimpleNamespace(attrs=attrs),
         "_apply_exif_orientation": lambda image: image,
+        "_gray16_to_8bit": lambda image: image,
+        "on_cn_model_update": lambda model: {"value": f"default of {model}"},
         "wrap_adetailer_job": wrap_adetailer_job,
         "wrap_adetailer_detection": wrap_adetailer_detection,
     }
@@ -345,6 +362,69 @@ def _wired_apply(monkeypatch, script, upright=False):
         [widget], SimpleNamespace(model_mapping={}), 1, script
     )
     return widget.callback
+
+
+@pytest.mark.parametrize("folder", [False, True])
+def test_a_run_on_an_image_reads_an_emptied_dropdown_as_its_off_choice(
+    host, monkeypatch, tmp_path, folder
+):
+    # AUTOMATIC1111 (Gradio 3) sends None for a dropdown left with a search
+    # text in it: "Couldn't read this tab's settings", also with the option off.
+    image = Image.new("RGB", (8, 8), "white")
+    image.save(tmp_path / "a.png")
+    got = []
+
+    def detail(picture, args, save, tab=0):
+        got.append(vars(args))
+        return picture, "✅ ADetailer pass complete."
+
+    attrs = (
+        "ad_model", "ad_prompt", "ad_sampler", "ad_scheduler",
+        "ad_controlnet_model", "ad_controlnet_module",
+    )
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail), attrs=attrs)
+    detector = ("face.pt", "", "", False, 0.3)
+    where = (None, str(tmp_path)) if folder else (image, "")
+    callback(*where, False, False, *detector, "face.pt", "smile", None, None, "openpose", None)
+    callback(*where, False, False, *detector, "face.pt", "smile", "Euler", "Karras", None, None)
+
+    base = {"ad_model": "face.pt", "ad_prompt": "smile", "is_api": ()}
+    assert got == [
+        {
+            **base, "ad_sampler": "Use same sampler", "ad_scheduler": "Use same scheduler",
+            "ad_controlnet_model": "openpose", "ad_controlnet_module": "default of openpose",
+        },
+        {
+            **base, "ad_sampler": "Euler", "ad_scheduler": "Karras",
+            "ad_controlnet_model": "None", "ad_controlnet_module": "default of None",
+        },
+    ]
+
+
+@pytest.mark.parametrize("empty", [None, "", "None"])
+@pytest.mark.parametrize("where", ["photo", "folder", "same folder"])
+def test_a_run_without_a_detector_asks_for_one(host, monkeypatch, tmp_path, where, empty):
+    # The detector's dropdown left empty by a search text sends None too: the
+    # answer was a validation error, "Couldn't read this tab's settings".
+    # The real ADetailerArgs: the stand-in of _wired_apply takes any value.
+    import adetailer.args as real_args
+
+    image = Image.new("RGB", (8, 8), "white")
+    image.save(tmp_path / "a.png")
+    runs = []
+    script = SimpleNamespace(run_detailer_on_image=lambda *args, **_kw: runs.append(args))
+    callback = _wired_apply(monkeypatch, script, attrs=("ad_model", "ad_prompt"))
+    monkeypatch.setitem(sys.modules, "adetailer.args", real_args)
+
+    gallery, status = callback(
+        *((image, "") if where == "photo" else (None, str(tmp_path))),
+        where == "same folder", True, empty, "", "", False, 0.3, empty, "smile",
+    )
+
+    assert status == "⚠️ Pick a detector model first."
+    assert not gallery
+    assert runs == []
+    assert [f.name for f in tmp_path.iterdir()] == ["a.png"]
 
 
 @pytest.mark.parametrize("cancel_after_first", [False, True])
@@ -706,9 +786,38 @@ def test_wired_folder_runs_without_hide_ui_dir_config(
     assert len(gallery) == 1
     assert status.startswith("✅ Batch done — 1 image(s): 1 detailed")
     missing = tmp_path / "missing"
-    assert callback(None, str(missing), False, True, *tab) == (
-        None, f"⚠️ Folder not found: {missing}",
-    )
+    gallery, status = callback(None, str(missing), False, True, *tab)
+    assert gallery is None
+    assert html.unescape(status) == f"⚠️ Folder not found: {missing}"
+
+
+@pytest.mark.parametrize("problem", ["missing", "invalid", "unreadable"])
+def test_a_folder_named_in_the_status_is_shown_as_typed(host, monkeypatch, problem):
+    # The status is Markdown: the folder "pics\\_export" was shown as
+    # "pics_export", another path than the one typed.
+    folder = "pics\\_export\\(old)"
+    error = OSError(13, "Access is denied", folder)
+
+    def is_dir(_self):
+        if problem == "invalid":
+            raise ValueError
+        return problem == "unreadable"
+
+    def iterdir(_self):
+        raise error
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    callback = _wired_apply(monkeypatch, SimpleNamespace())
+    tab = ("face.pt", "", "", False, 0.3, "face.pt")
+    gallery, status = callback(None, folder, False, True, *tab)
+    assert gallery is None
+    assert "\\" not in status
+    assert html.unescape(status) == {
+        "missing": f"⚠️ Folder not found: {folder}",
+        "invalid": f"⚠️ Invalid folder path: {folder}",
+        "unreadable": f"⚠️ Couldn't read the folder: {error}",
+    }[problem]
 
 
 def _wired_preview(monkeypatch, predict, script=None, **extra):
@@ -783,6 +892,141 @@ def test_preview_detects_on_the_device_generation_uses(
     )
 
     assert devices == [device] * (2 if combine else 1)
+
+
+def test_preview_loads_the_detector_with_the_safe_unpickle_check_off(host, monkeypatch):
+    active, seen = [], []
+
+    @contextmanager
+    def allowed():
+        active.append(True)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def predict(_path, **_kwargs):
+        seen.append(bool(active))
+        return SimpleNamespace(bboxes=[], confidences=[], masks=[], preview=None)
+
+    callback = _wired_preview(monkeypatch, predict)
+    sys.modules["aaaaaa.helper"].disable_safe_unpickle = allowed
+    callback(
+        Image.new("RGB", (8, 8), "white"), True,
+        "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert seen == [True, True]
+    assert active == []
+
+
+@pytest.mark.parametrize("excluding", [False, True])
+@pytest.mark.parametrize("combine", [False, True])
+@pytest.mark.parametrize(
+    "detectors",
+    [("face.pt", "mediapipe_face_features"), ("mediapipe_face_features", "face.pt")],
+)
+def test_preview_filters_the_classes_like_generation(
+    host, monkeypatch, detectors, combine, excluding
+):
+    # The numbers of the preview are the ones to type in "Inpaint only these
+    # detections", so it must leave out the classes generation leaves out: the
+    # excluded ones count only with "Exclude selected (NOT)" ticked.
+    seen = []
+
+    def seen_by(name):
+        def predict(*_args, **kwargs):
+            seen.append((name, kwargs["classes"], kwargs["exclude_classes"]))
+            return SimpleNamespace(bboxes=[], confidences=[], masks=[], preview=None)
+
+        return predict
+
+    mediapipe = ModuleType("adetailer.mediapipe")
+    mediapipe.mediapipe_predict = seen_by("mediapipe_face_features")
+    monkeypatch.setitem(sys.modules, "adetailer.mediapipe", mediapipe)
+    callback = _wired_preview(monkeypatch, seen_by("face.pt"))
+    # The two tabs have other classes, and NOT ticked in one only.
+    callback(
+        Image.new("RGB", (8, 8), "white"), combine,
+        detectors[0], "eyes", "hand", excluding, 0.3,
+        detectors[1], "nose", "mouth", not excluding, 0.3, detectors[0],
+    )
+
+    expected = [
+        (detectors[0], "eyes", "hand" if excluding else ""),
+        (detectors[1], "nose", "" if excluding else "mouth"),
+    ]
+    assert seen == expected[: 2 if combine else 1]
+
+
+@pytest.mark.parametrize("combine", [False, True])
+@pytest.mark.parametrize(
+    "detectors",
+    [("face.pt", "mediapipe_face_features"), ("mediapipe_face_features", "face.pt")],
+)
+def test_preview_detects_with_the_confidence_and_resolution_of_the_tab(
+    host, monkeypatch, detectors, combine
+):
+    # Each tab has its own confidence. The resolution is the one of the tab of
+    # the button; "Combine all tabs" has none, on purpose.
+    seen = []
+
+    def yolo(_path, **kwargs):
+        seen.append(("face.pt", kwargs["confidence"], kwargs["imgsz"]))
+        return SimpleNamespace(bboxes=[], confidences=[], masks=[], preview=None)
+
+    def mediapipe_predict(name, _image, confidence, **_kwargs):
+        seen.append((name, confidence))
+        return SimpleNamespace(bboxes=[], confidences=[], masks=[], preview=None)
+
+    mediapipe = ModuleType("adetailer.mediapipe")
+    mediapipe.mediapipe_predict = mediapipe_predict
+    monkeypatch.setitem(sys.modules, "adetailer.mediapipe", mediapipe)
+    callback = _wired_preview(
+        monkeypatch, yolo,
+        ALL_ARGS=SimpleNamespace(attrs=("ad_model", "ad_detection_resolution")),
+    )
+    callback(
+        Image.new("RGB", (8, 8), "white"), combine,
+        detectors[0], "", "", False, 0.45,
+        detectors[1], "", "", False, 0.6, detectors[0], 1024,
+    )
+
+    expected = [
+        (name, confidence, 0 if combine else 1024) if name == "face.pt" else (name, confidence)
+        for name, confidence in zip(detectors, (0.45, 0.6))
+    ]
+    assert seen == expected[: 2 if combine else 1]
+
+
+def test_combined_preview_tints_the_shape_of_the_masks(host, monkeypatch):
+    # With "Combine all tabs" the colour of the tab fills the mask and not the
+    # box around it. A mask that cannot be drawn is skipped without a message.
+    def predict(path, **_kwargs):
+        top = 0 if path == "models/face.pt" else 200
+        mask = Image.new("L", (400, 400))
+        mask.paste(255, (180, top + 60, 260, top + 140))
+        return SimpleNamespace(
+            bboxes=[[80, top + 20, 360, top + 180]], confidences=[0.9],
+            masks=[mask], preview=None,
+        )
+
+    callback = _wired_preview(monkeypatch, predict, _plain_picture=lambda *_args: None)
+    image, status, _boxes = callback(
+        Image.new("RGB", (400, 400), "white"), True,
+        "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert "Tab1: 1" in status
+    assert "Tab2: 1" in status
+    # Inside each mask: red for the 1st tab, green for the 2nd.
+    red, green, blue = image.getpixel((220, 100))
+    assert red > max(green, blue)
+    red, green, blue = image.getpixel((220, 300))
+    assert green > max(red, blue)
+    # Inside each box, outside its mask.
+    assert image.getpixel((320, 100)) == (255, 255, 255)
+    assert image.getpixel((320, 300)) == (255, 255, 255)
 
 
 @pytest.mark.parametrize("second_tab_runs", [False, True])
@@ -1284,7 +1528,8 @@ def test_combined_preview_labels_are_drawn_without_the_area_helper(host, monkeyp
     callback = _wired_preview(monkeypatch, predict)
     drawn = _drawn_labels(monkeypatch)
     image, _status, _boxes = callback(
-        Image.new("RGB", (128, 128), "white"), True,
+        # Wide enough for the whole label also with a font wider than Arial.
+        Image.new("RGB", (512, 128), "white"), True,
         "face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt",
     )
 
@@ -2213,6 +2458,69 @@ def test_wired_folder_details_tif_images(host, monkeypatch, tmp_path, same_folde
             assert result.format == "TIFF"
 
 
+@pytest.mark.parametrize("same_folder", [False, True])
+def test_wired_folder_reads_a_16_bit_grayscale_scan(host, monkeypatch, tmp_path, same_folder):
+    # Pillow's convert cuts every value over 255: such a scan reached the
+    # detector almost white, and its copy was saved like that.
+    ramp = np.tile(np.arange(256, dtype="uint8"), (8, 1))
+    wide = ramp.astype("uint16") * 257
+    Image.fromarray(ramp).save(tmp_path / "a8.png")
+    text = PngInfo()
+    text.add_text("parameters", "a face")
+    Image.fromarray(wide).save(tmp_path / "b16.png", pnginfo=text)
+    Image.fromarray(wide).save(tmp_path / "c16.tif")
+    # What Pillow 9.5 (AUTOMATIC1111) makes of a 16-bit PNG: mode "I".
+    Image.fromarray(wide.astype("int32")).save(tmp_path / "d32.tif")
+    # Values up to 255 only: already right, and black if scaled.
+    Image.fromarray(ramp.astype("uint16")).save(tmp_path / "e16.png")
+    seen = []
+
+    def detail(image, _args, save, tab=0):
+        assert image.mode == "RGB"
+        seen.append((np.asarray(image)[..., 0], image.info.get("parameters")))
+        return image, "✅ ADetailer pass complete."
+
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail), True)
+    _gallery, status = callback(
+        None, str(tmp_path), same_folder, True, "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert status.startswith("✅ Batch done — 5 image(s): 5 detailed")
+    assert len(seen) == 5
+    for pixels, _parameters in seen:
+        assert (pixels == ramp).all()
+    # The prompt saved in the picture is still read.
+    assert [parameters for _pixels, parameters in seen] == [None, "a face", None, None, None]
+    if same_folder:
+        for name in ("b16-ad.png", "c16-ad.tif"):
+            with Image.open(tmp_path / name) as copy:
+                assert (np.asarray(copy.convert("L")) == ramp).all()
+
+
+def test_a_16_bit_scan_keeps_its_transparent_colour(host, monkeypatch, tmp_path):
+    wide = np.full((8, 8), 30000, dtype="uint16")
+    wide[:, 4:] = 65535
+    buffer = io.BytesIO()
+    Image.fromarray(wide).save(buffer, "PNG")
+    # The PNG chunk with the transparent colour, after the 33 bytes of the
+    # header (Pillow 9.5 does not write it for a 16-bit picture).
+    data, body = buffer.getvalue(), b"tRNS" + (65535).to_bytes(2, "big")
+    chunk = (2).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
+    (tmp_path / "a.png").write_bytes(data[:33] + chunk + data[33:])
+    seen = []
+
+    def detail(image, _args, save, tab=0):
+        seen.append(image)
+        return image, "✅ ADetailer pass complete."
+
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail), True)
+    callback(None, str(tmp_path), False, True, "face.pt", "", "", False, 0.3, "face.pt")
+
+    assert [image.mode for image in seen] == ["RGBA"]
+    assert seen[0].getpixel((0, 0)) == (117, 117, 117, 255)
+    assert seen[0].getpixel((7, 0))[3] == 0
+
+
 def test_wired_same_folder_counts_files_skipped_as_earlier_results(
     host, monkeypatch, tmp_path
 ):
@@ -2495,8 +2803,8 @@ def test_wired_folder_counts_results_saved_without_transparency_once(
 
 def test_run_on_an_image_input_keeps_transparency():
     # Gradio's default image_mode, "RGB", dropped a dropped cut-out's alpha
-    # channel before the pass could fill it. The Detection preview input is
-    # left as it was.
+    # channel before the pass could fill it. The Detection preview fills it
+    # with the same colour, so that its numbers are the ones of the run.
     tree = ast.parse(_UI_PATH.read_text(encoding="utf-8"))
     modes = {}
     for node in ast.walk(tree):
@@ -2511,7 +2819,67 @@ def test_run_on_an_image_input_keeps_transparency():
                 ast.literal_eval(keywords[k]) if k in keywords else None
                 for k in ("type", "image_mode")
             )
-    assert modes == {"ad_apply_input": ("pil", "RGBA"), "ad_preview_input": ("pil", None)}
+    assert modes == {"ad_apply_input": ("pil", "RGBA"), "ad_preview_input": ("pil", "RGBA")}
+
+
+@pytest.mark.parametrize("combine", [False, True])
+@pytest.mark.parametrize("fill", ["host", "no flatten", "no modules"])
+def test_the_preview_sees_a_cut_out_as_the_run_does(host, monkeypatch, combine, fill):
+    # The colours left under the see-through part of a PNG: the preview found
+    # a face there that "Run ADetailer on an image", which fills them with the
+    # img2img background colour, does not, and the numbers no longer matched.
+    def flatten(img, colour):  # as both hosts write it
+        filled = Image.new("RGB", img.size, colour)
+        filled.paste(img, mask=img)
+        return filled
+
+    modules = ModuleType("modules")
+    modules.images = SimpleNamespace(flatten=flatten)
+    modules.shared = SimpleNamespace(opts=SimpleNamespace(img2img_background_color="#ff0000"))
+    if fill == "no flatten":
+        del modules.images.flatten
+    if fill == "no modules":
+        del modules.images, modules.shared
+    monkeypatch.setitem(sys.modules, "modules", modules)
+    seen = []
+
+    def predict(_path, image=None, **_kwargs):
+        seen.append(image)
+        return SimpleNamespace(bboxes=[], confidences=[], masks=[], preview=None)
+
+    callback = _wired_preview(monkeypatch, predict)
+    detectors = ("face.pt", "", "", False, 0.3, "hand.pt", "", "", False, 0.3, "face.pt")
+    cut_out = Image.new("RGBA", (8, 8), (10, 20, 30, 0))
+    cut_out.putpixel((0, 0), (1, 2, 3, 255))
+    plain = Image.new("RGB", (8, 8), (10, 20, 30))
+    for image in (cut_out, plain.convert("RGBA"), plain):
+        callback(image, combine, *detectors)
+
+    per_run = 2 if combine else 1
+    assert len(seen) == 3 * per_run
+    assert {image.mode for image in seen} == {"RGB"}
+    for image in seen[:per_run]:
+        # Without the host's function, the colours of the file as before.
+        assert image.getpixel((4, 4)) == ((255, 0, 0) if fill == "host" else (10, 20, 30))
+        assert image.getpixel((0, 0)) == (1, 2, 3)
+    assert {image.tobytes() for image in seen[per_run:]} == {plain.tobytes()}
+    # The picture itself goes on to the run with its transparency.
+    assert cut_out.mode == "RGBA"
+
+
+def test_a_run_gets_the_cut_out_with_its_transparency(host, monkeypatch):
+    # Filled only for the preview: the setting that keeps the transparency
+    # needs the picture as it is.
+    got = []
+
+    def detail(image, _args, save, tab=0):
+        got.append(image)
+        return image, "✅ ADetailer pass complete."
+
+    callback = _wired_apply(monkeypatch, SimpleNamespace(run_detailer_on_image=detail))
+    cut_out = Image.new("RGBA", (8, 8), (10, 20, 30, 0))
+    callback(cut_out, "", False, False, "face.pt", "", "", False, 0.3, "face.pt")
+    assert [(image.mode, image.tobytes()) for image in got] == [("RGBA", cut_out.tobytes())]
 
 
 # An ICC header names its colour space at bytes 16 to 19; Pillow stores the
@@ -3546,6 +3914,7 @@ def test_wired_run_names_its_tab(host, monkeypatch, tmp_path):
     namespace = {
         "ALL_ARGS": SimpleNamespace(attrs=("ad_model",)),
         "_apply_exif_orientation": lambda image: image,
+        "_gray16_to_8bit": lambda image: image,
         "wrap_adetailer_job": wrap_adetailer_job,
         "wrap_adetailer_detection": wrap_adetailer_detection,
     }
