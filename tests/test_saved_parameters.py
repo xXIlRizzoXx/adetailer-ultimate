@@ -960,10 +960,10 @@ def test_the_resolved_prompts_of_all_the_tabs_share_one_room(letter):
 
 
 def test_the_documents_say_how_a_long_resolved_prompt_is_cut():
-    # The README and the CHANGELOG quote the marks of a value that is cut, and
+    # The notes of plus.10 and the CHANGELOG quote the marks of a value that is cut, and
     # how many bytes a key and an image hold: each one as the code writes it.
     root = Path(__file__).parents[1]
-    readme = (root / "README.md").read_text(encoding="utf-8")
+    readme = (root / "docs/WHATS-NEW-OLDER.md").read_text(encoding="utf-8")
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert (
         "about 4000 bytes for each key and about 12000 for all those of an image): the "
@@ -1365,7 +1365,7 @@ def test_the_docs_say_when_a_run_on_an_image_saves_the_checkpoint_hash():
         if line.startswith("- **The hashes of a tab's detector and checkpoint")
     )
     assert '"Run ADetailer on an image" and its folder batch write it ' + said in entry
-    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    readme = (_ROOT / "docs/WHATS-NEW-OLDER.md").read_text(encoding="utf-8")
     line = next(
         line for line in readme.splitlines()
         if line.startswith("- 🟢 **The hashes of a tab's detector and checkpoint")

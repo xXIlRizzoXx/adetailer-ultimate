@@ -1598,6 +1598,7 @@ def test_ci_runs_for_every_non_python_file_the_tests_read(event):
     files = [
         "style.css",
         "README.md",
+        "docs/WHATS-NEW-OLDER.md",
         "CHANGELOG.md",
         ".github/ISSUE_TEMPLATE/bug_report.yaml",
     ] + [

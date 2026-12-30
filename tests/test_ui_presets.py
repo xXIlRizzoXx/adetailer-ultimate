@@ -3378,7 +3378,11 @@ def test_detection_resolution_help_names_the_detectors_own_size():
     ]
     assert len(lines) == 2
     assert all("own size" in line and "default 640" not in line for line in lines)
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    root = Path(__file__).resolve().parents[1]
+    readme = "".join(
+        (root / name).read_text(encoding="utf-8")
+        for name in ("README.md", "docs/WHATS-NEW-OLDER.md")
+    )
     for old in ("default inference size of 640px", "640 default", "stays at the default 640"):
         assert old not in readme
 
