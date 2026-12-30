@@ -984,7 +984,7 @@ def test_a_word_with_a_backslash_is_cut_only_when_it_is_a_piece_of_a_path(text, 
 
 
 def test_the_documents_name_every_start_of_a_path_as_the_code_reads_it():
-    # README and CHANGELOG list the starts of a path a word is cut from; each
+    # The notes of plus.10 and the CHANGELOG list the starts of a path a word is cut from; each
     # one cuts a folder without a file name, the one-letter "name" does not,
     # and their example of a word after such a folder comes out as they say.
     from adetailer.ultralytics import _file_names_only
@@ -1002,7 +1002,7 @@ def test_the_documents_name_every_start_of_a_path_as_the_code_reads_it():
         "becomes `Other: bad escape d`)."
     )
     root = Path(__file__).parents[1]
-    for name in ("README.md", "CHANGELOG.md"):
+    for name in ("docs/WHATS-NEW-OLDER.md", "CHANGELOG.md"):
         assert said in (root / name).read_text(encoding="utf-8"), name
     for path in (
         "/someone/cache", "~/someone/cache", "~|someone|cache", ".|someone|cache",

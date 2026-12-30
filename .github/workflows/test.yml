@@ -10,6 +10,7 @@ on:
       - "javascript/**"
       - "style.css"
       - "README.md"
+      - "docs/*.md"
       - "CHANGELOG.md"
       - ".github/ISSUE_TEMPLATE/bug_report.yaml"
   pull_request:
@@ -20,6 +21,7 @@ on:
       - "javascript/**"
       - "style.css"
       - "README.md"
+      - "docs/*.md"
       - "CHANGELOG.md"
       - ".github/ISSUE_TEMPLATE/bug_report.yaml"
   workflow_call:

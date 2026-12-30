@@ -8840,12 +8840,71 @@ def test_an_image_made_by_this_extension_keeps_its_own_toggles_on_paste():
     assert "ADetailer use bbox mask" not in skipped  # "Disregard fields ..."
 
 
+_OLDER_NOTES = "docs/WHATS-NEW-OLDER.md"
+
+
 def _public_docs():
+    """README.md, with the notes of the older releases put back where they
+    were before they moved to their own file, and CHANGELOG.md."""
     root = _SCRIPT_PATH.parents[1]
-    return {
+    docs = {
         name: (root / name).read_text(encoding="utf-8")
         for name in ("README.md", "CHANGELOG.md")
     }
+    older = (root / _OLDER_NOTES).read_text(encoding="utf-8")
+    older = older[older.index("## What is new in plus.10\n"):]
+    older = older.replace("](../README.md#", "](#").replace("](../", "](")
+    readme = docs["README.md"].replace(f"]({_OLDER_NOTES}#", "](#")
+    start = readme.index("## Older releases\n")
+    end = readme.index("## Install\n", start)
+    docs["README.md"] = readme[:start] + older + "\n" + readme[end:]
+    return docs
+
+
+def test_github_shows_the_whole_readme():
+    # GitHub cuts a README after 500 KiB: from plus.10 to plus.11.1 the FAQ,
+    # the compatibility table, the license and the credits were not shown.
+    assert (_SCRIPT_PATH.parents[1] / "README.md").stat().st_size < 480 * 1024
+
+
+def _doc_anchors(text):
+    anchors, seen, code = set(re.findall(r'<a id="([^"]+)"', text)), {}, False
+    for line in text.splitlines():
+        if line.startswith("```"):
+            code = not code
+        heading = re.match(r"#{1,6} +(.+)$", line)
+        if heading and not code:
+            title = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading[1]).strip().lower()
+            slug = re.sub(r"[^\w\- ]", "", title).replace(" ", "-")
+            count = seen.get(slug, 0)
+            seen[slug] = count + 1
+            anchors.add(f"{slug}-{count}" if count else slug)
+    return anchors
+
+
+@pytest.mark.parametrize("doc", ["README.md", _OLDER_NOTES])
+def test_the_links_between_the_public_docs_lead_somewhere(doc):
+    root = _SCRIPT_PATH.parents[1]
+    source = root / doc
+    text = source.read_text(encoding="utf-8")
+    links = re.findall(r"\]\((?!https?:|mailto:)([^)\s]+)\)", text)
+    links += re.findall(r'<img src="(?!https?:)([^"]+)"', text)
+    assert links
+    for link in links:
+        path, _, anchor = link.partition("#")
+        target = (source.parent / path).resolve() if path else source
+        assert target.exists(), link
+        if anchor:
+            assert anchor in _doc_anchors(target.read_text(encoding="utf-8")), link
+
+
+def test_old_links_to_the_moved_notes_still_land_in_the_readme():
+    # The pages of the published releases link to these places of the README.
+    readme = (_SCRIPT_PATH.parents[1] / "README.md").read_text(encoding="utf-8")
+    assert {
+        "what-is-new-in-plus10", "notes-on-plus10-beta-1", "notes-on-plus10-beta-2",
+        "what-is-new-in-plus9", "what-is-new-in-plus8", "known-issues",
+    } <= _doc_anchors(readme)
 
 
 def test_public_docs_are_in_english():
