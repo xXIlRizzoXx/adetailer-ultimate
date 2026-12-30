@@ -334,6 +334,151 @@ def _tag_names(text: str) -> list[str]:
     return names
 
 
+# The weight that ends the last part of an AND, as the WebUI reads it, with
+# the LoRA tags after it: the WebUI takes those out first.
+_AND_WEIGHT_RE = re.compile(
+    r"(?s)(.*?)(\s*:\s*[-+]?(?:\d+\.?|\d*\.\d+)(?:\s|<(?:lora|lyco):[^>]+>)*)\Z",
+    re.IGNORECASE,
+)
+
+
+_CLASS_BLOCK_RE = re.compile(
+    r"\[CLASS=[^\]]*\](.*?)\[/CLASS\]", re.IGNORECASE | re.DOTALL
+)
+
+
+def _own_part(text: str, blocks: bool) -> tuple[str, str]:
+    """``text`` split where the part it is added to ends: at its first AND
+    outside the ``[CLASS=...]`` blocks, which only some regions keep, and with
+    ``blocks`` also before a block that brings an AND or a weight."""
+    pos = 0
+    for match in [*_CLASS_BLOCK_RE.finditer(text), None]:
+        end = match.start() if match else len(text)
+        found = re.search(r"\bAND\b", text[pos:end])
+        if found:
+            return text[: pos + found.start()], text[pos + found.start() :]
+        if match:
+            inside = match.group(1)
+            if blocks and (
+                re.search(r"\bAND\b", inside) or _AND_WEIGHT_RE.match(inside)
+            ):
+                return text[:end], text[end:]
+            pos = match.end()
+    return text, ""
+
+
+# A text that begins with a weight and has nothing else in its part.
+_TYPED_WEIGHT_RE = re.compile(
+    r"\s*:\s*[-+]?(?:\d+\.?|\d*\.\d+)(?:[\s,]|<(?:lora|lyco):[^>]+>)*(?:\bAND\b|\Z)",
+    re.IGNORECASE,
+)
+
+
+def keep_weight(text: str) -> str:
+    """``text`` with the weight that ends it marked, for weight_last."""
+    base = text.rstrip(" ,\t\r\n")  # "[PROMPT]:0.8, [CLASS=hand]five fingers[/CLASS]"
+    if re.search(r"\d:\d+\Z", base):
+        return text  # "8:30" or "16:9", not a weight of 30 or 9
+    found = _AND_WEIGHT_RE.match(base)
+    if not found or not found[1].strip():
+        return text
+    end = text[len(base):]
+    return f"{found[1]}\x01{found[2]}{end}\x02" if "," not in end else (
+        f"{found[1]}\x01{found[2]}\x02{end}"
+    )
+
+
+def weight_last(part: str) -> str:
+    """One part of an AND with each weight that keep_weight marked put after
+    the text that follows it, or the WebUI reads it as text. A weight in that
+    text wins. In front of the end of a group it stays where it is."""
+    while "\x01" in part:
+        head, _, rest = part.partition("\x01")
+        weight, _, after = rest.partition("\x02")
+        text = _ANY_CASE_TAG_RE.sub("", re.sub("[\x00-\x02]", "", after)).strip(" ,\t\r\n")
+        if text and all(text.count(a) == text.count(b) for a, b in ("()", "[]", "{}")):
+            after = after.rstrip(" ,\t\r\n")
+            if "\x01" in after or _AND_WEIGHT_RE.match(after):
+                weight = " ".join(_ANY_CASE_TAG_RE.findall(weight))
+            space = "" if re.match(r"[\s,\x00-\x02]", after) else " "
+            part = f"{head.rstrip()}{space}{after}{weight} "
+        else:
+            if not text:
+                after = f" {after.strip(' ,')}"  # a comma alone would hide it too
+            part = f"{head}{weight}{after}"
+    return part
+
+
+def append_to_prompt(prompt: str, text: str, weighted: bool = False) -> str:
+    """``prompt`` with ``text`` after a comma. In a prompt with AND the text
+    goes before the weight of the last part ("a:0.7 AND b:0.5"): written after
+    it, the WebUI would read the weight as text. ``weighted``: also without
+    an AND, for a prompt that was one of its parts."""
+    base = prompt.rstrip().rstrip(",").rstrip()
+    weight = ""
+    # A text can bring parts of its own: only what is before its first AND
+    # belongs to the part that ends with the weight.
+    weighted = weighted or bool(re.search(r"\bAND\b", base))
+    here, rest = _own_part(text, weighted)
+    here = here.strip()
+    if weighted or rest:
+        found = _AND_WEIGHT_RE.match(base)
+        if found:
+            if here:
+                base, weight = found.groups()
+                base = base.rstrip().rstrip(",").rstrip()
+                here = here.rstrip(",").rstrip() if weight else here
+                if _AND_WEIGHT_RE.match(here):
+                    weight = ""  # the text's own weight wins
+            else:
+                return f"{base} {rest}"
+        if here and re.search(r"\bAND\Z", base):
+            here = f"{base} {here}"
+            base = ""
+    joined = f"{base}, {here}{weight}" if base else f"{here}{weight}"
+    return f"{joined} {rest}" if rest else joined
+
+
+def main_then_text(
+    main: str, text: str, last: bool = True, weighted: bool = False
+) -> str:
+    """The main prompt a [PROMPT] token brings, then the ``text`` typed after
+    the token. When the main prompt ends with the weight of an AND part
+    ("a:0.7 AND b:0.5"), that weight stays the last thing of its part: written
+    before the text, the WebUI would read it as text. A weight typed in the
+    text wins. ``last``: no other token follows the text. ``weighted``: also
+    without an AND, for a prompt that was one of its parts."""
+    joined = main + text
+    found = None
+    if weighted or re.search(r"\bAND\b", main):
+        found = _AND_WEIGHT_RE.match(main)
+    if not found:
+        return joined
+    # A token inside a [CLASS=...] block: the weight stays in it.
+    closed = re.match(r"(?is)((?:(?!\[CLASS=).)*?)(\[/CLASS\])(.*)\Z", text)
+    if closed:
+        inside, end, after = closed.groups()
+        if _TYPED_WEIGHT_RE.match(after):
+            return f"{found[1]}{text}"  # the weight typed after the block wins
+        # Nor does a token of a block after this one come before its end.
+        return main_then_text(main, inside, True, True) + end + after
+    here, rest = _own_part(text, True)
+    # "[PROMPT]:0.8": the typed weight wins, also with [CLASS=...] blocks after.
+    if (last or rest) and _TYPED_WEIGHT_RE.match(_CLASS_BLOCK_RE.sub(" ", here)):
+        return f"{found[1]}{text}"
+    # Nothing to do without a text, and nothing to be sure of when the token
+    # is inside a group ("([PROMPT]:1.2)") or another one follows. ":)" is not
+    # the end of one.
+    typed = re.sub(r"(?<![^\s,])[:;=]-?[()](?=[\s,]|\Z)", "x", here).strip()
+    if not typed or typed[0] in ":)]" or typed.count("(") != typed.count(")") or not (last or rest):
+        return joined
+    base, weight = found.groups()
+    added = here.rstrip().rstrip(",").rstrip()
+    if _AND_WEIGHT_RE.match(added):
+        weight = ""
+    return f"{base}{added}{weight}{' ' if rest else ''}{rest}"
+
+
 def subject_part(lora: Any, weight: Any, words: Any) -> str | None:
     """One subject's part of the prompt, None for an empty row.
 
@@ -355,7 +500,7 @@ def subject_part(lora: Any, weight: Any, words: Any) -> str | None:
             tag = None
     if not re.sub(r"[\s,]", "", _ANY_CASE_TAG_RE.sub("", text)):
         text = f"[PROMPT], {text}" if text else "[PROMPT]"
-    return f"{text}, {tag}" if tag else text
+    return append_to_prompt(text, tag) if tag else text
 
 
 def _rows(subjects: Sequence[Any]) -> list[tuple]:

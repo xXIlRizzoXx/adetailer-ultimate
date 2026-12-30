@@ -183,6 +183,9 @@ div.block.ad-preview-status {
      * Vertical margin kept at 0 so the pill aligns with the button
      * baseline inside the flex row. */
     margin: 0 0 0 10px !important;
+    /* On a narrow panel the pill goes under the button instead of being
+     * squeezed to a column a few pixels wide. */
+    min-width: min(240px, 100% - 10px) !important;
     /* Asymmetric horizontal padding: bigger left inset so the text
      * doesn't hug the amber border-left bar. User-reported 2026-05-18
      * "move the text slightly to the right" — bumped left padding

@@ -171,6 +171,7 @@ class ControlNetExt:
         )
 
 
-def get_cn_models() -> list[str]:
+def get_cn_models(fresh: bool = False) -> list[str]:  # noqa: ARG001
+    # ControlNet's own list, always the current one.
     models = global_state.get_all_controlnet_names()
     return [m for m in models if cn_model_regex.search(m)]

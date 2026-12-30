@@ -221,6 +221,8 @@ def _is_listener_call(node):
     name, receiver = _event_name(node)
     if name is None:
         return False
+    if name == "load" and not (node.args or node.keywords):
+        return False  # Pillow's im.load()
     if name in _EVENTS or any(k.arg in _LISTENER_ARGS for k in node.keywords):
         return True
     if name in ("clear", "end", "apply") and receiver not in _PLAIN_RECEIVERS:
@@ -332,6 +334,7 @@ def _wired_apply(monkeypatch, script, upright=False, attrs=("ad_model",)):
         )
     )
     namespace = {
+        "md_plain": adetailer.subject_guide.md_plain,
         "ALL_ARGS": SimpleNamespace(attrs=attrs),
         "_apply_exif_orientation": lambda image: image,
         "_gray16_to_8bit": lambda image: image,
@@ -609,10 +612,98 @@ def test_wired_folder_reports_failed_runs_with_their_reason(
     assert "unreadable" not in status
 
 
+@pytest.mark.parametrize("tag", [1, 3, 6, 8])
+@pytest.mark.parametrize("kind", ["tif", "jpg", "png", "png and xmp"])
+def test_wired_folder_turns_a_rotated_photo_upright_once(
+    host, monkeypatch, tmp_path, kind, tag
+):
+    # Pillow 9.5 (AUTOMATIC1111) turns a TIFF itself and keeps the tag: the
+    # photo was turned a second time, for the detector and in the saved copy. So
+    # was a PNG with the orientation in its XMP data too.
+    from PIL import PngImagePlugin
+
+    upright = Image.new("RGB", (24, 40))
+    upright.paste("white", (0, 0, 8, 16))  # a mark in the top left corner
+    turn = Image.Transpose
+    stored = {
+        1: upright, 3: upright.transpose(turn.ROTATE_180),
+        6: upright.transpose(turn.ROTATE_90), 8: upright.transpose(turn.ROTATE_270),
+    }[tag]
+    ext = kind.split()[0]
+    if ext == "tif":
+        options = {"tiffinfo": {274: tag}}
+    else:
+        options = {"exif": Image.Exif()}
+        options["exif"][274] = tag
+    if kind == "png and xmp":
+        options["pnginfo"] = PngImagePlugin.PngInfo()
+        options["pnginfo"].add_itxt(
+            "XML:com.adobe.xmp", f'<rdf:Description tiff:Orientation="{tag}"/>'
+        )
+    stored.save(tmp_path / f"a.{ext}", **options)
+    seen = []
+
+    def detail(image, _args, save, tab=0):
+        seen.append(image)
+        return image, "✅ ADetailer pass complete."
+
+    callback = _wired_apply(
+        monkeypatch, SimpleNamespace(run_detailer_on_image=detail), upright=True
+    )
+    callback(
+        None, str(tmp_path), True, False,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    with Image.open(tmp_path / f"a-ad.{ext}") as copy:
+        for image in (seen[0], copy):
+            assert image.size == (24, 40)
+            marks = image.convert("L").point(lambda v: 255 * (v > 127))
+            assert marks.getbbox() == (0, 0, 8, 16)
+
+
 class _Unsavable:
     def save(self, *_args, **_kwargs):
         msg = "disk full"
         raise OSError(msg)
+
+
+def test_wired_same_folder_keeps_a_result_whose_name_would_be_too_long(
+    host, monkeypatch, tmp_path, capsys
+):
+    # The name fits, the one with "-ad" does not: the finished result was
+    # thrown away and the photo counted as unreadable, without a word.
+    name = "x" * 249 + ".png"
+    try:
+        Image.new("RGB", (8, 8), "white").save(tmp_path / name)
+    except OSError:
+        pytest.skip("this file system does not take such a name")
+    # Newer Pythons answer False here, and the save itself then fails.
+    exists = Path.exists
+
+    def strict(self):
+        if len(self.name) > 255:
+            raise OSError(36, "File name too long", str(self))
+        return exists(self)
+
+    monkeypatch.setattr(Path, "exists", strict)
+    script = SimpleNamespace(
+        run_detailer_on_image=lambda image, _args, save, tab=0: (
+            image, "✅ ADetailer pass complete."
+        )
+    )
+    callback = _wired_apply(monkeypatch, script)
+    gallery, status = callback(
+        None, str(tmp_path), True, False,
+        "face.pt", "", "", False, 0.3, "face.pt",
+    )
+
+    assert len(gallery) == 1
+    assert "1 detailed but not saved (see console)" in status
+    assert "unreadable" not in status
+    console = "".join(capsys.readouterr())
+    assert "couldn't save the result for xxx" in console
+    assert "File name too long" in console
 
 
 @pytest.mark.parametrize("reason", ["save fails", "no free name"])

@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
@@ -400,6 +401,57 @@ def test_library_is_on_disk_before_it_replaces_the_old_one(preset_file, monkeypa
     assert presets.get_preset("face") == {"ad_prompt": "x"}
 
 
+def _link(path, target):
+    try:
+        path.symlink_to(target)
+    except OSError:
+        pytest.skip("symbolic links are not allowed here")
+
+
+def test_a_preset_name_with_spaces_around_it_can_be_used(preset_file):
+    # A key typed by hand: the menu listed it, but Load, Rename and Delete
+    # looked for the name without the spaces.
+    preset_file.write_text(
+        '{" face ": {"ad_prompt": "x"}, "eyes ": {"ad_prompt": "y"},'
+        ' "eyes": {"ad_prompt": "z"}}', encoding="utf-8",
+    )
+    assert presets.get_preset(" face ") == {"ad_prompt": "x"}
+    assert presets.rename_preset(" face ", "face") == (True, "ok")
+    assert presets.get_preset_names() == ["eyes", "eyes ", "face"]
+    # The exact name first, then the one without spaces, as before.
+    assert presets.get_preset("eyes ") == {"ad_prompt": "y"}
+    assert presets.delete_preset("eyes ") is True
+    assert presets.get_preset("eyes ") == {"ad_prompt": "z"}
+    assert presets.rename_preset(" face ", "face") == (True, "no change")
+    assert presets.delete_preset(" face ") is True
+    assert presets.get_preset_names() == ["eyes"]
+    assert presets.delete_preset("  ") is False
+    assert presets.rename_preset("  ", "face") == (False, "no preset selected")
+
+
+def test_a_library_that_is_a_symbolic_link_stays_one(preset_file, tmp_path):
+    # Two WebUIs sharing one file: the first Save put a file of its own in
+    # place of the link, and the shared one never got the preset.
+    shared = tmp_path / "shared" / "all.json"
+    shared.parent.mkdir()
+    shared.write_text('{"face": {"ad_prompt": "x"}}', encoding="utf-8")
+    _link(preset_file, shared)
+
+    assert presets.save_preset("hands", {"ad_prompt": "y"})
+
+    assert preset_file.is_symlink()
+    assert sorted(json.loads(shared.read_text(encoding="utf-8"))) == ["face", "hands"]
+    assert [p.name for p in shared.parent.iterdir()] == ["all.json"]
+    # A damaged one is set aside next to it, and the link stays too.
+    shared.write_text("{", encoding="utf-8")
+    assert presets.save_preset("hands", {"ad_prompt": "y"})
+    assert preset_file.is_symlink()
+    assert list(json.loads(shared.read_text(encoding="utf-8"))) == ["hands"]
+    [kept] = shared.parent.glob("all.unreadable-*.json")
+    assert kept.read_text(encoding="utf-8") == "{"
+    assert kept.name in presets.take_recovery_note()
+
+
 def test_a_file_system_that_cannot_sync_still_saves(preset_file, monkeypatch):
     def fail_fsync(_fd):
         raise OSError
@@ -420,6 +472,42 @@ def test_the_library_says_whether_it_can_be_read(preset_file, content, unreadabl
         preset_file.write_text(content, encoding="utf-8")
     assert presets.library_unreadable() is unreadable
     assert presets.get_preset_names() == (["faces"] if content == '{"faces": {}}' else [])
+
+
+@pytest.mark.parametrize("busy", [2, 1000])
+def test_a_library_busy_for_a_moment_at_startup_is_waited_for(
+    preset_file, monkeypatch, capsys, busy
+):
+    # Read once, the preset menus stayed empty until a save, without a word.
+    assert presets.save_preset("mine", {"ad_prompt": "face"})
+    waits, left, read = [], [busy], type(preset_file).read_bytes
+
+    def read_bytes(path):
+        if left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "used by another program")
+        return read(path)
+
+    monkeypatch.setattr(type(preset_file), "read_bytes", read_bytes)
+    monkeypatch.setattr(presets.time, "sleep", waits.append)
+
+    presets.wait_for_library()
+
+    assert sum(waits) == pytest.approx(0.4 if busy == 2 else 1.0)
+    said = capsys.readouterr().err
+    if busy == 2:
+        assert (presets.get_preset_names(), said) == (["mine"], "")
+    else:
+        assert "user_presets.json could not be read" in said
+    left[0] = 0
+    # Nothing to wait for: no file yet, or a damaged one.
+    del waits[:]
+    for content in (b"{not json", None):
+        preset_file.unlink()
+        if content:
+            preset_file.write_bytes(content)
+        presets.wait_for_library()
+    assert (waits, capsys.readouterr().err) == ([], "")
 
 
 def test_a_locked_library_cannot_be_read(preset_file, monkeypatch):

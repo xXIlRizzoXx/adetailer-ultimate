@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import ast
+import sys
 import weakref
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 _ROOT = Path(__file__).resolve().parents[1]
 _UI_PATH = _ROOT / "aaaaaa" / "ui.py"
@@ -11,7 +12,9 @@ _UI_PATH = _ROOT / "aaaaaa" / "ui.py"
 
 def _ui_functions():
     source = ast.parse(_UI_PATH.read_text(encoding="utf-8"))
-    names = {"_model_choices", "_sync_model_choices", "_wire_model_refresh"}
+    names = {
+        "_model_choices", "_set_startup_value", "_sync_model_choices", "_wire_model_refresh",
+    }
     body = [
         node for node in source.body
         if (isinstance(node, ast.FunctionDef) and node.name in names)
@@ -30,8 +33,9 @@ def _ui_functions():
 
 
 class _Dropdown:
-    def __init__(self, choices):
+    def __init__(self, choices, value=None):
         self.choices = choices
+        self.value = value
 
 
 class _Button:
@@ -82,6 +86,57 @@ def test_the_refresh_button_updates_the_detector_menu_of_every_tab():
     assert first.choices is cfg1 and second.choices is cfg2
     assert cfg1 == ["a.pt", "new.pt", "None"]
     assert cfg2 == [("None", "None"), ("a.pt", "a.pt"), ("new.pt", "new.pt")]
+
+
+def test_a_browser_reload_does_not_bring_back_a_removed_detector(monkeypatch):
+    # The page and the tab's state are served again with the value the menu
+    # started with: after 🔄 and F5 the tab was back on the removed detector,
+    # and Generate stopped there.
+    ns = _ui_functions()
+    pairs = [("None", "None"), ("a.pt", "a.pt"), ("gone.pt", "gone.pt")]
+    menus = [
+        _Dropdown(["a.pt", "gone.pt", "None"], "gone.pt"),
+        _Dropdown(list(pairs), "gone.pt"),
+        _Dropdown(list(pairs), "a.pt"),
+        _Dropdown(["a.pt", "gone.pt", "None"], "None"),
+    ]
+    served = [{"id": 90, "props": {"elem_id": "other", "value": "gone.pt"}}]
+    for i, dd in enumerate(menus):
+        dd._id, dd.elem_id = i, f"ad_model_{i}"
+        served.append({"id": i, "props": {"elem_id": dd.elem_id, "value": dd.value}})
+    # A menu of a panel built and dropped before: its number is another's now.
+    old = _Dropdown(["gone.pt", "None"], "gone.pt")
+    old._id, old.elem_id = 90, "ad_model_0"
+    shared = ModuleType("modules.shared")
+    shared.demo = SimpleNamespace(config={"components": served})
+    modules = ModuleType("modules")
+    modules.shared = shared
+    monkeypatch.setitem(sys.modules, "modules", modules)
+    monkeypatch.setitem(sys.modules, "modules.shared", shared)
+
+    ns["_sync_model_choices"]([*menus, old], ["new.pt", "a.pt"])
+
+    assert [dd.value for dd in menus] == ["new.pt", "None", "a.pt", "None"]
+    assert [c["props"]["value"] for c in served] == ["gone.pt", "new.pt", "None", "a.pt", "None"]
+    # The class filter goes with its detector, or the page said "hand" only and
+    # every face was detailed. On "None" it waits for the detector picked next.
+    for i, chosen in ((0, []), (1, ["hand"])):
+        classes = _Dropdown(["hand"], ["hand"])
+        classes._id, classes.elem_id = 91, "classes"
+        served[0] = {"id": 91, "props": {"elem_id": "classes", "value": ["hand"]}}
+        menus[i].ad_class_filter = (
+            [classes], lambda model: [{"value": [], "visible": True, "choices": [model]}]
+        )
+        menus[i].value = "gone.pt"
+        ns["_sync_model_choices"](menus, ["new.pt", "a.pt"])
+        assert classes.value == served[0]["props"]["value"] == chosen
+        # The menu offers the new detector's classes, not the removed one's.
+        assert classes.choices == (["hand"] if chosen else ["new.pt"])
+        assert served[0]["props"].get("choices") == (None if chosen else ["new.pt"])
+    # A WebUI that keeps no such page: the menu's own value still changes.
+    shared.demo = None
+    ns["_sync_model_choices"](menus, ["b.pt"])
+    assert [dd.value for dd in menus] == ["b.pt", "None", "None", "None"]
 
 
 def test_a_failed_refresh_keeps_the_detector_menus():

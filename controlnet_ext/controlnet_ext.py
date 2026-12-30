@@ -95,13 +95,17 @@ class ControlNetExt:
         if module == "None":
             module = None
         if module is None:
-            name = anytest_name(model)
+            name = anytest_name(model).replace("inpaint_depth", "depth")
             for m, v in cn_model_module.items():
                 if m == "anytest" and "union" in name:
-                    break  # a union model, as in the UI: no module, as before
+                    continue  # a union model, as in the UI
                 if m in name:  # listed in any case (cn_model_regex)
                     module = v
                     break
+            else:
+                if "union" in name:
+                    # As the panel and the Forges: the first of its list.
+                    module = cn_model_module["inpaint"]
 
         cn_units = [
             self.external_cn.ControlNetUnit(
@@ -126,7 +130,18 @@ class ControlNetExt:
                     file=sys.stderr,
                 )
                 return
-            args_to = script.args_to
+
+        # ControlNet writes in the scripts how many units it was given, and
+        # moves the places of the ones after it. They are the main generation's
+        # scripts too: with another number of units in Settings than when the
+        # page was built, its next pictures read the wrong arguments.
+        places = [
+            (s, s.args_from, s.args_to)
+            for s in getattr(getattr(p, "scripts", None), "alwayson_scripts", None) or []
+            if getattr(s, "args_from", None) is not None
+            and getattr(s, "args_to", None) is not None
+        ]
+        before = list(getattr(p, "script_args_value", None) or [])
 
         try:
             self.external_cn.update_cn_script_in_processing(p, cn_units)
@@ -135,11 +150,17 @@ class ControlNetExt:
                 raise
             msg = "[-] Adetailer: ControlNet option not available in WEBUI version lower than 1.6.0 due to updates in ControlNet"
             raise RuntimeError(msg) from e
+        else:
+            if script is None:
+                # The units in the places the page has for them.
+                for s, start, end in places:
+                    if s.args_to - s.args_from != end - start:
+                        units = p.script_args_value[start : s.args_to][: end - start]
+                        before[start : start + len(units)] = units
+                        p.script_args_value = before
         finally:
-            # ControlNet writes there how many units it was given: the script
-            # is the main generation's too, with its other scripts after it.
-            if script is not None:
-                script.args_to = args_to
+            for s, start, end in places:
+                s.args_from, s.args_to = start, end
 
 
 def get_cn_model_dirs() -> list[Path]:
@@ -184,7 +205,7 @@ def _get_cn_models() -> list[str]:
     """
     cn_model_exts = (".pt", ".pth", ".ckpt", ".safetensors")
     dirs = get_cn_model_dirs()
-    name_filter = shared.opts.data.get("control_net_models_name_filter", "")
+    name_filter = shared.opts.data.get("control_net_models_name_filter") or ""
     name_filter = name_filter.strip(" ").lower()
 
     model_paths = []
@@ -222,7 +243,10 @@ def _get_cn_models() -> list[str]:
     return models
 
 
-def get_cn_models() -> list[str]:
+def get_cn_models(fresh: bool = False) -> list[str]:
+    """``fresh``: reads the folders again, for a model added since."""
     if controlnet_exists:
+        if fresh:
+            _get_cn_models.cache_clear()
         return _get_cn_models()
     return []

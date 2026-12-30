@@ -587,6 +587,15 @@ out.start = faded();
 paste.click();
 fireTimers();
 out.plain = faded();
+// Its warning about a detector that is not installed, given once more.
+const text = els.status.children[0].children[0].children[0].children[0];
+const old = text.textContent;
+text.textContent = "\u26A0\uFE0F Pasted, but the detector";
+paste.click();
+fireTimers();
+out.warned = faded();
+fireTimers();
+text.textContent = old;
 // With a scope box ticked the same message comes back within one frame.
 swap.checked = true;
 paste.click();
@@ -609,6 +618,7 @@ def test_paste_with_a_scope_box_shows_its_identical_status_again(tmp_path):
     everything = {"status": True, "status2": True}
     assert out["start"] == everything
     assert out["plain"] == everything
+    assert out["warned"] == {**everything, "status": False}
     assert out["swap"] == {**everything, "status": False}
     assert out["every2"] == {**everything, "status2": False}
 
@@ -1014,6 +1024,7 @@ const box = (value) => { const i = new El("input", { value }); i.role = "listbox
 const lora = [box("None"), box("None")];
 const detector = box("None");
 const late = box("None");
+const theme = box("None");  // Forge Neo's Settings, a menu that takes typed text
 const guide = new El("div", { id: "script_txt2img_adetailer_ad_subject_guide" }, [
     new El("div", { id: "script_txt2img_adetailer_ad_subject_guide_lora_1" }, [
         new El("div", { class: "wrap" }, [lora[0]])]),
@@ -1022,7 +1033,7 @@ const panel = new El("div", { id: "script_txt2img_adetailer_ad_main_accordion" }
     guide,
     new El("div", { id: "script_txt2img_adetailer_ad_model_2nd" }, [detector]),
 ]);
-const body = new El("body", {}, [panel]);
+const body = new El("body", {}, [panel, new El("div", { id: "setting_gradio_theme" }, [theme])]);
 run(SCRIPT, body, { localization: CASE });
 const all = () => [lora[0].value, lora[1].value, detector.value, late.value];
 const out = { swept: all() };
@@ -1039,6 +1050,7 @@ lora[0].value = lora[1].value = detector.value = late.value = "None";
 (listeners.gradio || []).forEach(
     (f) => f({ type: "gradio", detail: { event: "change", id: 7, data: null } }));
 out.changed = all();
+out.theme = theme.value;
 console.log(JSON.stringify(out));
 """
 
@@ -1058,12 +1070,17 @@ def test_a_menu_that_takes_typed_text_keeps_its_value_untranslated(tmp_path, tra
     assert out["swept"] == ["None", "None", shown, "None"]
     assert out["added"] == ["None", "None", shown, shown]
     assert out["changed"] == ["None", "None", shown, shown]
+    assert out["theme"] == "None"
     # The ids the script looks for are the ones the panel gives those menus.
     ui = (ROOT / "aaaaaa" / "ui.py").read_text(encoding="utf-8")
     assert 'return eid(f"ad_subject_guide_{field}_{row}")' in ui
     assert 'elem_id=row_id("lora"),' in ui
     script = (ROOT / "javascript" / "localize_emoji_buttons.js").read_text(encoding="utf-8")
-    assert """const FREE_TEXT_SEL = '[id*="ad_subject_guide_lora"]';""" in script
+    # And Forge Neo's theme menu, whose "Default" was saved translated.
+    assert (
+        """const FREE_TEXT_SEL = '[id*="ad_subject_guide_lora"], [id="setting_gradio_theme"]';"""
+        in script
+    )
 
 
 def _export_js() -> str:
@@ -1591,7 +1608,7 @@ def test_ci_runs_for_every_non_python_file_the_tests_read(event):
 
 
 def test_ci_runs_on_pushes_to_the_beta_branch():
-    # The betas are built from the beta branch, and the macOS Python 3.10-3.14
+    # The betas are built from the beta branch, and the Python 3.10-3.14
     # matrix runs only on GitHub: a push there started no run.
     text = (ROOT / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
     block = re.search(r"^  push:\n(.*?)(?=^  \S)", text, re.M | re.S).group(1)
@@ -1641,6 +1658,18 @@ for (const k of CASE.clicks) {
 }
 tick();
 out.after = state();
+if (CASE.hide) {
+    // Shown for less than one tick, then hidden and shown again.
+    output.children.filter((c) => c.className === "ad-pick-layer").forEach((c) => c.remove());
+    tick();
+    const seen = img.rect;
+    img.rect = { left: 0, top: 0, width: 0, height: 0 };
+    tick();
+    out.hidden = state();
+    img.rect = seen;
+    tick();
+    out.back = state();
+}
 console.log(JSON.stringify(out));
 """
 
@@ -1653,12 +1682,12 @@ _BOX_2 = ["#2", "200px", "200px", "200px", "100px"]
 
 def _picker(
     tmp_path, *, natural=(200, 100), boxes=_TWO_BOXES, field="", clicks=(), sfx="",
-    fit="contain", img_rect=(10, 20, 400, 400), position="",
+    fit="contain", img_rect=(10, 20, 400, 400), position="", hide=False,
 ):
     case = json.dumps({
         "natural": list(natural), "boxes": boxes, "field": field,
         "clicks": list(clicks), "sfx": sfx, "fit": fit,
-        "img_rect": list(img_rect), "position": position,
+        "img_rect": list(img_rect), "position": position, "hide": hide,
     })
     return run_js(tmp_path, "picker.js", f"const CASE = {case};\n" + PICKER)
 
@@ -1704,6 +1733,15 @@ def test_picker_follows_the_picture_drawn_in_its_img(
         [name, False, *(f"{v}px" for v in box)]
         for name, box in (("#1", box_1), ("#2", box_2))
     ]
+
+
+@needs_node
+def test_picker_draws_the_boxes_again_after_a_short_look(tmp_path):
+    # Seen for less than one check before another page hid it, the preview
+    # came back without its boxes, also after a new preview.
+    out = _picker(tmp_path, hide=True)
+    assert out["hidden"] is None
+    assert _boxes(out["back"], set())
 
 
 @needs_node

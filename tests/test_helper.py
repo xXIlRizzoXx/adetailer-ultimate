@@ -16,7 +16,7 @@ import pytest
 _HELPER_PATH = Path(__file__).resolve().parents[1] / "aaaaaa" / "helper.py"
 
 
-def _pause_total_tqdm(data: dict, defaults: dict | None = None):
+def _pause_total_tqdm(data: dict, defaults: dict | None = None, **shared):
     tree = ast.parse(_HELPER_PATH.read_text(encoding="utf-8"))
     nodes = [
         node
@@ -34,6 +34,7 @@ def _pause_total_tqdm(data: dict, defaults: dict | None = None):
         "contextmanager": contextmanager,
         "patch": patch,
         "opts": opts,
+        "shared": SimpleNamespace(**shared),
     }
     module = ast.Module(body=nodes, type_ignores=[])
     exec(compile(module, str(_HELPER_PATH), "exec"), namespace)
@@ -58,7 +59,6 @@ def test_pause_total_tqdm_keeps_settings_changed_during_the_pass(fails):
         data["samples_format"] = "jpg"
 
     with pytest.raises(RuntimeError) if fails else nullcontext(), pause():
-        assert data["multiple_tqdm"] is False
         thread = threading.Thread(target=change_settings)
         thread.start()
         thread.join()
@@ -74,10 +74,58 @@ def test_pause_total_tqdm_keeps_settings_changed_during_the_pass(fails):
     }
 
 
-def test_pause_total_tqdm_removes_a_missing_option_again():
+class _TotalTQDM:
+    """The WebUI's modules/shared_total_tqdm.py, counting instead of drawing."""
+
+    def __init__(self, data):
+        self.data, self.steps, self.total = data, 0, None
+
+    def update(self):
+        if self.data.get("multiple_tqdm", True):
+            self.steps += 1
+
+    def updateTotal(self, new_total):  # noqa: N802
+        if self.data.get("multiple_tqdm", True):
+            self.total = new_total
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("saved", [{"multiple_tqdm": True}, {"multiple_tqdm": False}, {}])
+def test_settings_saved_during_the_pass_keep_the_total_progress_bar(saved, fails):
+    # The bar was stopped by switching its option off in opts.data. Settings
+    # saved meanwhile (a quicksetting, Forge Neo's Refiner on every pass)
+    # wrote that to config.json: no bar after the next start.
+    data = {"samples_format": "png", **saved}
+    bar = _TotalTQDM(data)
+    on = saved.get("multiple_tqdm", True)
+    config = []
+
+    with (
+        pytest.raises(RuntimeError) if fails else nullcontext(),
+        _pause_total_tqdm(data, total_tqdm=bar)(),
+    ):
+        bar.updateTotal(40)
+        bar.update()
+        config.append(dict(data))  # opts.save()
+        if fails:
+            msg = "simulated pass failure"
+            raise RuntimeError(msg)
+
+    assert config == [{"samples_format": "png", **saved}]
+    assert data == {"samples_format": "png", **saved}
+    # The pass's own steps are not counted, the main generation's are again.
+    assert (bar.steps, bar.total) == (0, None)
+    bar.updateTotal(20)
+    bar.update()
+    assert (bar.steps, bar.total) == ((1, 20) if on else (0, None))
+    assert set(vars(bar)) == {"data", "steps", "total"}
+
+
+@pytest.mark.parametrize("host", [{}, {"total_tqdm": None}, {"total_tqdm": object()}])
+def test_a_webui_without_the_total_progress_bar_runs_the_pass(host):
     data = {"CLIP_stop_at_last_layers": 1}
-    with _pause_total_tqdm(data)():
-        assert data["multiple_tqdm"] is False
+    with _pause_total_tqdm(data, **host)():
+        pass
     assert data == {"CLIP_stop_at_last_layers": 1}
 
 

@@ -74,6 +74,19 @@ def test_failed_lookup_is_retried_and_success_is_cached(tmp_path, monkeypatch):
     assert len(fake.calls) == 2
 
 
+def test_a_class_name_with_spaces_around_it_can_be_filtered(tmp_path):
+    # The menu shows it like the others; the filter read it without the
+    # spaces, found no such class and every class was detailed.
+    pt = tmp_path / "spaces.pt"
+    pt.write_bytes(b"x")
+    pt.with_suffix(".names.json").write_text('["face", "hand ", " 3"]', encoding="utf-8")
+    assert resolve_class_ids(str(pt), ["hand"]) == [1]
+    assert resolve_class_ids(str(pt), ["Hand"]) == [1]
+    assert resolve_class_ids(str(pt), ["3"]) == [2]
+    # The panel looks for the pasted or loaded filter in these.
+    assert get_model_class_names(str(pt)) == ["face", "hand", "3"]
+
+
 def test_detection_reads_names_the_ui_lookup_could_not(tmp_path, monkeypatch):
     # AUTOMATIC1111: the UI's lookup of a .pt without a sidecar comes back
     # empty, and detection's lookup reads the real names. The UI's empty

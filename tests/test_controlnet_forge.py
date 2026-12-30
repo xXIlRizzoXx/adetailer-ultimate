@@ -135,6 +135,7 @@ def test_forge_lists_only_the_controlnet_models_the_panel_can_use(monkeypatch):
         "None", "Control_V11p_sd15_OpenPose", "ip-adapter_sd15", "control_v11f1e_sd15_tile",
     ]
 
+    assert backend.get_cn_models(fresh=True) == backend.get_cn_models()
     assert backend.get_cn_models() == [
         "Control_V11p_sd15_OpenPose", "control_v11f1e_sd15_tile",
     ]

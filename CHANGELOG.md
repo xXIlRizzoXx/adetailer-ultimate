@@ -1,5 +1,114 @@
 # Changelog
 
+## v26.2.0+plus.11.1 — more fixes for plus.11, 2026-12-30
+
+An update of the stable release of plus.11, which it replaces as the latest release. It adds no option and no button: every entry is a fix, or a correction of the README, since v26.2.0+plus.11. All 5784 offline regression tests pass on AUTOMATIC1111 and Forge Neo; the entries that were also tested live say on which WebUI, and the others are covered by the offline tests only.
+
+**Fixed**
+
+- **A tab's checkpoint that does not load no longer costs the picture (Forge Neo).** The WebUI was left with a placeholder in place of the model, and the generation failed when it wrote the parameters. ADetailer now loads the main model again, skips that tab for the rest of the generation and says so under the picture.
+- **A tab's checkpoint or VAE that does not load no longer stops the main model from working (AUTOMATIC1111 and reForge).** The WebUI left it on the CPU: the next tabs, pictures and generations failed until another checkpoint was chosen. ADetailer loads it again and skips that tab for the rest of the generation.
+- **Styles reach the detailer pass once in the last three rare cases too:** a Style with a wildcard or a `{a|b}` variant, a Style that has `{prompt}` twice, and an extension that adds text after the styled prompt.
+- **An X/Y/Z "[ADetailer] Prompt S/R" value can write `[PROMPT]` and `[PROMPT=words]`.** The model got the token as text.
+- **Pasted parameters show a detector added while the WebUI runs (Gradio 4: Forge, Forge Neo and reForge's Gradio 4 branches).** Generate used it, but its menu looked empty until a click on 🔄.
+- **"Run ADetailer on an image" takes the preset of a model whose file does not tell its family (Forge and Forge Neo), also in the first run.** Such a model, for example Z-Image or Flux.2 Klein, ran with 28 steps and CFG scale 7 until ADetailer had seen it loaded. The values are now read again as soon as the pass has loaded it; the tab's own "Use separate ..." values still win.
+- **A class whose name starts or ends with a space can be filtered.** Chosen in the menu, every class was detailed; with `NOT` it was not left out.
+- **A face that fills the frame, or that the edge cuts, is measured by mediapipe inside the picture.** Its box went past the right or the bottom edge, and the area limits could drop it.
+
+*img2img, inpaint and sizes*
+
+- **Skip img2img with the WebUI's "Apply color correction to img2img results" no longer changes the colours of the whole picture.** They were matched to a 128x128 crop. Tested live on AUTOMATIC1111.
+- **Inpaint "Only masked" is detailed with every Resize mode.** "Crop and resize" could say "no mask" although an area was painted; on Forge Neo "Latent upscale" raised an error and the picture lost its ADetailer parameters. Tested live on Forge Neo with both modes, and with an uploaded mask of another size than the photo.
+- **Inpaint with "Mask only the top k" chooses among the regions in the painted area, with "Whole picture" and with "Only masked".** A larger face outside it took the place of the painted one. With "Only masked" a face in the margin around that area is no longer detailed: the WebUI, as it is set by default, covered it with the original picture. Tested live on Forge Neo with "Whole picture".
+- **Skip img2img with "Preserve Aspect Ratio" keeps the inpaint size in every loop of Loopback and in every group of SD Upscale tiles (Forge Neo).** The faces were redrawn at 64x128 from the second one on, and a very long picture stopped the generation. The Batch tab keeps the size of each file.
+- **SD upscale joins its tiles correctly** when a tab with "Inpaint only masked" off uses a separate width/height.
+- **A tab with "Inpaint only masked" off keeps the size that an earlier tab gave the picture,** also without hires fix. Tested live on Forge Neo.
+- **A wide "Inpaint mask blur" on a small region no longer leaves the region as it was, or redraws the whole picture** at the inpaint size. That region gets a smaller blur, and the console says which. Tested live on Forge Neo.
+- **Skip img2img in the Batch tab with "SD upscale" keeps the size of the tiles from the second file on,** and with "Preserve Aspect Ratio" the size of each file. The tiles were 128x128.
+- **Skip img2img works with the "latent upscale" Resize mode and with the WebUI's "Restore faces":** the pass that is thrown away no longer reads the whole picture, and no 128x128 picture is saved. File names and sub-folders with `[steps]` or `[sampler]` have the real ones, also for the step images, previews and masks.
+- **"Dynamic denoise" on a region as large as the picture no longer blocks the generation** when the WebUI does "exactly the amount of steps the slider specifies": the strength came near zero, and the WebUI made millions of steps of it. It stops at 0.01, or a little above with many steps, so that DDIM and UniPC work too.
+
+*Prompts*
+
+- **`[PROMPT]:0.8` puts that weight on the last part of an `AND` main prompt in place of its own,** also with a comma and a `[CLASS=…]` block after it. The part got both, and the model read the first one as text.
+- **`[PROMPT=-words]` no longer leaves an empty prompt after `AND` or `BREAK`** when the part it takes away has a LoRA: the LoRA goes to the part next to it. Tested live on Forge Neo with `BREAK`.
+- **`Prompt append`, the LoRA trigger words, the "several subjects" guide and `[PROMPT=words]` keep the weight of every part of an `AND` prompt.** So does a text typed after `[PROMPT]`, as in `[PROMPT], sharp eyes` (also in each of several `[CLASS=…]` blocks), and the single part that `[PROMPT=words]` or a `[CLASS=…]` block leaves. Tested live on Forge Neo with `[CLASS=…]` blocks, with and without `Prompt append`.
+- **A `[CLASS=…]` block of another class no longer leaves an empty prompt after `AND` or `BREAK`,** also inside a group with a weight, as in `(… BREAK …:1.2)`, and when `Prompt append` holds a LoRA or a wildcard or the LoRA trigger words follow. A `[PROMPT=words]` that matches nothing takes the weight of its part along.
+- **A `[SEP]` inside a `[CLASS=…]` block keeps the class of each part.** The model got `[/CLASS]` as text, and a part went to the wrong class.
+
+*Parameters, API and X/Y/Z*
+
+- **"Lora hashes" and "TI hashes" list only what the picture was made with.** The copies saved before hires fix had the hashes of the previous batch's passes, and a pass cancelled with Skip or Interrupt left its own.
+- **With one tab, an X/Y/Z cell with a value out of range no longer saves the parameters of the cell before it,** nor, with Skip img2img, those of the pass that is thrown away.
+- **An X/Y/Z "Prompt S/R" cell saves the weight of an `AND` part where the pass had it,** and a weight, an `AND` or a `[PROMPT]` that the S/R writes works as when it is typed.
+- **Pasting a picture made with the original ADetailer up to v24.9.0 keeps its "Mask only the top k".** It went back to 0; and an API request with the old name of that field (`ad_mask_k_largest`) skipped the tab.
+- **A pasted ControlNet model or checkpoint is found with or without its hash.** One that is not installed goes back to "Use same ..." or "None", with a line in the console; before, the pass stopped or ran without it. The same goes for a ControlNet preprocessor that this WebUI does not have. Tested live on Forge Neo with a checkpoint.
+- **A pasted "use separate checkpoint", VAE or text encoder without its name goes back to "Use same ...".** The tab kept the one it had before.
+- **A pasted checkpoint, VAE, text encoder or ControlNet model added while the WebUI runs is shown in its menu (Gradio 4).** The menu looked empty. Tested live on Forge Neo with a checkpoint.
+- **Pasting a picture made with more tabs than the panel has says which tabs are left out,** in the console. They were dropped without a word. Tested live on Forge Neo.
+- **The detector can be left out of a paste** with the WebUI's "Disregard fields from pasted infotext" (on Forge Neo: "Ignore fields when reading infotext").
+
+- **"Clip skip" in the parameters is that of the main generation (Forge Neo).** An SD 1.5 picture lost it after a tab with an SDXL checkpoint, and an SDXL picture had one after a tab with SD 1.5. The same for "Epsilon Scaling", and for "FP8 weight" on AUTOMATIC1111.
+- **The step images, previews and masks keep the comments of the prompt (Forge Neo),** as the final picture does, with "Save Raw Comments" on.
+
+*Other scripts and ControlNet*
+
+- **The main ControlNet works in every picture of a "Batch count" when a tab has its own checkpoint (AUTOMATIC1111).** From the second picture on it did nothing; the same after a hires or refiner checkpoint.
+- **With "Maximum number of checkpoints loaded at the same time" at 2 or more, a tab with its own checkpoint no longer takes the embeddings, the Tiling and the VAE away from the main model (AUTOMATIC1111).** From then on the main model read the name of its embeddings as text, kept Tiling on when it was off, and kept the VAE of a tab with "Use separate VAE", also with ADetailer off. The same for the checkpoint of the tab and for a hires or refiner checkpoint.
+- **`[model_name]` and `[vae_filename]` in the name of the files or folders are those of the picture (AUTOMATIC1111).** After a tab with its own checkpoint or VAE the picture went into the folder of that one. The same for the gallery's Save and Zip and for the X/Y/Z grids.
+- **With that setting, the checkpoint of a tab whose VAE does not load is no longer used again half taken apart (AUTOMATIC1111).** The next tabs and pictures with it had no embeddings and no `(word:1.2)` weights.
+- **A click on Interrupt while the picture is made no longer changes how ControlNet works in its regions (AUTOMATIC1111).** With "ControlNet is more important", IP-Adapter or Reference, the map worked on the negative prompt too.
+- **After a region that fails in a tab with ControlNet, the next tab without ControlNet is no longer drawn with its control map (AUTOMATIC1111).**
+- **The X/Y/Z axis `VAE ("state_dict" only)` works with a tab that has its own checkpoint or VAE (Forge Neo).** From the second picture on the chosen VAE was lost, and with a checkpoint of another family the job stopped with "Error(s) in loading state_dict" at the end.
+- **A ControlNet model added while the WebUI runs is in the tab's menu after Reload UI (AUTOMATIC1111).**
+- **A mediapipe detector says so when it cannot save its model,** as in an extension folder of another user. It found nothing, without a line in the console.
+- **A file in the File box of another script no longer stops ADetailer (Gradio 3: AUTOMATIC1111 and reForge).** Nothing was detailed, with `KeyError: 'file'` in the console. Tested live on AUTOMATIC1111.
+- **"PiD Integrated" no longer turns the finished picture into the enlarged crop of a region (Forge Neo),** with "Apply only selected scripts" off.
+- **Settings saved while ADetailer works no longer switch the console's total progress bar off for the next start,** nor ControlNet's "Allow other script to control this extension" on (AUTOMATIC1111).
+- **ControlNet on AUTOMATIC1111:** an `inpaint_depth` model from an X/Y/Z axis or the API gets the depth preprocessor; a main unit sent through the API without a preprocessor no longer runs in the pass of a tab with ControlNet off; a "union" model from there gets the inpaint preprocessor; and the page keeps its ControlNet units when their number changes in Settings.
+- **The WebUI's ControlNet lists the preprocessors of every extension (Forge Neo).** Those of a folder that loads after ADetailer's were missing, also in ADetailer's own menu.
+- **With the Refiner on and "Apply only selected scripts" off, a restart no longer finds the temporary settings of a generation (Forge Neo),** such as an X/Y/Z Clip skip or the output folder of the Batch tab: the pass saved them in `config.json`.
+- **ADetailer no longer fills the `init-images` folder** with one copy of the half-done picture for each region when the WebUI's "Save init images when using img2img" is on.
+- **"[Anima] Enable Reference" stays as you set it while ADetailer works (Forge Neo).** Turned off then, it came back on; and another setting changed then saved it as off.
+
+- **An option of Settings → ADetailer that an API request sets to null counts as its default.** With "Max tabs" the panel was gone at the next start; with three others every tab stopped with an error.
+- **"Output directory for adetailer images" takes a path in quotes,** as Windows' "Copy as path" gives it.
+- **"Save images before ADetailer" saves its copy also when a later tab stops with an error.** The picture had already been changed by the tab before it.
+
+*Panel, presets and remembered settings*
+
+- **A field changed while the WebUI works no longer changes the pictures still to come when the generation was started with Shift+Enter or the gallery's ✨ button.** Their parameters gave the earlier value.
+- **After a Generate, the gallery's ✨ button and Shift+Enter use every field that Load, "Paste settings", Reset or a paste of parameters changed.** Some kept their old value, at times the detector too. Tested live on AUTOMATIC1111 and Forge Neo with ✨ after a Load, the detector included.
+- **The menus of the checkpoint, VAE, text encoder and ControlNet model show their value** after "Paste settings", Swap and "Paste into every tab" too, also for a model added while the WebUI runs (Gradio 4). Tested live on Forge Neo with "Paste settings" and a checkpoint.
+- **A preset that ticks "Use separate checkpoint", VAE or text encoder without its name loads "Use same ...".** The tab kept the one it had.
+- **A preset name with `_` or `*` is shown as typed** in the messages of Save, Load, Rename and Delete.
+- **A `user_presets.json` that cannot be read right now no longer empties the preset menus.** Save, Rename, Delete, Import and the preview say so. At startup ADetailer waits up to about a second for it.
+- **Remembered settings are not lost when `user_state.json` is busy at startup.** ADetailer tries again for about a second; if it still cannot read the file, the console says so and the next save keeps it as `user_state.unreadable-<date>.json`; not when a later Reload UI has read it.
+- **A remembered value that is not valid, in a `user_state.json` edited by hand, gives its default** and a line in the console. The tab was skipped at every Generate.
+- **Load finds a checkpoint, VAE, text encoder or ControlNet model added while the WebUI runs.** It said that this WebUI does not have it. Tested live on Forge Neo with a checkpoint.
+- **A tab whose detector menu is empty is still counted,** and so is one skipped for a value that is not valid. The next tab was written in the parameters in its place.
+- **A tab whose remembered detector is gone starts without that detector's class filter,** instead of showing it and detailing everything. After 🔄, reloading the page no longer brings the removed detector or its classes back. The filter waits for the next detector you pick, also after the page has loaded. Tested live on AUTOMATIC1111 and Forge Neo.
+- **Load replaces a ControlNet preprocessor that this WebUI does not have with the model's own,** and says so. On Forge the region was redrawn without ControlNet.
+- **A `user_presets.json` or `user_state.json` that is a symbolic link stays one,** and the file it points to gets the changes.
+- **Export works when the temporary file belongs to another user,** and says so when it cannot write one.
+- **A preset whose name has spaces around it, in a file edited by hand, can be loaded, renamed and deleted.**
+- **The boxes of the Detection preview come back** after a very short look at the tab, and its message is no longer cut in a narrow column.
+- **"Paste settings" shows its "the detector is not installed" warning every time,** not only the first.
+- **On a translated interface, Forge Neo's "Gradio Theme" menu in Settings keeps its value;** the translated text could be saved in its place.
+
+*"Run ADetailer on an image" and folders*
+
+- **Results go to the prompt's sub-folder,** not to one called `[prompt]`, when the WebUI's sub-folder pattern uses the prompt. With `[sampler]`, `[steps]`, `[cfg]`, `[scheduler]`, `[denoising]`, `[clip_skip]` or `[vae_filename]` they go to the one of the values the pass used, and with `[seed]` or `[seed_first]` to the one of the seed. The same goes for the step images, previews and masks, whose parameters now have those values too, and the checkpoint of the pass: a preview named the one of the run before.
+- **"Lora hashes" and "TI hashes" list the networks of every region,** not only the last one's. Tested live on Forge Neo with two LoRAs.
+- **A rotated TIFF photo in a folder is turned once (AUTOMATIC1111).** The copy came out sideways. The same goes for a PNG with its orientation in both EXIF and XMP. Tested live on AUTOMATIC1111 with a TIFF.
+- **A folder result whose file name would be too long is shown and counted as not saved,** with the reason in the console. It was thrown away and counted as an unreadable picture.
+
+**Documentation and tests**
+
+- The README no longer says that the options added since plus.7 are in English on a translated interface: Language Diffusion translates them since its version 2.2.0.
+- The README says that a prompt made only of `[CLASS=…]` blocks gives the main prompt to the other regions on purpose.
+- The tests on GitHub for Python 3.10 to 3.14 run on Linux instead of macOS, whose machines were often not available, so the runs were cancelled before they started.
+
 ## v26.2.0+plus.11 — the plus.11 reliability update, 2026-12-29
 
 The stable release of plus.11. It adds no option and no button: every entry is a fix, or a correction of the README, since v26.2.0+plus.10, which it replaces as the latest release. All 5314 offline regression tests pass on AUTOMATIC1111 and Forge Neo, and each fix of the code has its own; the entries that were also tested live say on which WebUI, and the others say that they are covered by the offline tests only.

@@ -68,11 +68,15 @@ def _module_sent(monkeypatch, model: str, module: str | None) -> str | None:
         ("OpenPoseXL2 [9a0c1e]", "None", "openpose_full"),
         ("Controlnet_Tile_Realistic_v2_fp16 [abcd]", None, "tile_resample"),
         ("controlnetxlCNXL_sdxlDepth [1234]", "None", "depth_midas"),
+        # Its map is a depth map, as in the panel and on Forge.
+        ("control_sd15_inpaint_depth_hand_fp16 [09456e54]", "None", "depth_midas"),
+        ("control_sd15_inpaint_depth_hand_fp16 [09456e54]", None, "depth_midas"),
         # As before.
         ("control_v11p_sd15_openpose [cab727d4]", "None", "openpose_full"),
         ("control_v11p_sd15_inpaint [ebff9138]", None, "inpaint_global_harmonious"),
         ("OpenPoseXL2 [9a0c1e]", "dw_openpose_full", "dw_openpose_full"),
-        ("controlnet_union_sdxl [5678]", "None", None),
+        # The panel's and the Forges' default, as for an X/Y/Z model axis.
+        ("controlnet_union_sdxl [5678]", "None", "inpaint_global_harmonious"),
     ],
 )
 def test_standard_backend_picks_the_preprocessor_in_any_case(
@@ -297,6 +301,32 @@ def test_script_control_is_allowed_only_during_the_pass(monkeypatch, saved, fail
     assert data == {"another option": 1, **saved}
 
 
+def test_settings_saved_during_the_pass_keep_the_users_script_control(monkeypatch):
+    # config.json kept the option on for good.
+    class Options:
+        def __init__(self):
+            self.data, self.saved = {_ALLOW: False}, []
+
+        def save(self, _filename):
+            self.saved.append(dict(self.data))
+
+    restore, modules = _load_restore(monkeypatch)
+    modules.shared.opts = opts = Options()
+    with restore.cn_allow_script_control():
+        with restore.cn_allow_script_control():
+            opts.save("config.json")
+        opts.save("config.json")
+        assert opts.data == {_ALLOW: True}
+    opts.save("config.json")
+    assert opts.saved == [{_ALLOW: False}] * 3
+    assert "save" not in vars(opts)
+    # Switched off in the page during the pass: it stays so.
+    opts.data[_ALLOW] = True
+    with restore.cn_allow_script_control():
+        opts.data[_ALLOW] = False
+    assert opts.data == {_ALLOW: False}
+
+
 # "Run ADetailer on an image" and its folder batch start the pass from a p
 # without a script runner, and AUTOMATIC1111 runs no script on such a pass.
 _OPENPOSE = "control_v11p_sd15_openpose [cab727d4]"
@@ -313,7 +343,8 @@ class _Script:
 
 def _update_cn_script(p, units, unit_count=3):
     """What sd-webui-controlnet's update_cn_script_in_processing does: nothing
-    without its script, else its units, filled up to the number in Settings."""
+    without its script, else its units, filled up to the number in Settings,
+    and the places of the scripts after it moved along."""
     runner = p.scripts
     args = list(p.script_args_value)
     script = next(
@@ -322,12 +353,17 @@ def _update_cn_script(p, units, unit_count=3):
     )
     if script is not None and len(args) >= script.args_from:
         units = units + ["off"] * (unit_count - len(units))
+        moved = script.args_from + len(units) - script.args_to
         args[script.args_from : script.args_to] = units
-        script.args_to = script.args_from + len(units)
+        script.args_to += moved
+        listed = runner.alwayson_scripts
+        for after in listed[listed.index(script) + 1 :]:
+            after.args_from += moved
+            after.args_to += moved
     p.script_args = args
 
 
-def _run_on_image(monkeypatch, scripts_img2img, unit_count=3, **tab):
+def _run_on_image(monkeypatch, scripts_img2img, unit_count=3, only_selected=True, **tab):
     """The ControlNet backend and get_i2i_p as in Run ADetailer on an image."""
     from collections.abc import Sequence
     from copy import copy
@@ -368,7 +404,8 @@ def _run_on_image(monkeypatch, scripts_img2img, unit_count=3, **tab):
             "disable_controlnet_units", "script_filter", "script_args_copy",
             "update_controlnet_args",
         },
-        controlnet_type="standard", opts=SimpleNamespace(data={}),
+        controlnet_type="standard",
+        opts=SimpleNamespace(data={"ad_only_selected_scripts": only_selected}),
         copy=copy, Sequence=Sequence, Any=Any, Path=Path,
         SCRIPT_DEFAULT=SCRIPT_DEFAULT, BUILTIN_SCRIPT=BUILTIN_SCRIPT,
     )
@@ -481,6 +518,75 @@ def test_run_on_an_image_falls_back_to_the_other_tabs_controlnet_script(
     assert pass_p.scripts.alwayson_scripts == other.alwayson_scripts[:1]
     assert pass_p.script_args[4]["model"] == _OPENPOSE
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("unit_count", [1, 3, 5])
+def test_a_pass_keeps_the_places_of_the_generations_scripts(monkeypatch, unit_count, fails):
+    # The number of units changed in Settings without Reload UI: ControlNet
+    # moved the places of the scripts, which are the main generation's too.
+    # Its next pictures lost units, or read other scripts' values as units.
+    from tests.test_pipeline import _txt2img_p
+
+    listed = [_Script("Seed", 0, 1), _Script("ControlNet", 1, 4), _Script("Other", 4, 5)]
+    runner = SimpleNamespace(alwayson_scripts=listed, callback_map={})
+    units = [{"module": f"unit {n}", "enabled": True} for n in (1, 2, 3)]
+    p = _txt2img_p(scripts=runner, script_args=["seed", *units, "other"])
+    places = [(0, 1), (1, 4), (4, 5)]
+    i2i = _run_on_image(monkeypatch, _main_runner(), unit_count, only_selected=False)
+    if fails:
+        update = _update_cn_script
+
+        def failing(*args):
+            update(*args)
+            raise RuntimeError
+
+        monkeypatch.setitem(globals(), "_update_cn_script", failing)
+        with pytest.raises(RuntimeError):
+            i2i(_OPENPOSE, p)
+        assert [(s.args_from, s.args_to) for s in listed] == places
+        return
+
+    for _ in range(2):
+        pass_p = i2i(_OPENPOSE, p)
+        assert [(s.args_from, s.args_to) for s in listed] == places
+        # In the pass every script finds its own values there.
+        seed, controlnet, other = (pass_p.script_args[a:b] for a, b in places)
+        assert (seed, other) == (["seed"], ["other"])
+        assert controlnet[0]["model"] == _OPENPOSE
+        assert len(controlnet) == 3
+        assert not any(u != "off" and u["enabled"] for u in controlnet[1:])
+    assert p.script_args == ["seed", *units, "other"]
+    assert all(unit["enabled"] for unit in units)
+
+
+@pytest.mark.parametrize("model", ["None", _OPENPOSE, "Passthrough"])
+def test_an_api_unit_without_a_preprocessor_is_off_in_the_pass(monkeypatch, model):
+    # "module" is optional in a request: a unit with a ready-made map leaves it
+    # out, and the pass ran it with the map of the whole picture on the crop.
+    from tests.test_pipeline import _txt2img_p
+
+    listed = [_Script("Seed", 0, 1), _Script("ControlNet", 1, 4), _Script("Other", 4, 5)]
+    runner = SimpleNamespace(alwayson_scripts=listed, callback_map={})
+    unit = {"image": "a pose", "model": _OPENPOSE}
+    other = {"image": "not a unit"}
+    p = _txt2img_p(scripts=runner, script_args=["seed", unit, dict(unit), None, other])
+
+    pass_p = _run_on_image(monkeypatch, _main_runner(), only_selected=False)(model, p)
+
+    units = pass_p.script_args[1:4]
+    if model == "None":
+        off = {**unit, "enabled": False}
+        assert units == [off, off, None]
+    elif model == "Passthrough":
+        assert units == [unit, unit, None]
+    else:
+        assert units[0]["enabled"] is True
+        assert unit not in units
+    # The other scripts' values and the main generation's units stay.
+    assert pass_p.script_args[0] == "seed"
+    assert pass_p.script_args[4] == other
+    assert unit == {"image": "a pose", "model": _OPENPOSE}
 
 
 def test_a_generation_keeps_its_own_script_runner_for_controlnet(monkeypatch):

@@ -10,6 +10,8 @@ import pytest
 
 from adetailer.args import ALL_ARGS, BBOX_SORTBY, BBOX_SORTBY_MORE, ADetailerArgs
 from adetailer.subject_guide import (
+    append_to_prompt,
+    main_then_text,
     COMMENT_MARKS,
     FACE_DETECTORS,
     GUIDE_ATTRS,
@@ -132,6 +134,10 @@ def test_rows_beyond_the_fourth_are_not_read():
         (("alice", 0.8, "[PROMPT], smiling"), "[PROMPT], smiling, <lora:alice:0.8>"),
         (("alice", 1.25, "(woman:1.2), [CLASS=person]tall[/CLASS]"),
          "(woman:1.2), [CLASS=person]tall[/CLASS], <lora:alice:1.25>"),
+        # The weight of the last part of an AND stays at its end: the WebUI
+        # reads it only there.
+        (("alice", 1, "red :0.7 AND blue :0.5"), "red :0.7 AND blue, <lora:alice:1> :0.5"),
+        (("alice", 1, "woman:0.7"), "woman:0.7, <lora:alice:1>"),
     ],
 )
 def test_one_subject_part(row, part):
@@ -204,10 +210,10 @@ def test_the_words_keep_the_other_tokens_and_their_letter_case():
 
 
 def test_the_parts_of_the_prompt_split_as_the_detailer_pass_splits_them():
-    # scripts/!adetailer.py: re.split(r"\s*\[SEP\]\s*", ad_prompt), and a part
+    # scripts/!adetailer.py: re.split(r"\s*\[SEP\]\s*", text), and a part
     # that is exactly [SKIP] skips the region.
     source = (_ROOT / "scripts" / "!adetailer.py").read_text(encoding="utf-8")
-    assert 're.split(r"\\s*\\[SEP\\]\\s*", ad_prompt)' in source
+    assert 're.split(r"\\s*\\[SEP\\]\\s*", text)' in source
     assert 're.match(r"^\\s*\\[SKIP\\]\\s*$", prompts[n])' in source
     rows = [("alice", 0.8, "woman [SEP] x"), EMPTY, ("bob", 2, "[SKIP] man"), OLD_MAN]
     prompt, count = build_prompt(rows)
@@ -1757,3 +1763,42 @@ def test_the_same_choices_give_the_same_answer_twice():
     # Changing an answer does not change the next one.
     first.tabs[0]["ad_prompt"] = "changed"
     assert guide(MODE_PERSON_FACE).tabs[0]["ad_prompt"] == TWO
+
+
+_AND_MAIN = "a girl:0.7 AND red hair:0.5"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (", sharp [CLASS=hand] five[/CLASS]", "red hair, sharp [CLASS=hand] five[/CLASS]:0.5"),
+        # A block with an AND or a weight of its own is only for its class: the
+        # weight went into it, and the other regions lost it.
+        (" [CLASS=hand]AND five:0.4[/CLASS]", "red hair:0.5 [CLASS=hand]AND five:0.4[/CLASS]"),
+        (
+            ", sharp [CLASS=hand]AND five:0.4[/CLASS]",
+            "red hair, sharp:0.5 [CLASS=hand]AND five:0.4[/CLASS]",
+        ),
+        (
+            ", sharp [CLASS=hand], five:0.3[/CLASS]",
+            "red hair, sharp:0.5 [CLASS=hand], five:0.3[/CLASS]",
+        ),
+        (" AND [CLASS=hand]five[/CLASS]:0.4", "red hair:0.5 AND [CLASS=hand]five[/CLASS]:0.4"),
+    ],
+)
+def test_the_weight_of_an_and_part_stays_out_of_a_class_block(text, expected):
+    assert main_then_text(_AND_MAIN, text) == "a girl:0.7 AND " + expected
+    added = append_to_prompt(_AND_MAIN, text.lstrip(", "))
+    assert added == "a girl:0.7 AND " + expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # The main prompt is inside the block: its weight too.
+        ("[/CLASS]", "red hair:0.5[/CLASS]"),
+        (", foo[/CLASS], bar", "red hair, foo:0.5[/CLASS], bar"),
+    ],
+)
+def test_the_weight_of_a_main_prompt_in_a_class_block_stays_in_it(text, expected):
+    assert main_then_text(_AND_MAIN, text) == "a girl:0.7 AND " + expected

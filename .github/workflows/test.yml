@@ -41,7 +41,7 @@ jobs:
 
   test:
     name: Test on python ${{ matrix.python-version }}
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:

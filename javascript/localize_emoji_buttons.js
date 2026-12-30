@@ -63,8 +63,10 @@
     // The LoRA menus of the subject guide take typed text, and Gradio sends
     // the server what such a menu's input shows as soon as the user touches
     // it: a translated "None" would come back as the name of a LoRA and end
-    // up in a <lora:...> tag. Their value is never rewritten.
-    const FREE_TEXT_SEL = '[id*="ad_subject_guide_lora"]';
+    // up in a <lora:...> tag. So does the "Gradio Theme" menu of Forge Neo's
+    // Settings, which saved a translated "Default". Their value is never
+    // rewritten.
+    const FREE_TEXT_SEL = '[id*="ad_subject_guide_lora"], [id="setting_gradio_theme"]';
 
     function takesTypedText(inp) {
         return !!(inp.closest && inp.closest(FREE_TEXT_SEL));

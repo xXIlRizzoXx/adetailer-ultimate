@@ -132,6 +132,7 @@ class _Host:
         )
         self.runner = _Runner(_Draws(values or {}, self))
         host_opts = SimpleNamespace(data={"ad_verbose_log": False, **(data or {})})
+        self.opts = host_opts
         mask = Image.new("L", (8, 8), 255)
 
         def detect(*_args, **kwargs):
@@ -541,6 +542,41 @@ def test_the_next_batch_of_a_job_starts_without_the_values_of_the_batch_before()
     assert second[_RESOLVED] == "red eyes [SEP] grey eyes"
 
 
+class _HostWithLoras(_Host):
+    """A WebUI whose passes write the "Lora hashes" of the LoRAs in their
+    prompt, as ExtraNetworkLora.activate() does: only when there is one."""
+
+    def process_images(self, p2):
+        names = re.findall(r"<lora:(\w+)", p2.prompt)
+        if names:
+            p2.extra_generation_params["Lora hashes"] = ", ".join(
+                f"{name}: abc123" for name in names
+            )
+        return super().process_images(p2)
+
+
+@pytest.mark.parametrize("main", [None, "style: aaa111"])
+def test_the_next_batch_of_a_job_starts_without_the_lora_hashes_of_the_batch_before(main):
+    # The "before highres fix" copies of the second batch listed the LoRA of
+    # the ADetailer prompt, used only on the first batch's image.
+    job = _HostWithLoras([_tab(ad_prompt="face <lora:detail:1>")])
+    if main:
+        job.p.extra_generation_params["Lora hashes"] = main
+    own = job.start()
+
+    _host_before_process_batch(job, 0)
+    assert job.p.extra_generation_params == own
+    first = job.image_parameters()
+    _host_before_process_batch(job, 1)
+    held = dict(job.p.extra_generation_params)
+    second = job.image_parameters()
+
+    assert held == own
+    # Each image is still saved with those of its own passes.
+    hashes = f"{main}, detail: abc123" if main else "detail: abc123"
+    assert first["Lora hashes"] == second["Lora hashes"] == hashes
+
+
 def test_the_batch_hook_takes_any_arguments_and_any_p():
     # Called by the WebUI for every script, also for a pass of ADetailer's
     # own and for a p without parameters: never an error.
@@ -681,6 +717,38 @@ def test_sequential_classes_save_the_prompts_of_every_class_or_of_none(cancel_at
     else:
         assert job.region == 4  # the first class was inpainted
         assert params == own
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+@pytest.mark.parametrize("cancel", ["interrupted", "skipped"])
+@pytest.mark.parametrize("done", [True, False])
+def test_a_cancelled_pass_saves_none_of_its_lora_hashes(sequential, cancel, done):
+    # Skip or Interrupt throws the whole pass of the tab away, with the
+    # regions (and the classes) already done: the image listed their LoRA.
+    # The tab before it is kept, with its own.
+    tab = _tab(ad_prompt="hand <lora:detail:1>")
+    if sequential:
+        tab.update(ad_model_classes="face,hand", ad_classes_sequential=True)
+    job = _HostWithLoras([_tab(ad_prompt="face <lora:eyes:1>"), tab])
+    job.p.extra_generation_params["Lora hashes"] = "style: aaa111"
+    job.start()
+    last = 5 if sequential else 3  # after the two regions of the 1st tab
+
+    def stop():
+        if job.region == last and not done:
+            setattr(job.state, cancel, True)
+
+    job.on_pass = stop
+    params = job.image_parameters()
+
+    assert job.region == last + 1
+    hashes = "style: aaa111, eyes: abc123"
+    assert params["Lora hashes"] == (f"{hashes}, detail: abc123" if done else hashes)
+    # And the next image starts from the host's own again.
+    setattr(job.state, cancel, False)
+    job.classes = []
+    job.tabs[1].update(ad_model="None")
+    assert job.image_parameters()["Lora hashes"] == "style: aaa111"
 
 
 def test_run_adetailer_on_an_image_records_no_resolved_prompt():

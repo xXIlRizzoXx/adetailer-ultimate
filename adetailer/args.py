@@ -15,6 +15,7 @@ try:
         PositiveInt,
         confloat,
         conint,
+        root_validator,
         validator,
     )
 except ImportError:
@@ -26,6 +27,7 @@ except ImportError:
         PositiveInt,
         confloat,
         conint,
+        root_validator,
         validator,
     )
 
@@ -122,6 +124,15 @@ class ADetailerArgs(BaseModel, extra=Extra.forbid):
         "fill", "original", "latent noise", "latent nothing"
     ] = "original"
     is_api: bool = True
+
+    @root_validator(pre=True)
+    def old_names(cls, values: dict[str, Any]):  # noqa: N805
+        "API requests written for the original ADetailer up to v24.9.0."
+        if "ad_mask_k_largest" in values:
+            values = dict(values)
+            old = values.pop("ad_mask_k_largest")
+            values.setdefault("ad_mask_k", old)
+        return values
 
     @validator("is_api", pre=True)
     def is_api_validator(cls, v: Any):  # noqa: N805

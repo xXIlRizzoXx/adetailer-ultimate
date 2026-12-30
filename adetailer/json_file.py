@@ -43,8 +43,10 @@ def read_json_object(path: Path) -> tuple[dict[str, Any] | None, bool]:
 def set_aside(path: Path) -> Path | None:
     """Rename a damaged file so the next save cannot overwrite it.
 
+    Of a symbolic link, the file it points to: the link stays for the new one.
     Returns the new path, or None if the file could not be renamed.
     """
+    path = Path(os.path.realpath(path))
     stamp = time.strftime("%Y%m%d-%H%M%S")
     for n in range(1, 1000):
         tail = "" if n == 1 else f"-{n}"
