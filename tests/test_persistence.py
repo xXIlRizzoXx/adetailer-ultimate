@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
@@ -130,6 +131,94 @@ def test_state_that_cannot_be_read_right_now_is_not_replaced(
     assert not list(state_file.parent.glob("user_state.unreadable-*"))
 
 
+@pytest.fixture
+def busy_file(state_file, monkeypatch):
+    """The state file, held by another program for the next `reads` reads."""
+    monkeypatch.setattr(persistence, "_READ_WAIT", 0, raising=False)
+    monkeypatch.setattr(persistence, "_NOT_RESTORED", set(), raising=False)
+    persistence.save_tab_state("txt2img", 0, {"ad_prompt": "face"})
+    persistence.save_tab_state("txt2img", 1, {"ad_prompt": "hands"})
+    left = [0]
+    read = type(state_file).read_bytes
+
+    def busy(self):
+        if left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "used by another program")
+        return read(self)
+
+    monkeypatch.setattr(type(state_file), "read_bytes", busy)
+    return lambda reads: left.__setitem__(0, reads)
+
+
+def test_a_state_file_busy_for_a_moment_at_startup_is_still_read(busy_file, capsys):
+    busy_file(2)
+    assert persistence.load_state() == {
+        "0": {"ad_prompt": "face"}, "1": {"ad_prompt": "hands"},
+    }
+    assert "could not be read" not in capsys.readouterr().err
+
+
+def test_a_state_file_busy_at_startup_is_kept_before_the_defaults_replace_it(
+    state_file, busy_file, capsys
+):
+    # The tabs started with the defaults without a word, and the first Generate
+    # wrote them over the remembered settings of every tab.
+    original = state_file.read_bytes()
+    busy_file(1000)
+    assert persistence.load_state() == {}
+    console = capsys.readouterr().err
+    assert "user_state.json could not be read" in console
+    busy_file(0)
+
+    assert persistence.save_tab_state("txt2img", 0, {"ad_prompt": ""})
+    assert persistence.save_tab_state("txt2img", 1, {"ad_prompt": ""})
+
+    [kept] = state_file.parent.glob("user_state.unreadable-*.json")
+    assert kept.read_bytes() == original
+    assert persistence.load_state() == {"0": {"ad_prompt": ""}, "1": {"ad_prompt": ""}}
+
+
+def test_a_file_read_at_the_next_start_is_not_set_aside(state_file, busy_file):
+    # Busy at the first start, read by a Reload UI: the tabs show what it holds.
+    busy_file(1000)
+    persistence.load_state("txt2img")
+    busy_file(0)
+    persistence.new_page()
+    persistence.load_state("txt2img")
+
+    persistence.save_tab_state("txt2img", 0, {"ad_prompt": "new"})
+    assert not list(state_file.parent.glob("user_state.unreadable-*"))
+
+
+def test_a_file_read_again_for_the_api_is_still_kept_aside(state_file, busy_file):
+    # AUTOMATIC1111 with --api runs ui() once more after the page is built: the
+    # page still showed the defaults, and Generate wrote them over the file.
+    original = state_file.read_bytes()
+    persistence.new_page()
+    busy_file(1000)
+    persistence.load_state("txt2img")
+    busy_file(0)
+    persistence.load_state("txt2img")
+
+    persistence.save_tab_state("txt2img", 0, {"ad_prompt": ""})
+    [kept] = state_file.parent.glob("user_state.unreadable-*.json")
+    assert kept.read_bytes() == original
+
+
+def test_only_the_side_that_was_not_restored_keeps_the_old_file(state_file, busy_file):
+    busy_file(1000)
+    persistence.load_state("img2img")
+    busy_file(0)
+    persistence.load_state("txt2img")
+
+    persistence.save_tab_state("txt2img", 0, {"ad_prompt": "new"})
+    assert not list(state_file.parent.glob("user_state.unreadable-*"))
+    persistence.save_tab_state("img2img", 0, {"ad_prompt": ""})
+    [kept] = state_file.parent.glob("user_state.unreadable-*.json")
+    assert b"new" in kept.read_bytes()
+
+
 def test_state_is_on_disk_before_it_replaces_the_old_one(state_file, monkeypatch):
     # Every Generate click rewrites this file. Closing it does not put it on
     # disk: after a power cut every remembered setting could be gone.
@@ -154,6 +243,20 @@ def test_state_is_on_disk_before_it_replaces_the_old_one(state_file, monkeypatch
         ("replace", str(tmp), str(state_file)),
     ]
     assert persistence.load_state() == {"0": {"ad_prompt": "face"}}
+
+
+def test_a_state_file_that_is_a_symbolic_link_stays_one(state_file, tmp_path):
+    shared = tmp_path / "shared.json"
+    shared.write_text('{"txt2img:1": {"ad_prompt": "hands"}}', encoding="utf-8")
+    try:
+        state_file.symlink_to(shared)
+    except OSError:
+        pytest.skip("symbolic links are not allowed here")
+
+    assert persistence.save_tab_state("txt2img", 0, {"ad_prompt": "face"})
+
+    assert state_file.is_symlink()
+    assert sorted(json.loads(shared.read_text(encoding="utf-8"))) == ["txt2img:0", "txt2img:1"]
 
 
 def test_state_saves_where_the_file_system_cannot_sync(state_file, monkeypatch):

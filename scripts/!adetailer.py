@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import platform
 import re
 import sys
@@ -60,8 +61,10 @@ from aaaaaa.traceback import rich_traceback
 from aaaaaa.ui import (
     ENABLE_AT_STARTUP_CHOICES,
     WebuiInfo,
+    _same_model,
     adui,
     apply_enable_at_startup,
+    on_cn_model_update,
     ordinal,
     split_sampler_name,
     suffix,
@@ -103,8 +106,11 @@ from adetailer.mask import (
     mask_preprocess,
     parse_indices,
     sort_bboxes,
+    visible_mask_blur,
 )
 from adetailer.opts import dynamic_denoise_strength, optimal_crop_size
+from adetailer.persistence import new_page
+from adetailer.subject_guide import append_to_prompt, keep_weight, main_then_text, weight_last
 from adetailer.ultralytics import warn_missing_ultralytics
 from controlnet_ext import (
     CNHijackRestore,
@@ -194,6 +200,11 @@ model_mapping = get_models(
 # of the same name.
 try:
     get_model_class_names.cache_clear()
+except Exception:  # noqa: BLE001
+    pass
+# And the ControlNet models, for one added since (AUTOMATIC1111).
+try:
+    get_cn_models(fresh=True)
 except Exception:  # noqa: BLE001
     pass
 
@@ -432,7 +443,157 @@ _INLINE_CLASS_RE = re.compile(
 )
 
 
-def _resolve_inline_class_prompt(text: str, cls: str | Sequence[str] | None) -> str:
+def _split_sep(text: str) -> list[str]:
+    """The [SEP] parts of a prompt. A class block with a [SEP] inside is
+    closed and opened again there, so each part keeps the class of its text."""
+    low = text.lower()
+    # As in _resolve_inline_class_prompt: no block, or far too many.
+    if "[sep]" in low and 0 < low.count("[class=") <= 100:
+        text = _INLINE_CLASS_RE.sub(
+            lambda m: m.group(0).replace(
+                "[SEP]", f"[/CLASS][SEP][CLASS={m.group(1)}]"
+            ),
+            text,
+        )
+    return re.split(r"\s*\[SEP\]\s*", text)
+
+
+def _unmatched(opened: str, closed: str) -> tuple[str, str]:
+    """The brackets of ``opened`` and of ``closed`` (":1.2))") that are left
+    once the last opened go with the first closed, which have the weight."""
+    ends = re.sub(r"[^)\]}]", "", closed)
+    pairs = min(len(opened), len(ends))
+    if not pairs:
+        return opened, closed
+    return opened[: len(opened) - pairs], ends[pairs:]
+
+
+def _drop_emptied_parts(text: str, append: str = "") -> str:
+    """Remove each part of an AND, or side of a BREAK, that a dropped class
+    block (marked "\x00") left without text of its own, with its weight and
+    one separator next to it: the WebUI reads it as a second, empty prompt.
+    A LoRA tag alone is no text: it goes to the end. Nor is the ``append``
+    text, added to the last part: it goes to the last one left. The marks go
+    too; the parts that were typed empty stay."""
+    loras: list[str] = []
+    moved = False
+
+    def words(text: str) -> str:
+        return re.sub(r"[\s,\x00-\x02]+", " ", _LORA_TAG_RE.sub("", text)).strip()
+
+    append = re.sub(r"(?:\s*,)*\s*\x00\s*(?:,\s*)*", ", ", _LORA_TAG_RE.sub("", append))
+    # What it adds to that part: the parts of its own come after it.
+    append = re.split(r"\bAND\b", append)[0]
+    append = re.sub(r"\s+", " ", append).strip(" ,")
+    added_words = words(re.sub(r"\s*:\s*[-+]?(?:\d+\.?|\d*\.\d+)\Z", "", append))
+
+    def without_append(part: str) -> tuple[str, bool]:
+        if added_words:
+            for comma in reversed([m.start() for m in re.finditer(",", part)]):
+                tail = words(part[comma:])
+                if tail == added_words:
+                    return part[:comma], True
+                if len(tail) > len(added_words):
+                    break
+        return part, False
+
+    def emptied(part: str) -> str:
+        # "" with a text of its own; "added" when it holds the append text.
+        if "\x00" not in part:
+            return ""
+        left, added = without_append(part)
+        left = _LORA_TAG_RE.sub("", re.sub(r"\x01[^\x02]*\x02", "", left))
+        left = re.sub(r"[\s,\x00]", "", left)
+        # "(:1.2)" and "()" are not text either.
+        left = re.sub(r"(?<=[(\[{])(?=[:)\]}])", "\x00", left)
+        if _drop_empty_tokens(left):
+            return ""
+        return "added" if added else "empty"
+
+    def group_edges(part: str) -> tuple[str, str] | None:
+        # A side emptied inside a group, "([CLASS=eyes]..[/CLASS] BREAK a:1.2)":
+        # what opens or closes the group, which the other sides still need.
+        nonlocal moved
+        if "\x00" not in part:
+            return None
+        body, added = without_append(part.rstrip())
+        body = _LORA_TAG_RE.sub("", body).rstrip().rstrip(",").rstrip()
+        opened, core, closed = re.match(
+            r"(?s)((?:\s*[(\[{])*)(.*?)((?:\s*:\s*[-+]?(?:\d+\.?|\d*\.\d+))?"
+            r"(?:\s*[)\]}])+)?\Z",
+            body,
+        ).groups("")
+        gone = emptied(core)
+        if not gone:
+            return None
+        # The groups that open and close in it go with it.
+        opened = re.sub(r"\s", "", opened)
+        opened, closed = _unmatched(opened, closed)
+        if not opened and not closed:
+            return None
+        moved = moved or added or gone == "added"
+        return opened, closed
+
+    def kept(text: str, word: str) -> str:
+        nonlocal moved
+        bits = re.split(rf"(\b{word}\b)", text)
+        out = None
+        opened = ""  # by a side that went
+        for k in range(0, len(bits), 2):
+            part, weight = bits[k], ""
+            if word == "AND":
+                # The weight of the whole part, not of its last BREAK side.
+                part, weight = re.match(
+                    r"(?s)(.*?)(\s*:\s*[-+]?(?:\d+\.?|\d*\.\d+)"
+                    r"(?:\s|<(?:lora|lyco):[^>]+>)*)?\Z",
+                    part,
+                ).groups("")
+                # As a whole first: the append text can hold a BREAK too.
+                if not emptied(part):
+                    part = kept(part, "BREAK")
+            if len(bits) == 1:
+                return part + weight
+            gone = emptied(part)
+            if gone:
+                moved = moved or gone == "added"
+                loras.extend(_LORA_TAG_RE.findall(part + weight))
+                if moved and word == "AND" and k + 2 < len(bits):
+                    # Before the parts of its own that the text brought.
+                    here = f"\x00{weight}" if out is None else out
+                    here = append_to_prompt(here, append, True).replace("\x00, ", "")
+                    out, moved = f"{here.rstrip()} ", False
+                continue
+            edges = group_edges(part) if word == "BREAK" else None
+            if edges and (edges[0] or opened or out):
+                loras.extend(_LORA_TAG_RE.findall(part))
+                # Groups in which nothing is left.
+                open_before, closed = _unmatched(opened, edges[1])
+                opened = open_before + edges[0]
+                if closed and out is not None:
+                    out = f"{out.rstrip()}{closed} "
+                continue
+            if opened:
+                space = " " if out is not None else ""
+                part, opened = f"{space}{opened}{part.lstrip()}", ""
+            part += weight
+            if moved and word == "AND" and k + 2 < len(bits):
+                # Out of a BREAK side that went: here too.
+                part, moved = append_to_prompt(part, append, True) + " ", False
+            out = part if out is None else out + bits[k - 1] + part
+        return "\x00" if out is None else out
+
+    if "\x00" not in text:
+        return text
+    was_and = re.search(r"\bAND\b", text) is not None
+    text = kept(text, "AND").replace("\x00", "")
+    if moved:
+        text = append_to_prompt(text, append, was_and)
+    return " ".join([text, *loras])
+
+
+def _resolve_inline_class_prompt(
+    text: str, cls: str | Sequence[str] | None, append: str = "", brought: bool = False
+) -> str:
     """Resolve inline ``[CLASS=name]...[/CLASS]`` blocks for a region of class
     ``cls``.
 
@@ -444,7 +605,10 @@ def _resolve_inline_class_prompt(text: str, cls: str | Sequence[str] | None) -> 
     kept — we can't filter. ``cls`` may also be a list of classes (a merged
     region holding several): a block for any of them is kept. A prompt with no
     ``[CLASS=`` tag is returned unchanged (fast path), so the feature is inert
-    unless the user opts in by typing the tags.
+    unless the user opts in by typing the tags. ``append`` is the text of the
+    append box, with the LoRA trigger words, already at the end of ``text``
+    (see _drop_emptied_parts). ``brought``: a [PROMPT=words] token brought a
+    single part of an AND, with its weight, and ``text`` can have no AND.
     """
     if not text:
         return text
@@ -464,11 +628,25 @@ def _resolve_inline_class_prompt(text: str, cls: str | Sequence[str] | None) -> 
 
     def _sub(m: "re.Match[str]") -> str:
         names = {n.strip().casefold() for n in m.group(1).split(",") if n.strip()}
-        return m.group(2) if (not wanted or names & wanted) else ""
+        # An empty block too: its [PROMPT=words] can have matched nothing.
+        kept = (not wanted or names & wanted) and m.group(2).strip(" ,\t\r\n")
+        if not kept:
+            return "\x00"
+        # A weight that ends it stays the last thing of its part.
+        return keep_weight(m.group(2)) if has_and else m.group(2)
 
+    has_and = brought or bool(re.search(r"\bAND\b", text))
+    if has_and:
+        # Nor does the one before a block, removed or not, become text.
+        *before, end = re.split(r"(?i)\[CLASS=", text)
+        text = "[CLASS=".join([*map(keep_weight, before), end])
     out = _INLINE_CLASS_RE.sub(_sub, text)
     # Strip any orphan / malformed CLASS tags so they never leak into the prompt.
     out = re.sub(r"\[/?CLASS(=[^\]]*)?\]", "", out, flags=re.IGNORECASE)
+    # And the parts of an AND or BREAK that only a removed block filled.
+    out = _drop_emptied_parts(out, _INLINE_CLASS_RE.sub(_sub, append))
+    if has_and:
+        out = "".join(map(weight_last, re.split(r"(\bAND\b)", out)))
     # Tidy separators left behind by removed blocks.
     out = re.sub(r"\s{2,}", " ", out)
     out = re.sub(r"(,\s*){2,}", ", ", out)
@@ -509,8 +687,8 @@ def _should_skip_for_hires_only(p, args) -> bool:
     return not bool(getattr(p, "enable_hr", False))
 
 
-def _append_lora_triggers(prompt: str, triggers: list[str]) -> str:
-    """Append `triggers` as a comma-separated tail to `prompt`, skipping any
+def _missing_triggers(prompt: str, triggers: list[str]) -> list[str]:
+    """The `triggers` that _append_lora_triggers adds: not a
     phrase that already appears in the prompt body as whole words, ignoring
     case ("ink" is not in "pink"), or that another LoRA has just added.
 
@@ -521,8 +699,6 @@ def _append_lora_triggers(prompt: str, triggers: list[str]) -> str:
     `<lora:...>` and `<lyco:...>` tags from the haystack before comparing,
     while leaving them intact in the returned prompt.
     """
-    if not triggers:
-        return prompt
     # Compute the dedup haystack from the prompt with all LoRA/LyCORIS tags
     # removed; the tags stay in the returned prompt because we only modify
     # `haystack` for the membership check.
@@ -535,11 +711,19 @@ def _append_lora_triggers(prompt: str, triggers: list[str]) -> str:
         if low not in seen and not there:
             to_add.append(t)
         seen.add(low)
+    return to_add
+
+
+def _append_lora_triggers(
+    prompt: str, triggers: list[str], weighted: bool = False
+) -> str:
+    """Append `triggers` as a comma-separated tail to `prompt`, less the ones
+    it holds already (see _missing_triggers). ``weighted``: see
+    append_to_prompt."""
+    to_add = _missing_triggers(prompt, triggers)
     if not to_add:
         return prompt
-    base = (prompt or "").rstrip().rstrip(",").rstrip()
-    tail = ", ".join(to_add)
-    return f"{base}, {tail}" if base else tail
+    return append_to_prompt(prompt or "", ", ".join(to_add), weighted)
 
 
 def _strip_lora_tags(prompt: str) -> str:
@@ -620,8 +804,9 @@ def _filter_main_prompt(prompt: str, spec: str) -> str:
     (":1.2") are not searched. When there is a plain word the main
     prompt's LoRA tags never come along; with only "-" words they all
     stay. No word at all brings the whole prompt, like [PROMPT]. The parts
-    come as they were, weights included, joined by the AND or BREAK that
-    was between them, else by ", " (a new line too); "" when no part
+    come as they were, weights included (that of a part of an AND too,
+    while a piece of it is left), joined by the AND or BREAK that was
+    between them, else by ", " (a new line too); "" when no part
     matches.
     """
     # The LoRA tags of _LORA_TAG_RE and the hypernetwork ones.
@@ -642,11 +827,30 @@ def _filter_main_prompt(prompt: str, spec: str) -> str:
             )
     if not keep and not drop:
         return prompt
-    out, gap = [], []
-    for piece, seps in _split_prompt_pieces(prompt, with_seps=True):
+    # In a prompt with AND the weight of each part (":0.7") is written after
+    # its last piece: a part that loses that piece keeps the weight.
+    has_and = re.search(r"\bAND\b", prompt) is not None
+    pieces = _split_prompt_pieces(prompt, with_seps=True)
+    out, gap, size = [], [], 0
+    for k, (piece, seps) in enumerate(pieces):
         gap += seps
+        if "AND" in seps:
+            size = len(out)  # where this part of the AND starts
         text = norm(tags.sub(" ", piece))
         named = any(w.search(text) for w in drop)
+        if has_and and (k + 1 == len(pieces) or "AND" in pieces[k + 1][1]):
+            gone = named or (keep and not any(w.search(text) for w in keep))
+            weight = re.search(
+                r"\s*:\s*[-+]?(?:\d+\.?|\d*\.\d+)\s*\Z", tags.sub("", piece)
+            )
+            if gone and weight:
+                loras = [] if keep else tags.findall(piece)
+                if loras:
+                    # They stay, before the weight.
+                    piece = " ".join(loras) + weight.group().rstrip()
+                    named = False
+                elif len(out) > size:
+                    out[-1] += weight.group().rstrip()
         if keep:
             if named or not any(w.search(text) for w in keep):
                 continue
@@ -665,7 +869,37 @@ def _filter_main_prompt(prompt: str, spec: str) -> str:
                 )
             out.append(piece)
             gap = []
-    return "".join(out)
+    # A part of the AND, or a side of a BREAK, that has only LoRA tags left would
+    # be an empty prompt, with its weight: the tags go to the one next to it.
+    weight = r"\s*:\s*[-+]?(?:\d+\.?|\d*\.\d+)\s*"
+
+    def joined(text: str, word: str) -> str:
+        parts = re.split(rf"\s+{word}\s+", text)
+        if not parts[1:]:
+            return text
+        kept, waiting = [], []
+        for part in parts:
+            if re.fullmatch(rf"[\s,]*(?:{weight})?", tags.sub("", part)):
+                waiting += tags.findall(part)
+                continue
+            kept.append(" ".join([*waiting, part]) if not kept else part)
+            if kept[1:] and waiting:
+                kept[-2] = " ".join([kept[-2], *waiting])
+            waiting = []
+        if waiting:
+            kept[-1:] = [" ".join([*kept[-1:], *waiting])]
+        return f" {word} ".join(kept)
+
+    def sides(part: str) -> str:
+        # The weight is that of the whole part, not of its last side.
+        end = re.search(rf"{weight}\Z", part) if has_and else None
+        end = end.group() if end else ""
+        return joined(part[: len(part) - len(end)], "BREAK") + end
+
+    text = "".join(out)
+    if not has_and:
+        return sides(text)
+    return " AND ".join(map(sides, joined(text, "AND").split(" AND ")))
 
 
 def _drop_empty_tokens(text: str) -> str:
@@ -674,7 +908,9 @@ def _drop_empty_tokens(text: str) -> str:
     "(:-1)", "(:1.2:1)", "[]" or "{}", nested ones too, and one comma, new
     line, BREAK or AND next to it (the one before it only when another one,
     the end, or the end of a group or weight comes after it; between two,
-    an AND stays before a BREAK). The rest of the text stays as it is."""
+    an AND stays before a BREAK). A part of an AND that held nothing else
+    (a LoRA tag is no text) takes its weight along, also in a [CLASS] block.
+    The rest of the text stays as it is."""
     sep = r"(?:\s*(?:,|\n|\bBREAK\b|\bAND\b)\s*)"
     before = None
     while before != text:
@@ -686,6 +922,25 @@ def _drop_empty_tokens(text: str) -> str:
         text = re.sub(r"\(\s*\x00\s*(?::\s*[-+]?[\d.]*\s*)+\)", "\x00", text)
         text = re.sub(r"\{\s*\x00\s*\}", "\x00", text)
 
+    def lone(m: re.Match) -> str:
+        start, tags_before, weight, tags_after = m.groups()
+        tags = " ".join(_LORA_TAG_RE.findall(tags_before + tags_after))
+        if not tags and weight is None:
+            return m.group()
+        # The tag stays with the text on the other side of the AND.
+        if start.upper() == "AND":
+            return f" {tags} " if tags else f"{start} \x00 "
+        return f"{start}{tags}\x00 " if tags else f"{start}\x00 "
+
+    text = re.sub(
+        r"(\A|\bAND\b|\[CLASS=[^\]]*\])((?:[\s,]|<(?:lora|lyco):[^>]+>)*)\x00[\s,]*"
+        r"(:\s*[-+]?(?:\d+\.?|\d*\.\d+))?((?:[\s,]|<(?:lora|lyco):[^>]+>)*)"
+        r"(?=\Z|\bAND\b|\[/CLASS\])",
+        lone,
+        text,
+        flags=re.IGNORECASE,
+    )
+
     def one_sep(m: re.Match) -> str:
         # Between two separators: AND before BREAK, as in _filter_main_prompt,
         # else the one after it.
@@ -696,12 +951,23 @@ def _drop_empty_tokens(text: str) -> str:
         return m.group(2)
 
     text = re.sub(rf"({sep})\x00({sep})", one_sep, text)
+    # The first thing in a block, as at the start of the prompt.
+    text = re.sub(r"(?i)(\[CLASS=[^\]]*\])\s*\x00", "\\1\x00", text)
     # The separator before it goes also at the end of a group or weight.
     return re.sub(
-        rf"^\s*\x00(?:{sep}|\s*)|{sep}\x00(?=\s*(?:$|[)\]}}:|])|{sep})|\x00{sep}|\s*\x00",
+        rf"^\s*\x00(?:{sep}|\s*)|{sep}\x00(?=\s*(?:$|[)\]}}:|]|\[/CLASS\])|{sep})|\x00{sep}|\s*\x00",
         "",
         text,
     )
+
+
+def _sr_around_tokens(text: str, pairs) -> str:
+    """`text` with the X/Y/Z Prompt S/R `pairs` applied around its [PROMPT] and
+    [PROMPT=words] tokens, not to their words."""
+    bits = re.split(r"(\[PROMPT(?:=[^\]]*)?\])", text)
+    for pair in pairs:
+        bits[0::2] = [bit.replace(pair.s, pair.r) for bit in bits[0::2]]
+    return "".join(bits)
 
 
 def _empty_prompt_note(ad_prompt: str, prompts: list[str], n: int) -> str:
@@ -1200,6 +1466,25 @@ def _with_prompts_saved_in_image(text: str, prompt: str, negative: str) -> str:
     return f"{prompt}{negative_text}\n{params}".strip()
 
 
+def _with_network_hashes(text: str, params: dict) -> str:
+    """The parameters the WebUI put on the result of "Run ADetailer on an
+    image", those of the last region's pass, with the "Lora hashes" and "TI
+    hashes" of every region (``params``), as an image of a generation has."""
+    head, line = text.rpartition("\n")[::2]
+    for key in ("Lora hashes", "TI hashes"):
+        value = params.get(key)
+        if not value or not isinstance(value, str):
+            continue
+        entry = f"{key}: {json.dumps(value, ensure_ascii=False)}"
+        found = re.search(rf'(?:(?<=, )|\A){key}: ("(?:\\.|[^\\"])*"|[^,]*)', line)
+        if found:
+            line = line[: found.start()] + entry + line[found.end() :]
+        elif line:
+            before, version, after = line.rpartition(", Version: ")
+            line = f"{before}, {entry}{version}{after}" if version else f"{line}, {entry}"
+    return f"{head}\n{line}" if head else line
+
+
 def _transparency_of(image):
     """Settings > ADetailer "Run ADetailer on an image and Skip img2img keep
     the transparency of the picture": the alpha channel of a picture with
@@ -1670,6 +1955,13 @@ def _is_lora_control(script) -> bool:
     return "sd_forge_lora_schedule" in path.parts
 
 
+def _is_pid(script) -> bool:
+    """Forge Neo's built-in "PiD Integrated", which replaces the finished
+    picture with its own, four times larger. Known by its folder, as above."""
+    path = Path(str(getattr(script, "filename", None) or ""))
+    return "sd_forge_pid" in path.parts
+
+
 def _lora_control_in_pass(p2) -> None:
     """Have LoRA Control read the region's prompt when the pass runs without
     it ("Run ADetailer on an image", a tab with a ControlNet model): it keeps
@@ -1768,13 +2060,20 @@ def _back_to_overlay_size(p, image, size: "tuple[int, int]"):
     that a tab with "Inpaint only masked" off returned at another size
     ("Use separate width/height") was covered by a corner of the original. On
     "Only masked" it scales the result, and cuts one of another shape. Back to
-    ``size``, the one the tab started from, in both cases. Every other result
-    keeps the size the tab gave it."""
-    if image.size == size or not is_img2img_inpaint(p):
+    ``size``, the one the tab started from, in both cases, and for a tile of
+    the SD upscale script, which joins its tiles by position. Every other
+    result keeps the size the tab gave it."""
+    if image.size == size:
+        return image
+    params = getattr(p, "extra_generation_params", None) or {}
+    # "SD upscale overlap", or "SD Upscale - Overlap" on Forge Neo: written by
+    # the script itself before its first tile.
+    if any(str(key).lower().startswith("sd upscale") for key in params):
+        return image.resize(size, Image.LANCZOS)
+    if not is_img2img_inpaint(p):
         return image
     # Soft Inpainting lays the original over it also with the option off. The
     # script writes this key when it is on in an inpaint job.
-    params = getattr(p, "extra_generation_params", None) or {}
     if not getattr(opts, "overlay_inpaint", True) and not params.get(
         "Soft inpainting enabled"
     ):
@@ -1812,6 +2111,20 @@ def _save_soft_inpaint_state(p) -> list:
     except Exception:  # noqa: BLE001 — a host without it: nothing to keep
         return []
     return saved
+
+
+def _soft_inpaints(p) -> bool:
+    """Whether the Soft Inpainting script is on in p: then the host does not
+    round the blurred mask, and a faint one still counts."""
+    try:
+        values = p.script_args
+        return any(
+            bool(values[script.args_from])
+            for script in p.scripts.alwayson_scripts
+            if Path(str(getattr(script, "filename", "") or "")).stem == "soft_inpainting"
+        )
+    except Exception:  # noqa: BLE001 — a host without it
+        return False
 
 
 def _restore_soft_inpaint_state(saved: list) -> None:
@@ -1869,6 +2182,23 @@ def _match_region_colors(before, after, mask, padding: int, blur: int):
         return after
     matched.info.update(after.info)
     return matched
+
+
+def _max_tabs() -> int:
+    """Settings > ADetailer "Max tabs": 4, the default, when unreadable (an
+    API request can save a null, and the panel was gone at the next start)."""
+    try:
+        return min(max(int(opts.data.get("ad_max_models", 4)), 1), 15)
+    except (TypeError, ValueError):
+        return 4
+
+
+_TABS_BUILT: list[int] = []  # by ui(): the setting counts at the next Reload UI
+
+
+def _tabs_in_panel() -> int:
+    """How many tabs the panel on the page has."""
+    return _TABS_BUILT[0] if _TABS_BUILT else _max_tabs()
 
 
 def _max_inpaint_side() -> int:
@@ -1962,6 +2292,256 @@ def _forge_other_model_pending() -> "bool | None":
         return not (data.forge_hash and data.forge_hash == str(params))
     except Exception:  # noqa: BLE001
         return True
+
+
+# Forge Neo: the VAE file that a job put into the loaded main model (the X/Y/Z
+# axis 'VAE ("state_dict" only)', or sd_vae in the override settings), with the
+# loading parameters of that model. The WebUI puts it there once, when the job
+# starts, and takes it out of the model loaded when the job ends: after a tab
+# with its own checkpoint or VAE the main model came back without it, and at the
+# end the main model's VAE went into the tab's, or failed to.
+_JOB_VAE: dict = {}
+
+
+def _job_vae_file() -> "str | None":
+    """The file of the VAE the running job put into the model, else None."""
+    try:
+        from modules import processing, sd_vae
+
+        if sd_vae.base_vae is None:
+            return None
+        return processing._overridden_modules[-1]
+    except Exception:  # noqa: BLE001 — not Forge Neo
+        return None
+
+
+def _note_job_vae() -> None:
+    """At the start of a job, with its main model loaded: see _JOB_VAE."""
+    file = _job_vae_file()
+    if file != _JOB_VAE.get("file"):
+        _JOB_VAE.clear()
+    # Not when run again between two passes, with a tab's model loaded.
+    if file and _forge_other_model_pending() is False:
+        _JOB_VAE.update(
+            file=file, params=str(modules.sd_models.model_data.forge_loading_parameters)
+        )
+
+
+def _job_vae_again(model) -> None:
+    """When the WebUI has loaded a model: the main one gets the job's VAE."""
+    if not _JOB_VAE or _job_vae_file() != _JOB_VAE["file"]:
+        return
+    try:
+        if str(modules.sd_models.model_data.forge_loading_parameters) != _JOB_VAE["params"]:
+            return
+        from backend.utils import load_torch_file
+        from modules import sd_vae
+
+        sd_vae._load_vae_dict(model, load_torch_file(_JOB_VAE["file"]))
+    except Exception as e:  # noqa: BLE001
+        print(
+            "[-] ADetailer: the VAE chosen for this job could not be put back into "
+            f"the main model ({type(e).__name__}).",
+            file=sys.stderr,
+        )
+
+
+def _main_model_for_next_batch(p) -> None:
+    """AUTOMATIC1111: before the scripts prepare the next pictures of a Batch
+    count, the main model again. The WebUI loads it only after them, and the
+    main ControlNet went on the model of the tab (or on the hires or refiner
+    one): the next pictures were made without it."""
+    if (
+        _forge_other_model_pending() is not None
+        or getattr(p, "iteration", 0) + 1 >= getattr(p, "n_iter", 1)
+        or state.interrupted
+        or getattr(state, "stopping_generation", False)
+    ):
+        return
+    try:
+        modules.sd_models.reload_model_weights()
+    except Exception as e:  # noqa: BLE001 — the WebUI tries again itself
+        print(
+            "[-] ADetailer: the main model could not be loaded again "
+            f"({type(e).__name__}).",
+            file=sys.stderr,
+        )
+
+
+def _main_model_for_job_vae() -> None:
+    """After the passes of an image: the main model again, for the WebUI to
+    take the job's VAE out of it."""
+    if _JOB_VAE and _job_vae_file() and _forge_other_model_pending():
+        try:
+            modules.sd_models.forge_model_reload()
+        except Exception as e:  # noqa: BLE001 — the WebUI tries again itself
+            print(
+                "[-] ADetailer: the main model could not be loaded again "
+                f"({type(e).__name__}).",
+                file=sys.stderr,
+            )
+
+
+def _model_lost() -> bool:
+    """Forge / Forge Neo: whether the WebUI is left without a model, as it is
+    when a checkpoint, a VAE or a text encoder fails to load: it unloads the
+    model before it and keeps None (Forge) or its placeholder (Forge Neo)."""
+    try:
+        data = modules.sd_models.model_data
+        if not isinstance(getattr(data, "forge_loading_parameters", None), dict):
+            return False
+        model = data.sd_model
+    except Exception:  # noqa: BLE001 — not Forge
+        return False
+    return model is None or type(model).__name__ == "FakeInitialModel"
+
+
+def _load_stopped_halfway(error: BaseException) -> bool:
+    """AUTOMATIC1111 and reForge: whether ``error`` stopped the loading of a
+    checkpoint or a VAE. The WebUI moves the model loaded to the CPU and takes its
+    prompt encoder apart before it reads the new file, and does not put it back
+    when that file is missing or broken; asked for the main checkpoint later,
+    it finds it "already loaded" and leaves it so."""
+    from inspect import signature
+
+    try:
+        sd_models = modules.sd_models
+        reload = sd_models.reload_model_weights
+        if (
+            hasattr(sd_models, "forge_model_reload")
+            or "forced_reload" not in signature(reload).parameters
+        ):
+            return False
+    except Exception:  # noqa: BLE001 — another WebUI
+        return False
+    try:
+        from modules import sd_vae
+
+        reload_vae = getattr(sd_vae, "reload_vae_weights", None)
+    except Exception:  # noqa: BLE001
+        reload_vae = None
+    codes = {getattr(each, "__code__", None) for each in (reload, reload_vae)} - {None}
+    trace = error.__traceback__
+    while trace is not None:
+        if trace.tb_frame.f_code in codes:
+            return True
+        trace = trace.tb_next
+    return False
+
+
+def _forget_broken_model() -> None:
+    """After _load_stopped_halfway, with two or more checkpoints in memory: the
+    one of the tab, whose VAE did not load, is not kept there taken apart, or
+    the next tab or picture that uses it would be made with it as it is."""
+    try:
+        sd_models = modules.sd_models
+        data = sd_models.model_data
+        broken, kept = data.sd_model, data.loaded_sd_models
+        main = sd_models.select_checkpoint().filename
+        if (
+            len(kept) < 2
+            or not any(each is broken for each in kept)
+            or broken.sd_checkpoint_info.filename == main
+        ):
+            return
+        kept[:] = [each for each in kept if each is not broken]
+        data.sd_model = None
+        sd_models.send_model_to_trash(broken)
+    except Exception:  # noqa: BLE001 — another WebUI: as before
+        pass
+
+
+def _controlnet_hook(p2) -> tuple:
+    """AUTOMATIC1111's ControlNet extension: its script among those of the pass
+    and what it has put on the model, else (None, None)."""
+    for script in getattr(getattr(p2, "scripts", None), "alwayson_scripts", None) or []:
+        if hasattr(script, "latest_network"):
+            return script, script.latest_network
+    return None, None
+
+
+def _drop_controlnet_hook(hook: tuple) -> None:
+    """After a pass that failed, ``hook`` being _controlnet_hook before it. The
+    extension takes its hook off the model at the end of a pass, or at its own
+    next run: after an error the next tab, when it has no ControlNet, was drawn
+    with the control map of the region that failed."""
+    script, before = hook
+    network = getattr(script, "latest_network", None)
+    if network is None or network is before:
+        return
+    try:
+        network.restore()
+        script.latest_network = None
+    except Exception as e:  # noqa: BLE001 — as before: the extension's next run
+        print(
+            "[-] ADetailer: the ControlNet of the failed region could not be "
+            f"taken off the model ({type(e).__name__}).",
+            file=sys.stderr,
+        )
+
+
+def _model_choice(p2) -> str:
+    """What decides the model of a pass: the tab's own checkpoint and files."""
+    overrides = getattr(p2, "override_settings", None) or {}
+    return repr([(key, overrides.get(key)) for key in _MODEL_OVERRIDES])
+
+
+def _failed_to_load_before(p, n: int, p2) -> bool:
+    """Whether the checkpoint or the files of tab ``n`` already failed to load
+    in this generation (see _main_model_after_failed_load)."""
+    return getattr(p, "_ad_failed_loads", {}).get(n) == _model_choice(p2)
+
+
+def _main_model_after_failed_load(
+    p, n: int, p2, *, said: bool = False, halfway: bool = False
+) -> None:
+    """After a pass of tab ``n`` whose checkpoint or files did not load: load
+    the main model again. ``halfway``: see _load_stopped_halfway; there also
+    for "Run ADetailer on an image", as nothing else would load it. On Forge /
+    Forge Neo: The WebUI reads it to write the
+    parameters of the image, so without one the whole generation failed there
+    and its picture was not saved. The settings are the main ones again by now
+    (process_images puts them back). ``said``: the console already told how to
+    set the tab. Not for "Run ADetailer on an image", which writes nothing
+    from the model: the WebUI loads it at the next generation."""
+    if not halfway and (getattr(p, "_ad_standalone", False) or not _model_lost()):
+        return
+    choice = _model_choice(p2)
+    failed = getattr(p, "_ad_failed_loads", None)
+    if not isinstance(failed, dict):
+        failed = p._ad_failed_loads = {}
+    if any(key in (getattr(p2, "override_settings", None) or {}) for key in _MODEL_OVERRIDES):
+        failed[n] = choice
+    note = (
+        f"ADetailer: tab {n + 1} skipped: its checkpoint, VAE or text encoder "
+        "could not be loaded. The picture is saved without the work of this tab"
+        + (" (what to set is in the console)." if said else " (see the console).")
+    )
+    sys.stderr.write(f"[-] {note}\n")
+    try:
+        if halfway:
+            _forget_broken_model()
+            modules.sd_models.reload_model_weights(forced_reload=True)
+        else:
+            modules.sd_models.forge_model_reload()
+        p._ad_model_changed = True
+    except Exception as e:  # noqa: BLE001 — the WebUI then fails as before
+        detail = (str(e).strip().splitlines() or [""])[0]
+        detail = detail.encode("ascii", "replace").decode("ascii")[:160]
+        sys.stderr.write(
+            "[-] ADetailer: the main model could not be loaded again "
+            f"({type(e).__name__}: {detail}): "
+            + (
+                "choose another checkpoint in the WebUI, then this one again.\n"
+                if halfway
+                else "this generation cannot be saved.\n"
+            )
+        )
+        return
+    try:
+        p.comment(note)
+    except Exception:  # noqa: BLE001 — the note must never cost the picture
+        pass
 
 
 def _hires_button_runs_main(p) -> bool:
@@ -2116,13 +2696,75 @@ def _back_from_vae_size(p2, image, blur: int):
     return result
 
 
+def _replace_settings_save(save):
+    """Use ``save`` in place of the WebUI's opts.save (config.json) until the
+    returned function is called."""
+    own = vars(opts)
+    before = own.get("save")
+    own["save"] = save
+
+    def undo() -> None:
+        if before is None:
+            own.pop("save", None)  # the class's method again
+        else:
+            own["save"] = before
+
+    return undo
+
+
+class _OptionOff(int):
+    """Falsy like an option turned off, but told apart from one that the user
+    turns off during the pass (opts.set skips an equal value)."""
+
+    def __eq__(self, other):
+        return self is other
+
+    def __ne__(self, other):
+        return self is not other
+
+    __hash__ = int.__hash__
+
+
+def _option_off(key: str):
+    """Turn a checkbox of the WebUI's Settings off for the pass, in memory
+    only: the settings saved meanwhile (a quicksetting saves them all) have it
+    on. Returns what puts it back, unless the user changed it since; None when
+    it is not on."""
+    data = getattr(opts, "data", None)
+    if not isinstance(data, dict) or data.get(key) is not True:
+        return None
+    off = _OptionOff()
+    save = getattr(opts, "save", None)
+
+    def save_as_set(*args, **kwargs):
+        ours = data.get(key) is off
+        if ours:
+            data[key] = True
+        try:
+            return save(*args, **kwargs)
+        finally:
+            if ours:
+                data[key] = off
+
+    save_again = _replace_settings_save(save_as_set) if callable(save) else None
+    data[key] = off
+
+    def undo() -> None:
+        if save_again is not None:
+            save_again()
+        if data.get(key) is off:
+            data[key] = True
+
+    return undo
+
+
 def _anima_reference_off(p2):
     """Forge Neo: "[Anima] Enable Reference" turns img2img into Edit with the
     picture as reference, which the detailer pass cannot use (its latents of
-    two sizes stop the pass). Off for the pass, in memory only, when the pass
+    two sizes stop the pass). Off for the pass (see _option_off), when the pass
     may run an Anima model: the model loaded, a tab's own checkpoint, or a
-    model of the settings that the pass loads. What
-    _anima_reference_restore needs, or None when nothing was changed."""
+    model of the settings that the pass loads. Returns what puts it back, or
+    None when nothing was changed."""
     try:
         data = getattr(opts, "data", None)
         if not isinstance(data, dict) or data.get("anima_do_reference") is not True:
@@ -2135,16 +2777,9 @@ def _anima_reference_off(p2):
         overrides = getattr(p2, "override_settings", None) or {}
         if not anima and "sd_model_checkpoint" not in overrides and not _forge_other_model_pending():
             return None
-        data["anima_do_reference"] = False
-        return data
+        return _option_off("anima_do_reference")
     except Exception:  # noqa: BLE001
         return None
-
-
-def _anima_reference_restore(saved) -> None:
-    """Put back "[Anima] Enable Reference" after the pass."""
-    if saved is not None:
-        saved["anima_do_reference"] = True
 
 
 # What Forge Neo keeps beside the reference latents of an edit model, on the
@@ -2390,6 +3025,53 @@ def _stitched_references_in_pass(p, p2):
         return None
 
 
+def _late_model_values(p, i2i, p2, args):
+    """Forge / Forge Neo, "Run ADetailer on an image" with a model whose
+    family was not known when the run started (not loaded yet, and its file
+    does not tell): give the pass the values of the WebUI's preset once
+    process_images has loaded the model, right before p2.init(), which makes
+    the sampler. They ran with 28 steps and CFG scale 7. What the tab chooses
+    itself stays. Returns what takes the hook off `p2`, or None."""
+    values_of = getattr(p, "_ad_late_values", None)
+    host_init = getattr(p2, "init", None)
+    if values_of is None or not callable(host_init):
+        return None
+    own = vars(p2).get("init")  # another extension's
+
+    def undo():
+        if vars(p2).get("init") is init:
+            if own is None:
+                del vars(p2)["init"]
+            else:
+                p2.init = own
+
+    def init(*init_args, **kwargs):
+        undo()
+        try:
+            values = dict(values_of(_model_family(_pass_model())))
+            chosen = {
+                "steps": args.ad_use_steps,
+                "cfg_scale": args.ad_use_cfg_scale,
+                "sampler": args.ad_use_sampler and args.ad_sampler != "Use same sampler",
+                "scheduler": args.ad_use_sampler
+                and args.ad_scheduler != "Use same scheduler",
+            }
+            for key, value in values.items():
+                name = "sampler_name" if key == "sampler" else key
+                setattr(p, name, value)
+                if not chosen.get(key):
+                    # i2i: the next regions are copies of it.
+                    setattr(i2i, name, value)
+                    setattr(p2, name, value)
+            p._ad_late_values = None
+        except Exception:  # noqa: BLE001 — the base values, as before
+            pass
+        return host_init(*init_args, **kwargs)
+
+    p2.init = init
+    return undo
+
+
 def _finish_despite_stop(p2):
     """AUTOMATIC1111's Interrupt first asks to "stop after finishing this
     image" (state.stopping_generation; on by default there, off in Forge Neo).
@@ -2414,11 +3096,13 @@ def _finish_despite_stop(p2):
     hidden = skipped = False
 
     def hide():
-        nonlocal hidden, skipped
+        nonlocal hidden, skipped, host_sample
         skipped = getattr(state, "skipped", False)
         if getattr(state, "stopping_generation", False):
             hidden, state.stopping_generation = True, False
         if hidden or skipped:
+            # The one of now: ControlNet has put its own while the pass began.
+            own["sample"], host_sample = vars(p2).get("sample"), p2.sample
             p2.sample = sample
 
     def undo():
@@ -2499,6 +3183,196 @@ def _tiling_again(p) -> None:
         pass
 
 
+def _look_at_model(model, taken_back: bool) -> None:
+    """The part of _keep_models_whole for the model that is now in use.
+    ``taken_back``: it was in memory and its weights did not change."""
+    hijack = sys.modules["modules.sd_hijack"].model_hijack
+    if taken_back:
+        sd_vae = sys.modules["modules.sd_vae"]
+        if sd_vae.base_vae is None and not sd_vae.loaded_vae_file:
+            # None kept: the next VAE file saves the one of the checkpoint.
+            sd_vae.checkpoint_info = None
+    clip = getattr(model, "cond_stage_model", None)
+    if clip is None:
+        return
+    hijack.clip, hijack.layers = clip, list(model.modules())
+    # The Tiling that the WebUI believes on: asked for what it already has, it
+    # does nothing.
+    tiling = hijack.circular_enabled
+    hijack.circular_enabled = not tiling
+    hijack.apply_circular(tiling)
+    embeddings = hijack.embedding_db
+    # load_model() reads them itself, just after, for a model never seen.
+    if (
+        (taken_back or getattr(model, "_ad_seen", False))
+        and embeddings.expected_shape != embeddings.get_expected_shape()
+    ):
+        embeddings.load_textual_inversion_embeddings(force_reload=True)
+    model._ad_seen = True
+
+
+def _keep_models_whole() -> None:
+    """AUTOMATIC1111 with two or more checkpoints in memory: one that it takes
+    back from there comes without its embeddings, with the Tiling it had, and
+    with a VAE file that then never leaves it: the WebUI goes on looking at
+    the model used before. So every main image after a tab with its own
+    checkpoint, that tab from its second image, and a hires or refiner
+    checkpoint. From the first generation on, each time it changes model."""
+    if any(name.partition(".")[0] == "modules_forge" for name in list(sys.modules)):
+        return
+    try:
+        data = modules.sd_models.model_data
+        host_set = data.set_sd_model
+        if hasattr(host_set, "_ad_host") or not isinstance(data.loaded_sd_models, list):
+            return
+    except Exception:  # noqa: BLE001 — another WebUI
+        return
+
+    def look(model, taken_back):
+        try:
+            _look_at_model(model, taken_back)
+        except Exception:  # noqa: BLE001 — as before
+            pass
+
+    def set_sd_model(v, already_loaded=False):
+        host_set(v, already_loaded)
+        if v is not None:
+            look(v, already_loaded)
+
+    set_sd_model._ad_host = host_set
+    data.set_sd_model = set_sd_model
+    # Loaded before: the WebUI has read their embeddings already.
+    for model in data.loaded_sd_models:
+        model._ad_seen = True
+    if data.sd_model is not None:
+        look(data.sd_model, True)
+
+
+def _own_file_names() -> dict:
+    """The WebUI's functions for the patterns of a file name that ADetailer
+    answers too, from now on (_file_name_of_main)."""
+    try:
+        replacements = modules.images.FilenameGenerator.replacements
+    except Exception:  # noqa: BLE001 — another WebUI
+        return {}
+    hosts = {}
+    for name in ("model_name", "vae_filename", "clip_skip"):
+        host = replacements.get(name)
+        if host is not None:
+            if not hasattr(host, "_ad_host"):
+                replacements[name] = _file_name_of_main(name, host)
+            hosts[name] = host
+    return hosts
+
+
+def _note_file_names(p) -> None:
+    """Before the passes of an image: what [model_name] and [vae_filename]
+    write in the name of its file and folder. AUTOMATIC1111 reads them from
+    the model loaded, and after the passes that is the one of the last tab."""
+    if getattr(p, "_ad_file_names", None) is not None:
+        return  # an earlier image of this batch
+    hosts = _own_file_names()
+    if not hosts:
+        return
+    hosts.pop("clip_skip", None)
+    generator = modules.images.FilenameGenerator
+    asks = generator.__new__(generator)
+    asks.p, names = p, {}
+    for name, host in hosts.items():
+        try:
+            names[name] = getattr(host, "_ad_host", host)(asks)
+        except Exception:  # noqa: BLE001 — as the WebUI does
+            continue
+    p._ad_file_names = names
+
+
+def _vae_file_for(choice: str, checkpoint: str) -> "str | None":
+    """The VAE file AUTOMATIC1111 loads with `choice` as its "SD VAE": its
+    resolve_vae(), which reads the choice from the settings."""
+    sd_vae = sys.modules["modules.sd_vae"]
+    forced = getattr(getattr(shared, "cmd_opts", None), "vae_path", None)
+    if forced is not None:
+        return forced
+    automatic = choice == "Automatic"
+    if automatic or not getattr(opts, "sd_vae_overrides_per_model_preferences", True):
+        found = sd_vae.resolve_vae_from_user_metadata(checkpoint)
+        if found.resolved:
+            return found.vae
+        near = sd_vae.find_vae_near_checkpoint(checkpoint)
+        if near is not None or automatic:
+            return near
+    return sd_vae.vae_dict.get(choice)
+
+
+def _files_of_a_run(own: dict) -> tuple[dict, dict]:
+    """The model, VAE and Clip skip in the parameters and the names of the
+    files of "Run ADetailer on an image", with the settings of its pass
+    (get_override_settings): the fields of a generation and the extra
+    parameters. A preview is saved before the WebUI has loaded them, with the
+    model of an earlier pass still there, and the result after the WebUI has
+    put its own back."""
+    models = modules.sd_models
+    chosen = own.get("sd_model_checkpoint")
+    # One that is not in the list is skipped by the WebUI, as here.
+    info = models.checkpoint_aliases.get(chosen) or models.select_checkpoint()
+    live = _pass_model()
+    if getattr(getattr(live, "sd_checkpoint_info", None), "filename", None) != info.filename:
+        live = None
+    fields = {
+        "sd_model": live,
+        "sd_model_name": info.name_for_extra,
+        "sd_model_hash": live.sd_model_hash if live else info.calculate_shorthash(),
+    }
+    # Not loaded yet: not to know.
+    extra = {} if live else {"FP8 weight": None, "Cache FP16 weight for LoRA": None}
+    if "CLIP_stop_at_last_layers" in own:
+        fields["clip_skip"] = own["CLIP_stop_at_last_layers"]
+    files = own.get("forge_additional_modules")
+    if files is not None:
+        for n in range(max(len(files), len(opts.forge_additional_modules or []))):
+            extra[f"Module {n + 1}"] = Path(files[n]).stem if n < len(files) else None
+    elif not _is_forge_modules():
+        sd_vae = sys.modules["modules.sd_vae"]
+        file = None
+        if own.get("sd_vae"):
+            file = _vae_file_for(own["sd_vae"], info.filename)
+        elif live is None:
+            file = sd_vae.resolve_vae(info.filename).vae
+        else:
+            file = sd_vae.loaded_vae_file
+        code = file and sys.modules["modules.hashes"].sha256(file, "vae")
+        fields["sd_vae_name"] = file and Path(file).name
+        fields["sd_vae_hash"] = code and code[:10]
+    return fields, extra
+
+
+def _file_name_of_main(name: str, host):
+    """The WebUI's ``host`` for the pattern ``name``, or what _note_file_names
+    has kept for the image that is being saved. The gallery's Save and Zip and
+    the X/Y/Z grids ask with a finished result, which has the names itself."""
+
+    def replacement(self, *args):
+        p = getattr(self, "p", None)
+        names = getattr(p, "_ad_file_names", None) or {}
+        if name in names:
+            return names[name]
+        if p is not None and not hasattr(type(p), "sd_model"):
+            if name == "model_name" and getattr(p, "sd_model_name", None):
+                return modules.images.sanitize_filename_part(
+                    p.sd_model_name, replace_spaces=False
+                )
+            if name == "vae_filename" and hasattr(p, "sd_vae_name"):
+                # As the WebUI does with the file loaded.
+                parts = (p.sd_vae_name or "NoneType").split(".")
+                return parts[1] if len(parts) > 1 and not parts[0] else parts[0]
+            if name == "clip_skip" and hasattr(p, "_ad_standalone") and hasattr(p, "clip_skip"):
+                return p.clip_skip  # the tab's own
+        return host(self, *args)
+
+    replacement._ad_host = host
+    return replacement
+
+
 # The line of the parameters: what the model has when it uses it. Forge Neo
 # up to 2.33 writes "Shift" as it writes the other one; from 2.34 the main
 # sampling puts it in the extra parameters itself.
@@ -2511,6 +3385,19 @@ _DISTILLED_CFG_KEYS = {
 def _distilled_cfg_uses(model) -> dict[str, bool]:
     """Which of those lines `model` has; a WebUI without one is left out."""
     uses = {key: getattr(model, name, None) for key, name in _DISTILLED_CFG_KEYS.items()}
+    # Forge Neo writes these two for some models only. The other WebUIs have
+    # the same names in their models and write "Clip skip" for all.
+    writes = getattr(sys.modules.get("modules.processing"), "create_infotext", None)
+    looks_at = getattr(getattr(writes, "__code__", None), "co_names", ())
+    if "is_sd1" in looks_at:
+        uses["Clip skip"] = getattr(model, "is_sd1", None)
+    if "scaling_factor" in looks_at and getattr(opts, "scaling_factor", 1) > 1:
+        kind = getattr(getattr(model, "model_config", None), "model_type", None)
+        uses["eps_scaling_factor"] = kind and kind.name == "EPS"
+    # AUTOMATIC1111 writes these two when the model loaded is in FP8.
+    if "fp8" in looks_at and "cache_fp16_weight" in looks_at:
+        fp8 = getattr(sys.modules.get("modules.devices"), "fp8", None)
+        uses["FP8 weight"] = uses["Cache FP16 weight for LoRA"] = fp8
     return {key: bool(value) for key, value in uses.items() if value is not None}
 
 
@@ -2524,8 +3411,9 @@ def _drop_distilled_cfg(script, params) -> None:
 
 
 def _keep_distilled_cfg(script, p) -> None:
-    """Forge / Forge Neo write "Distilled CFG Scale" (and "Shift") in the
-    image's parameters when the model loaded at that moment uses it, and after
+    """Forge / Forge Neo write "Distilled CFG Scale" (and "Shift"; Forge Neo
+    "Clip skip" and "eps_scaling_factor" too, AUTOMATIC1111 "FP8 weight") in
+    the image's parameters when the model loaded at that moment uses it, and after
     a tab with its own checkpoint that is still the tab's. When the two models
     differ, the main generation's value (or none) goes in the extra
     parameters, which win over the WebUI's own. With hires fix classic Forge
@@ -2537,9 +3425,14 @@ def _keep_distilled_cfg(script, p) -> None:
             return
         main = getattr(p, "_ad_main_distilled", None) or {}
         loaded = _distilled_cfg_uses(_pass_model())
-        value = p.distilled_cfg_scale
+        values = {
+            "Clip skip": lambda: int(getattr(p, "clip_skip", opts.CLIP_stop_at_last_layers)),
+            "eps_scaling_factor": lambda: opts.scaling_factor,
+            "FP8 weight": lambda: opts.fp8_storage,
+            "Cache FP16 weight for LoRA": lambda: opts.cache_fp16_weight,
+        }
         written = {
-            key: value if uses else None
+            key: values.get(key, lambda: p.distilled_cfg_scale)() if uses else None
             for key, uses in main.items()
             if key not in params and loaded.get(key, uses) != uses
         }
@@ -2836,18 +3729,15 @@ class AfterDetailerScript(scripts.Script):
         return scripts.AlwaysVisible
 
     def ui(self, is_img2img):
-        num_models = opts.data.get("ad_max_models", 2)
+        num_models = _max_tabs()
+        _TABS_BUILT[:] = [num_models]
         ad_model_list = list(model_mapping.keys())
         sampler_names = [sampler.name for sampler in all_samplers]
-        scheduler_names = [x.label for x in schedulers]
-
-        try:
-            checkpoint_list = modules.sd_models.checkpoint_tiles(use_short=True)
-        except TypeError:
-            # Pre-1.6 WebUI forks lack the `use_short` kwarg — fall back.
-            checkpoint_list = modules.sd_models.checkpoint_tiles()
-        vae_list = modules.shared_items.sd_vae_items()
-        text_encoders_list = _get_forge_text_encoders()
+        choices = _panel_choices()
+        scheduler_names = choices["scheduler"]
+        checkpoint_list = choices["checkpoint"]
+        vae_list = choices["VAE"]
+        text_encoders_list = choices["text encoder"]
 
         webui_info = WebuiInfo(
             ad_model_list=ad_model_list,
@@ -2860,6 +3750,7 @@ class AfterDetailerScript(scripts.Script):
             text_encoders_list=text_encoders_list,
             model_mapping=model_mapping,
             refresh_models=refresh_model_mapping,
+            panel_choices=_panel_choices,
             scheduler_endings=_scheduler_endings(),
             lora_names=_lora_names,
             lora_aliases=_lora_aliases,
@@ -2961,14 +3852,35 @@ class AfterDetailerScript(scripts.Script):
         scheduler = str(getattr(p, "scheduler", None) or "").replace("_", " ")
         steps = 2 if scheduler.casefold() == "bong tangent" else 1
 
+        def throwaway_pass() -> None:
+            p._ad_throwaway_steps = steps
+            p.steps = steps
+            p.sampler_name = "Euler"
+            p.width = 128
+            p.height = 128
+            # Put back at the end of the job, with the values above: the Batch
+            # tab, Loopback and SD upscale use p again.
+            kept = {}
+            # Forge Neo's "Preserve Aspect Ratio" (4): init() would write
+            # another size on p, or a side of 0. "Just resize (latent
+            # upscale)" (3): init() would encode the picture at its full size.
+            if getattr(p, "resize_mode", 0) in (3, 4):
+                kept["resize_mode"], p.resize_mode = p.resize_mode, 0
+            # The WebUI's "Restore faces" would run on the throwaway picture,
+            # and the parameters name it.
+            if getattr(p, "restore_faces", None):
+                kept["restore_faces"], p.restore_faces = p.restore_faces, False
+            if kept:
+                p._ad_kept = kept
+
         if getattr(p, "_ad_skip_img2img", False) and hasattr(p, "_ad_orig"):
-            # img2img Batch tab: the host reuses p for every file and, before
-            # each one, may put back that file's own size ("Resize by") or its
-            # PNG Info steps and sampler. Record those and switch p back to
-            # the throwaway pass; values still at the throwaway ones (Batch
-            # count, loopback) keep the recorded settings. The host puts back
-            # steps and sampler together, so a file's own Euler or one step
-            # counts as well.
+            # The host uses p again (the Batch tab of img2img, a loop): it has
+            # the user's values (postprocess() put them back), or that file's
+            # own size ("Resize by") or PNG Info steps and sampler. Record
+            # them and switch p back to the throwaway pass; values still at
+            # the throwaway ones (a job that stopped) keep the recorded
+            # settings. The host puts back steps and sampler together, so a
+            # file's own Euler or one step counts as well.
             if (p.steps, p.sampler_name, p.width, p.height) != (steps, "Euler", 128, 128):
                 orig = p._ad_orig
                 resized = (p.width, p.height) != (128, 128)
@@ -2981,10 +3893,6 @@ class AfterDetailerScript(scripts.Script):
                     width=p.width if resized else orig.width,
                     height=p.height if resized else orig.height,
                 )
-                p.steps = steps
-                p.sampler_name = "Euler"
-                p.width = 128
-                p.height = 128
                 p.extra_generation_params.update(
                     {
                         "Steps": p._ad_orig.steps,
@@ -2992,6 +3900,7 @@ class AfterDetailerScript(scripts.Script):
                         "Size": f"{p._ad_orig.width}x{p._ad_orig.height}",
                     }
                 )
+            throwaway_pass()
             return
 
         if (
@@ -3021,10 +3930,7 @@ class AfterDetailerScript(scripts.Script):
             width=p.width,
             height=p.height,
         )
-        p.steps = steps
-        p.sampler_name = "Euler"
-        p.width = 128
-        p.height = 128
+        throwaway_pass()
         # The host writes the saved image's infotext from p. Its extra params
         # are merged after the core keys, so record the user's settings there;
         # p itself keeps the throwaway values, which later batch iterations
@@ -3074,6 +3980,7 @@ class AfterDetailerScript(scripts.Script):
                 args[n] = merged(args[n], values)
 
         all_inputs: list[ADetailerArgs] = []
+        valid = False
 
         for n, arg_dict in enumerate(args, 1):
             try:
@@ -3081,11 +3988,15 @@ class AfterDetailerScript(scripts.Script):
             except ValueError:
                 msg = f"[-] ADetailer: ValidationError when validating {ordinal(n)} arguments:"
                 print(msg, arg_dict, file=sys.stderr)
+                # An empty tab in its place: the parameters of the next one
+                # would be saved as this one's.
+                all_inputs.append(ADetailerArgs())
                 continue
 
             all_inputs.append(inp)
+            valid = True
 
-        if not all_inputs:
+        if not valid:
             msg = "[-] ADetailer: No valid arguments found."
             raise ValueError(msg)
         return all_inputs
@@ -3211,7 +4122,7 @@ class AfterDetailerScript(scripts.Script):
         merge_loras: list[str] | None = None,
         wildcards: dict[str, str] | None = None,
     ) -> list[str]:
-        prompts = re.split(r"\s*\[SEP\]\s*", ad_prompt)
+        prompts = _split_sep(ad_prompt)
         blank_replacement = self.prompt_blank_replacement(all_prompts, i, default)
         append_clean = append.strip().lstrip(",").strip()
         extra_loras = _extract_lora_tags(include_loras_from)
@@ -3224,6 +4135,80 @@ class AfterDetailerScript(scripts.Script):
         # not add again); the trigger phrases still come from every tag.
         if merge_loras is not None:
             extra_loras = merge_loras
+
+        # An X/Y/Z S/R whose value writes [PROMPT] or [PROMPT=words]: the
+        # token brings the main prompt, as it does typed in the tab. "\x00"
+        # marks one that matched nothing, for _drop_empty_tokens.
+        def written(match: re.Match) -> str:
+            if match.group(1) is None:
+                return blank_replacement
+            return _filter_main_prompt(blank_replacement, match.group(1)) or "\x00"
+
+        typed_pairs = replacements
+        replacements = [
+            pair._replace(r=_PROMPT_TOKEN_RE.sub(written, pair.r))
+            if "[PROMPT" in pair.r else pair
+            for pair in replacements
+        ]
+        wrote_tokens = replacements != list(typed_pairs)
+
+        def brought(text: str) -> list:
+            """``text``, with what each token in it brings in place of the
+            token: (the text, whether the token chose some parts only)."""
+            bits = _PROMPT_TOKEN_RE.split(text)
+            for k in range(1, len(bits), 2):
+                spec = bits[k]
+                if spec is None:
+                    bits[k] = (blank_replacement, False)
+                    continue
+                # [PROMPT=words] brings only some parts of the main prompt
+                # (see _filter_main_prompt), [PROMPT] all of it.
+                found = _filter_main_prompt(blank_replacement, spec)
+                if not found and _ad_verbose():
+                    _vprint(
+                        f"[-] ADetailer: [PROMPT={spec}] matched no part "
+                        "of the main prompt, left empty"
+                    )
+                bits[k] = (found or "\x00", True)
+            return bits
+
+        def with_main(text: str) -> tuple[str, bool, bool, list]:
+            """A tab's prompt with what its tokens bring. The S/R is done
+            here, on the text typed around the tokens (it leaves them alone)
+            and on what they bring: between the two can come the weight of an
+            AND part, which main_then_text puts last. Also returned: whether a
+            token brought nothing, whether one can have brought a single part
+            of an AND, and the S/R that match only across the two."""
+            bits, across = brought(text), []
+            for typed_pair, pair in zip(typed_pairs, replacements):
+                tab_only = not getattr(pair, "main", False)
+                if tab_only and pair.s:
+                    apart = [bit[0] if isinstance(bit, tuple) else bit for bit in bits]
+                    if "".join(apart).count(pair.s) != sum(x.count(pair.s) for x in apart):
+                        across.append(pair)
+                        continue
+                replaced = []
+                for bit in bits:
+                    if not isinstance(bit, tuple):
+                        # A token that the S/R writes brings its text too.
+                        replaced += brought(bit.replace(typed_pair.s, typed_pair.r))
+                    elif tab_only:
+                        replaced.append((bit[0].replace(pair.s, pair.r), bit[1]))
+                    else:
+                        replaced.append(bit)
+                bits = replaced
+            chosen = any(bit[1] for bit in bits[1::2])
+            and_part = chosen and bool(re.search(r"\bAND\b", blank_replacement))
+            out = bits[0]
+            for k in range(1, len(bits), 2):
+                found, some = bits[k]
+                # The parts [PROMPT=words] brings can be a single one of an AND.
+                out += main_then_text(
+                    found, bits[k + 1], k + 2 == len(bits), some and and_part
+                )
+            emptied = any(bit[0] == "\x00" for bit in bits[1::2])
+            return out, emptied, and_part, across
+
         for n in range(len(prompts)):
             # A bare [SKIP] segment is a control token, not a prompt: leave it
             # exactly "[SKIP]" so the per-mask skip gate still matches it. Without
@@ -3233,59 +4218,30 @@ class AfterDetailerScript(scripts.Script):
                 prompts[n] = "[SKIP]"
                 continue
             typed = prompts[n]
+            was_and = emptied = False
+            # The S/R of the tab only; one that also changed the main prompt
+            # has already reached it, or it would replace twice there.
+            later = [pair for pair in replacements if not getattr(pair, "main", False)]
             # A box that looks empty (a stray space or newline) is blank too.
             if not prompts[n].strip():
                 prompts[n] = blank_replacement
-            elif "[PROMPT=" in prompts[n]:
-                # [PROMPT=words] brings only some parts of the main prompt
-                # (see _filter_main_prompt), [PROMPT] all of it; the S/R
-                # leaves both tokens alone, as below.
-                pieces = _PROMPT_TOKEN_RE.split(prompts[n])
-                texts, specs = pieces[0::2], pieces[1::2]
-                for pair in replacements:
-                    if getattr(pair, "main", False):
-                        texts = [text.replace(pair.s, pair.r) for text in texts]
-                emptied = False
-                out = texts[0]
-                for spec, text in zip(specs, texts[1:]):
-                    if spec is None:
-                        out += blank_replacement + text
-                        continue
-                    found = _filter_main_prompt(blank_replacement, spec)
-                    if not found:
-                        emptied = True
-                        if _ad_verbose():
-                            _vprint(
-                                f"[-] ADetailer: [PROMPT={spec}] matched no part "
-                                "of the main prompt, left empty"
-                            )
-                        # Marks the spot for _drop_empty_tokens.
-                        found = "\x00"
-                    out += found + text
+            else:
+                prompts[n], emptied, was_and, later = with_main(typed)
                 if emptied:
                     # Only there: the weight or group, "(:1.2)" or "[]", and
                     # the comma an empty token leaves behind.
-                    out = _drop_empty_tokens(out)
-                prompts[n] = out
-            else:
-                # An X/Y/Z S/R that also changed the main prompt has already
-                # reached the text [PROMPT] stands for: it replaces only the
-                # tab's own text, or it would replace twice there.
-                parts = prompts[n].split("[PROMPT]")
-                for pair in replacements:
-                    if getattr(pair, "main", False):
-                        parts = [part.replace(pair.s, pair.r) for part in parts]
-                prompts[n] = (
-                    parts[0] if len(parts) == 1 else blank_replacement.join(parts)
-                )
+                    prompts[n] = _drop_empty_tokens(prompts[n])
 
-            for pair in replacements:
-                if not getattr(pair, "main", False):
-                    prompts[n] = prompts[n].replace(pair.s, pair.r)
+            for pair in later:
+                prompts[n] = prompts[n].replace(pair.s, pair.r)
+            token_part = emptied or "[PROMPT=" in typed
+            if wrote_tokens and "\x00" in prompts[n]:
+                token_part = True
+                prompts[n] = _drop_empty_tokens(prompts[n])
             # A part the S/R left without text is a blank one, as it is in the
             # parameters saved with the image. Not one that a [PROMPT=words]
             # token left empty.
-            if typed.strip() and "[PROMPT=" not in typed and not prompts[n].strip():
+            if typed.strip() and not token_part and not prompts[n].strip():
                 prompts[n] = blank_replacement
                 for pair in replacements:
                     if not getattr(pair, "main", False):
@@ -3298,9 +4254,9 @@ class AfterDetailerScript(scripts.Script):
             # Apply the always-appended suffix AFTER substitution so the
             # text the user typed there is literal — not subject to
             # [PROMPT]/replacement logic.
+            added = [append_clean] if append_clean else []
             if append_clean:
-                base = prompts[n].rstrip().rstrip(",").rstrip()
-                prompts[n] = f"{base}, {append_clean}" if base else append_clean
+                prompts[n] = append_to_prompt(prompts[n], append_clean, was_and)
 
             # The main prompt's values for the __name__ wildcards the tab
             # shares with it (see _main_wildcard_picks). Before the LoRA
@@ -3308,6 +4264,7 @@ class AfterDetailerScript(scripts.Script):
             # "Strip LoRAs" removes it too.
             if wildcards:
                 prompts[n] = _put_wildcard_values(prompts[n], wildcards)
+                added = [_put_wildcard_values(text, wildcards) for text in added]
 
             # LoRA auto-inclusion: append LoRAs from the main prompt that
             # aren't already named in this segment (its own weight wins). The
@@ -3319,14 +4276,133 @@ class AfterDetailerScript(scripts.Script):
             # names follow the `name (trigger):weight` convention. Duplicates
             # against the current prompt body are skipped (case-insensitive).
             if extra_triggers:
-                prompts[n] = _append_lora_triggers(prompts[n], extra_triggers)
+                added += _missing_triggers(prompts[n], extra_triggers)
+                prompts[n] = _append_lora_triggers(
+                    prompts[n], extra_triggers, was_and
+                )
 
             # Strip LoRAs LAST so it wins over ad_use_main_loras when both are
             # set: the detailer pass gets a prompt free of <lora:...> tags, so
             # the main prompt's LoRAs don't bleed onto the detailed region.
             if strip_loras:
                 prompts[n] = _strip_lora_tags(prompts[n])
+            if "[class=" in prompts[n].lower():
+                # For _apply_inline_class_prompts, which has only the prompt.
+                known = self.__dict__.setdefault("_ad_added_texts", {})
+                if len(known) > 200:
+                    known.clear()
+                # Also when nothing was added: the same text typed in the
+                # prompt box is not the one of an earlier generation.
+                text = added[0] if added else ""
+                for trigger in added[1:]:
+                    parts = was_and or bool(re.search(r"\bAND\b", prompts[n]))
+                    text = append_to_prompt(text, trigger, parts) if text else trigger
+                known[prompts[n]] = text, was_and
         return prompts
+
+    def _main_prompts(self, p, negative: bool):
+        """The main prompts of the job for a blank or [PROMPT] segment. The
+        host has applied the selected styles to them and applies them again to
+        the detailer pass: the prompt as typed instead, when those styles give
+        back exactly the host's text, so the styles are applied once."""
+        i = get_i(p)
+        all_prompts = p.all_negative_prompts if negative else p.all_prompts
+        typed = p.negative_prompt if negative else p.prompt
+        try:
+            styles = getattr(p, "styles", None) or []
+            db = getattr(shared, "prompt_styles", None)
+            if isinstance(typed, list) and typed:
+                typed = typed[i % len(typed)]
+            if styles and db is not None and isinstance(typed, str):
+                apply = (
+                    db.apply_negative_styles_to_prompt
+                    if negative
+                    else db.apply_styles_to_prompt
+                )
+                styled = self.prompt_blank_replacement(all_prompts, i, typed)
+                # Without comments too: the WebUI removes them from the
+                # styled text, also those of a style and a style's text
+                # that lands on the line of a comment of the prompt.
+                applied = apply(typed, styles)
+                if styled in (applied, _strip_host_comments(applied)):
+                    # Forge's styles strip the comments themselves.
+                    return [_strip_host_comments(typed)]
+                # The WebUI removed the prompt comments after styling: take
+                # the text without them (by default the detailer pass runs
+                # without the Comments script, so nothing strips them).
+                stripped = _strip_host_comments(typed)
+                if stripped != typed and apply(stripped, styles) == styled:
+                    return [stripped]
+                # Another extension changed the main prompt (a wildcard
+                # drawn in all_prompts; Dynamic Prompts also leaves the
+                # styled text in p.prompt): take the text the styles
+                # wrap, found by styling a mark, and only when the styles
+                # give back exactly the host's text from it. Anything
+                # else is left as it is, never cut.
+                mark = "\x00"
+                for clean in (str, _strip_host_comments):
+                    if mark in styled:
+                        break
+                    if clean(apply("", styles)) == styled:
+                        return [""]
+                    wrapped = clean(apply(mark, styles))
+                    if wrapped.count(mark) != 1:
+                        continue
+                    head, tail = wrapped.split(mark)
+                    inner = styled[len(head) : len(styled) - len(tail)]
+                    if (
+                        len(styled) >= len(head) + len(tail)
+                        and styled.startswith(head)
+                        and styled.endswith(tail)
+                        and clean(apply(inner, styles)) == styled
+                    ):
+                        return [inner]
+        except Exception:  # noqa: BLE001
+            pass
+        return all_prompts
+
+    def _holds_styled_main(self, p, text: str, negative: bool) -> bool:
+        """Whether ``text``, a region's prompt, holds the main prompt with the
+        selected styles still in it: a style with a wildcard or with
+        ``{prompt}`` twice, or a text another extension added after the
+        styles, cannot be taken out of it (see get_prompt). The host would
+        then apply the styles a second time. False when unsure."""
+        try:
+            db = shared.prompt_styles
+            styles = getattr(p, "styles", None) or []
+            field = "negative_prompt" if negative else "prompt"
+            main = self.prompt_blank_replacement(
+                getattr(p, f"all_{field}s", None) or [], get_i(p), ""
+            )
+            plain = self._main_prompts(p, negative)
+            if not main.strip() or self.prompt_blank_replacement(plain, get_i(p), "") != main:
+                return False
+            apply = (
+                db.apply_negative_styles_to_prompt if negative
+                else db.apply_styles_to_prompt
+            )
+            typed = getattr(p, field, None)
+            if apply("", styles) == "" or main == typed == apply(typed, styles):
+                return False
+            # A script can have written the whole prompt again without the
+            # styles: some words of theirs, outside its wildcards and
+            # variants, must be there.
+            words = [
+                word.strip()
+                for word in re.split(
+                    r"\{[^{}]*\}|__[^_]+(?:_[^_]+)*__|<[^<>]*>|[,\n]",
+                    _strip_host_comments(apply("", styles)),
+                )
+            ]
+            words = [word for word in words if re.search(r"\w", word)]
+            if words and not any(word in main for word in words):
+                return False
+            return any(
+                form.strip() and form.strip() in text
+                for form in (main, _strip_host_comments(main), _strip_lora_tags(main))
+            )
+        except Exception:  # noqa: BLE001 — the host applies them, as before
+            return False
 
     def get_prompt(
         self,
@@ -3361,67 +4437,9 @@ class AfterDetailerScript(scripts.Script):
                 p.all_prompts[main_idx] if p.all_prompts else (p.prompt or "")
             )
 
-        # The host has applied the selected styles to all_prompts and applies
-        # them again to the detailer pass: a blank or [PROMPT] segment takes
-        # the prompt as typed instead, when those styles give back exactly
-        # the host's text, so the styles are applied once.
-        def main_prompts(all_prompts, typed, negative):
-            try:
-                styles = getattr(p, "styles", None) or []
-                db = getattr(shared, "prompt_styles", None)
-                if isinstance(typed, list) and typed:
-                    typed = typed[i % len(typed)]
-                if styles and db is not None and isinstance(typed, str):
-                    apply = (
-                        db.apply_negative_styles_to_prompt
-                        if negative
-                        else db.apply_styles_to_prompt
-                    )
-                    styled = self.prompt_blank_replacement(all_prompts, i, typed)
-                    # Without comments too: the WebUI removes them from the
-                    # styled text, also those of a style and a style's text
-                    # that lands on the line of a comment of the prompt.
-                    applied = apply(typed, styles)
-                    if styled in (applied, _strip_host_comments(applied)):
-                        # Forge's styles strip the comments themselves.
-                        return [_strip_host_comments(typed)]
-                    # The WebUI removed the prompt comments after styling: take
-                    # the text without them (by default the detailer pass runs
-                    # without the Comments script, so nothing strips them).
-                    stripped = _strip_host_comments(typed)
-                    if stripped != typed and apply(stripped, styles) == styled:
-                        return [stripped]
-                    # Another extension changed the main prompt (a wildcard
-                    # drawn in all_prompts; Dynamic Prompts also leaves the
-                    # styled text in p.prompt): take the text the styles
-                    # wrap, found by styling a mark, and only when the styles
-                    # give back exactly the host's text from it. Anything
-                    # else is left as it is, never cut.
-                    mark = "\x00"
-                    for clean in (str, _strip_host_comments):
-                        if mark in styled:
-                            break
-                        if clean(apply("", styles)) == styled:
-                            return [""]
-                        wrapped = clean(apply(mark, styles))
-                        if wrapped.count(mark) != 1:
-                            continue
-                        head, tail = wrapped.split(mark)
-                        inner = styled[len(head) : len(styled) - len(tail)]
-                        if (
-                            len(styled) >= len(head) + len(tail)
-                            and styled.startswith(head)
-                            and styled.endswith(tail)
-                            and clean(apply(inner, styles)) == styled
-                        ):
-                            return [inner]
-            except Exception:  # noqa: BLE001
-                pass
-            return all_prompts
-
         prompt = self._get_prompt(
             ad_prompt=own(args.ad_prompt),
-            all_prompts=main_prompts(p.all_prompts, p.prompt, False),
+            all_prompts=self._main_prompts(p, False),
             i=i,
             default=p.prompt,
             replacements=prompt_sr,
@@ -3443,7 +4461,7 @@ class AfterDetailerScript(scripts.Script):
         # same shape it would have without this feature.
         negative_prompt = self._get_prompt(
             ad_prompt=own(args.ad_negative_prompt),
-            all_prompts=main_prompts(p.all_negative_prompts, p.negative_prompt, True),
+            all_prompts=self._main_prompts(p, True),
             i=i,
             default=p.negative_prompt,
             replacements=prompt_sr,
@@ -3626,12 +4644,21 @@ class AfterDetailerScript(scripts.Script):
         from types import SimpleNamespace
 
         q = SimpleNamespace(**vars(p))
+        try:
+            made_with, extra = _files_of_a_run(p._ad_pass_overrides())
+            vars(q).update(made_with)
+            q.extra_generation_params = {**q.extra_generation_params, **extra}
+            _own_file_names()
+        except Exception:  # noqa: BLE001 — a shell without them
+            made_with = {}
         # Forge and Forge Neo just started: the shell got the WebUI's stand-in
         # for a model not loaded yet, and create_infotext reads model fields
         # it lacks. The model loaded since, else a stand-in with those fields.
-        if type(getattr(q, "sd_model", None)).__name__ == "FakeInitialModel":
+        if type(getattr(q, "sd_model", None)).__name__ == "FakeInitialModel" or (
+            made_with and made_with["sd_model"] is None
+        ):
             try:
-                live = shared.sd_model
+                live = None if made_with else shared.sd_model
             except Exception:  # noqa: BLE001
                 live = None
             if live is None or type(live).__name__ == "FakeInitialModel":
@@ -3646,6 +4673,15 @@ class AfterDetailerScript(scripts.Script):
                     ),
                 )
             q.sd_model = live
+        # The steps, sampler and CFG of the pass, not the base values it had.
+        try:
+            vars(q).update(p._ad_pass_values())
+            # Which the WebUI writes from here. Not in the pass's own dict.
+            q.extra_generation_params = {
+                **q.extra_generation_params, "Denoising strength": q.denoising_strength
+            }
+        except Exception:  # noqa: BLE001 — a shell without them
+            pass
         defaults = {
             "main_prompt": p.all_prompts[0] if p.all_prompts else "",
             "main_negative_prompt": (
@@ -3712,8 +4748,16 @@ class AfterDetailerScript(scripts.Script):
                 i %= len(p.all_prompts)
             if getattr(p, "_ad_standalone", False):
                 p = AfterDetailerScript._standalone_infotext_p(p)
+            prompts, negatives = p.all_prompts, {}
+            if getattr(opts, "save_prompt_comments", False):
+                # Forge Neo's Save Raw Comments: the prompts with their
+                # comments, as in the final image.
+                raw = getattr(p, "_all_prompts_c", None) or []
+                raw_neg = getattr(p, "_all_negative_prompts_c", None) or []
+                if len(raw) == len(raw_neg) == len(prompts or []) > 0:
+                    prompts, negatives = raw, {"all_negative_prompts": raw_neg}
             return create_infotext(
-                p, p.all_prompts, p.all_seeds, p.all_subseeds, None, 0, i
+                p, prompts, p.all_seeds, p.all_subseeds, None, 0, i, **negatives
             )
         except Exception as e:  # noqa: BLE001
             # create_infotext's positional signature has drifted across
@@ -3747,7 +4791,7 @@ class AfterDetailerScript(scripts.Script):
         for arg in script_args:
             try:
                 a = copy(arg)
-            except TypeError:
+            except Exception:  # noqa: BLE001 — the KeyError of a Gradio 3 file
                 a = arg
             result.append(a)
         return type_(result)
@@ -3769,11 +4813,21 @@ class AfterDetailerScript(scripts.Script):
         if isinstance(getattr(script_runner, "callback_map", None), dict):
             script_runner.callback_map = {}
 
+        # Never in the pass: PiD would give back the region's crop, enlarged,
+        # as the whole picture. In a new list: this one is the main runner's.
+        if any(map(_is_pid, getattr(script_runner, "alwayson_scripts", None) or [])):
+            script_runner.alwayson_scripts = [
+                s for s in script_runner.alwayson_scripts if not _is_pid(s)
+            ]
+
+        # A null in a setting counts as its default: here and below.
         ad_only_selected_scripts = opts.data.get("ad_only_selected_scripts", True)
-        if not ad_only_selected_scripts:
+        if not ad_only_selected_scripts and ad_only_selected_scripts is not None:
             return script_runner, script_args
 
-        ad_script_names_string: str = opts.data.get("ad_script_names", SCRIPT_DEFAULT)
+        ad_script_names_string = opts.data.get("ad_script_names", SCRIPT_DEFAULT)
+        if ad_script_names_string is None:
+            ad_script_names_string = SCRIPT_DEFAULT
         ad_script_names = ad_script_names_string.split(",") + BUILTIN_SCRIPT.split(",")
         script_names_set = {
             name
@@ -3794,9 +4848,23 @@ class AfterDetailerScript(scripts.Script):
         script_runner.alwayson_scripts = filtered_alwayson
         return script_runner, script_args
 
-    def disable_controlnet_units(self, script_args: Sequence[Any]) -> list[Any]:
+    def disable_controlnet_units(
+        self, script_args: Sequence[Any], runner: Any = None
+    ) -> list[Any]:
+        # The places of ControlNet's own arguments: a unit of an API request
+        # is a dict there, and may leave "module" out.
+        places = set()
+        for script in getattr(runner, "alwayson_scripts", None) or []:
+            start, end = getattr(script, "args_from", None), getattr(script, "args_to", None)
+            if (
+                Path(getattr(script, "filename", None) or "").stem == "controlnet"
+                and start is not None
+                and end is not None
+            ):
+                places.update(range(start, end))
+
         new_args = []
-        for arg in script_args:
+        for i, arg in enumerate(script_args):
             if "controlnet" in arg.__class__.__name__.lower():
                 new = copy(arg)
                 if hasattr(new, "enabled"):
@@ -3805,7 +4873,7 @@ class AfterDetailerScript(scripts.Script):
                     new.input_mode = getattr(new.input_mode, "SIMPLE", "simple")
                 new_args.append(new)
 
-            elif isinstance(arg, dict) and "module" in arg:
+            elif isinstance(arg, dict) and ("module" in arg or i in places):
                 new = copy(arg)
                 new["enabled"] = False
                 new_args.append(new)
@@ -3821,13 +4889,15 @@ class AfterDetailerScript(scripts.Script):
         seed, subseed = self.get_seed(p)
         width, height = self.get_width_height(p, args)
         # Hires fix keeps p.width/height at the first-pass size, and with Skip
-        # img2img the sliders only set the size of a pass that never ran. With
+        # img2img the sliders only set the size of a pass that never ran; an
+        # earlier tab with a separate size can have enlarged the image too. With
         # the whole picture inpainted the host resizes the image to the canvas,
         # so use the image's own size or it is shrunk (and stretched) to it.
+        # Not for "Run ADetailer on an image", whose shell caps the canvas.
         if (
             not args.ad_inpaint_only_masked
             and not args.ad_use_inpaint_width_height
-            and (getattr(p, "enable_hr", False) or is_skip_img2img(p))
+            and not getattr(p, "_ad_standalone", False)
             and image is not None
         ):
             width = max(64, image.width // 8 * 8)
@@ -3912,7 +4982,14 @@ class AfterDetailerScript(scripts.Script):
 
         i2i.cached_c = [None, None]
         i2i.cached_uc = [None, None]
-        i2i.scripts, i2i.script_args = self.script_filter(p, args)
+        # Not saved to config.json by the scripts' setup (Forge Neo's Refiner):
+        # the settings hold the temporary values of this generation, which
+        # would outlive a restart.
+        save_again = _replace_settings_save(lambda *_args, **_kwargs: None)
+        try:
+            i2i.scripts, i2i.script_args = self.script_filter(p, args)
+        finally:
+            save_again()
         # Assigning script_args runs the scripts' setup, and the host's
         # built-in Sampler script (kept when "Apply only selected scripts" is
         # off) copies the main steps, sampler and scheduler onto the pass:
@@ -3925,7 +5002,7 @@ class AfterDetailerScript(scripts.Script):
         i2i._ad_inner = True
 
         if args.ad_controlnet_model != "Passthrough" and controlnet_type != "forge":
-            i2i.script_args = self.disable_controlnet_units(i2i.script_args)
+            i2i.script_args = self.disable_controlnet_units(i2i.script_args, i2i.scripts)
 
         if args.ad_controlnet_model not in ["None", "Passthrough"]:
             self.update_controlnet_args(i2i, args)
@@ -3963,6 +5040,17 @@ class AfterDetailerScript(scripts.Script):
 
         return i2i
 
+    @staticmethod
+    def _pattern_folder(base: Path, p, seed, prompt: str, image) -> Path | None:
+        """The folder inside `base` where the WebUI's "Directory name pattern"
+        saves this image, None when it saves to no sub-folder."""
+        if not getattr(opts, "save_to_dirs", False):
+            return None
+        namegen = images.FilenameGenerator(p, seed, prompt, image, basename="")
+        pattern = getattr(opts, "directories_filename_pattern", "") or "[prompt_words]"
+        dirname = namegen.apply(pattern).lstrip(" ").rstrip("\\ /")
+        return base / dirname if dirname else None
+
     def save_image(
         self, p, image, *, condition: str, suffix: str, extension: str | None = None
     ) -> None:
@@ -3970,6 +5058,14 @@ class AfterDetailerScript(scripts.Script):
             return
         if getattr(p, "_ad_standalone", False):
             p = self._standalone_infotext_p(p)
+
+        info = self.infotext(p)
+        orig = getattr(p, "_ad_orig", None)
+        if orig is not None:
+            # Skip img2img: the user's [steps] and [sampler] in the names, as in
+            # the result's (see postprocess_image_after_composite).
+            p = copy(p)
+            p.steps, p.sampler_name = orig.steps, orig.sampler_name
 
         i = get_i(p)
         if p.all_prompts:
@@ -3979,9 +5075,11 @@ class AfterDetailerScript(scripts.Script):
             save_prompt = p.prompt
         seed, _ = self.get_seed(p)
 
-        ad_save_images_dir: str = opts.data.get("ad_save_images_dir", "")
+        # Windows' "Copy as path" gives it in quotes.
+        ad_save_images_dir = str(opts.data.get("ad_save_images_dir", "") or "")
+        ad_save_images_dir = ad_save_images_dir.strip().strip('"').strip()
 
-        if not ad_save_images_dir.strip():
+        if not ad_save_images_dir:
             ad_save_images_dir = p.outpath_samples
 
         # Route every non-final ADetailer image into the AD_EXTRA_SUBDIR
@@ -3997,27 +5095,18 @@ class AfterDetailerScript(scripts.Script):
         # byte-for-byte), append AD_EXTRA_SUBDIR, and call save_image with
         # save_to_dirs=False so it doesn't add the date folder a second time.
         base_dir = Path(ad_save_images_dir)
-        if getattr(opts, "save_to_dirs", False):
-            try:
-                namegen = images.FilenameGenerator(
-                    p, seed, save_prompt, image, basename=""
-                )
-                pattern = (
-                    getattr(opts, "directories_filename_pattern", "")
-                    or "[prompt_words]"
-                )
-                dirname = namegen.apply(pattern).lstrip(" ").rstrip("\\ /")
-                if dirname:
-                    base_dir = base_dir / dirname
-            except Exception as e:  # noqa: BLE001
-                # Pattern API changed / unexpected shape: fall back to the
-                # flat base dir. Worse layout, but never lose the image.
-                print(
-                    f"[-] ADetailer: couldn't resolve the date sub-dir "
-                    f"({e}); saving '{AD_EXTRA_SUBDIR}' at the output root.",
-                    file=sys.stderr,
-                )
-                base_dir = Path(ad_save_images_dir)
+        try:
+            base_dir = (
+                self._pattern_folder(base_dir, p, seed, save_prompt, image) or base_dir
+            )
+        except Exception as e:  # noqa: BLE001
+            # Pattern API changed / unexpected shape: fall back to the
+            # flat base dir. Worse layout, but never lose the image.
+            print(
+                f"[-] ADetailer: couldn't resolve the date sub-dir "
+                f"({e}); saving '{AD_EXTRA_SUBDIR}' at the output root.",
+                file=sys.stderr,
+            )
 
         save_dir = base_dir / AD_EXTRA_SUBDIR
         try:
@@ -4041,7 +5130,7 @@ class AfterDetailerScript(scripts.Script):
                 prompt=save_prompt,
                 # A mask is saved as PNG: a lossy format blurs its edges.
                 extension=extension or opts.samples_format,
-                info=self.infotext(p),
+                info=info,
                 p=p,
                 suffix=suffix,
                 # We already resolved the date folder above; don't let
@@ -4076,7 +5165,7 @@ class AfterDetailerScript(scripts.Script):
             more_idx = len(BBOX_SORTBY) - 1 + BBOX_SORTBY_MORE.index(more)
             return sort_bboxes(pred, more_idx)
         sortby = opts.data.get("ad_bbox_sortby", BBOX_SORTBY[0])
-        sortby_idx = BBOX_SORTBY.index(sortby)
+        sortby_idx = BBOX_SORTBY.index(sortby) if sortby in BBOX_SORTBY else 0
         return sort_bboxes(pred, sortby_idx)
 
     def pred_preprocessing(self, p, pred: PredictOutput, args: ADetailerArgs):
@@ -4131,12 +5220,30 @@ class AfterDetailerScript(scripts.Script):
                 f"[-] ADetailer: dropped {_n_kept - len(pred.bboxes)} "
                 f"overlapping detection(s) of the same region.\n"
             )
+        # In the host's Inpaint only the detections in the painted area count,
+        # so top k chooses among them (masks as inpainted) and Merge joins the
+        # masks after that filter. Not Merge and Invert: its background is what
+        # no detection covers, painted or not.
+        painted = self.get_painted_area(p)
+        in_painted_area = painted is not None
+        if (
+            in_painted_area
+            and args.ad_mask_k
+            and args.ad_mask_merge_invert != "Merge and Invert"
+        ):
+            masks, groups = mask_preprocess(
+                pred.masks,
+                kernel=args.ad_dilate_erode,
+                x_offset=args.ad_x_offset,
+                y_offset=args.ad_y_offset,
+            )
+            keep = self.inpaint_mask_filter(painted, masks)
+            for name in ("bboxes", "masks", "confidences", "class_names"):
+                values = getattr(pred, name)
+                if values:
+                    setattr(pred, name, [values[groups[k][0]] for k in keep])
         pred = filter_k_by(pred, k=args.ad_mask_k, by=args.ad_mask_filter_method)
         pred = self.sort_bboxes(pred)
-        # With the host's "Whole picture" only the detections in the painted area
-        # count, so Merge joins the masks after that filter. Not Merge and Invert:
-        # its background is what no detection covers, painted or not.
-        in_painted_area = is_img2img_inpaint(p) and not is_inpaint_only_masked(p)
         merge_later = in_painted_area and args.ad_mask_merge_invert == "Merge"
         masks, groups = mask_preprocess(
             pred.masks,
@@ -4147,8 +5254,7 @@ class AfterDetailerScript(scripts.Script):
         )
 
         if in_painted_area:
-            image_mask = self.get_image_mask(p)
-            keep = self.inpaint_mask_filter(image_mask, masks)
+            keep = self.inpaint_mask_filter(painted, masks)
             masks = [masks[k] for k in keep]
             groups = [groups[k] for k in keep]
         if merge_later:
@@ -4293,6 +5399,7 @@ class AfterDetailerScript(scripts.Script):
         # Also on the answer of a pass that fails: a folder counts from it
         # the pictures without a saved prompt.
         prompt_note = ""
+        _keep_models_whole()
         # The parameters the picture came with: a result that still has them
         # was not given the pass's own, so its status reads no values from them.
         try:
@@ -4436,17 +5543,26 @@ class AfterDetailerScript(scripts.Script):
             # and a Flux model Flux's values anyway (CFG 7 ran it with a real
             # negative pass: burnt and twice as slow, issue #9).
             steps, cfg_scale, scheduler = 28, 7.0, "Automatic"
-            preset = _img2img_preset_values(_standalone_family(args))
+
+            def values_of(family) -> dict:
+                values = _img2img_preset_values(family)
+                try:
+                    if values.get("sampler") not in {s.name for s in all_samplers}:
+                        values.pop("sampler", None)
+                    labels = {getattr(s, "label", None) for s in schedulers}
+                    if values.get("scheduler") not in labels:
+                        values.pop("scheduler", None)
+                except Exception:  # noqa: BLE001
+                    values.pop("sampler", None)
+                    values.pop("scheduler", None)
+                return values
+
+            family = _standalone_family(args)
+            preset = values_of(family)
             steps = preset.get("steps", steps)
             cfg_scale = preset.get("cfg_scale", cfg_scale)
-            try:
-                if preset.get("sampler") in {s.name for s in all_samplers}:
-                    sampler = preset["sampler"]
-                labels = {getattr(s, "label", None) for s in schedulers}
-                if preset.get("scheduler") in labels:
-                    scheduler = preset["scheduler"]
-            except Exception:  # noqa: BLE001
-                pass
+            sampler = preset.get("sampler", sampler)
+            scheduler = preset.get("scheduler", scheduler)
 
             # Attribute access (not opts.data.get) so an UNCHANGED output dir
             # still resolves to its effective default (which lives in
@@ -4491,6 +5607,9 @@ class AfterDetailerScript(scripts.Script):
                 negative_prompt=pass_negative,
                 all_prompts=[pass_prompt],
                 all_negative_prompts=[pass_negative],
+                # For Forge Neo's "Save Raw Comments" (see infotext).
+                _all_prompts_c=[main_prompt],
+                _all_negative_prompts_c=[main_negative],
                 seed=seed,
                 subseed=subseed,
                 all_seeds=[seed],
@@ -4519,11 +5638,25 @@ class AfterDetailerScript(scripts.Script):
                 override_settings={},
                 _ad_standalone=True,
             )
+            # What the pass runs with, for the parameters and the names of the
+            # files of this run (see _standalone_infotext_p).
+            p._ad_pass_values = lambda: {
+                "steps": self.get_steps(p, args),
+                "cfg_scale": self.get_cfg_scale(p, args),
+                "sampler_name": self.get_sampler(p, args),
+                "denoising_strength": args.ad_denoising_strength,
+                **self.get_scheduler(p, args),
+            }
+            p._ad_pass_overrides = lambda: self.get_override_settings(p, args)
             # The preset's img2img Distilled CFG (Flux) or Shift (the models
             # that use one), as Forge Neo's img2img tab passes it; get_i2i_p
             # passes it on. Without it the host's default stays.
             if "distilled_cfg_scale" in preset:
                 p.distilled_cfg_scale = preset["distilled_cfg_scale"]
+            if family is None:
+                # A model not loaded yet whose file does not tell its family:
+                # asked again once the pass has loaded it.
+                p._ad_late_values = values_of
             # A folder run warns about a tab's checkpoint of another model
             # family once for the whole folder, not once for every picture:
             # the tabs already warned stay on the script until the folder ends.
@@ -4646,6 +5779,14 @@ class AfterDetailerScript(scripts.Script):
             # Before the picture's prompts are put back below, which would
             # make a result that still has the picture's parameters look new.
             used_note = _used_values_note(pp.image, source_parameters)
+            try:
+                text = pp.image.info.get("parameters")
+                if isinstance(text, str) and text and text != source_parameters:
+                    pp.image.info["parameters"] = _with_network_hashes(
+                        text, p.extra_generation_params
+                    )
+            except Exception:  # noqa: BLE001 — keep the pass's parameters
+                pass
             if from_image:
                 # The WebUI wrote the region's img2img prompt (the tab's) as
                 # the result's main prompt: a next run on the result would
@@ -4724,11 +5865,23 @@ class AfterDetailerScript(scripts.Script):
                     if info is None and getattr(opts, "enable_pnginfo", True):
                         info = ""
                     # Named with the completed copy of the shell, as the
-                    # previews are ([user], [denoising] file-name tokens).
+                    # previews are ([user] file-name token), and the settings
+                    # of the pass that made it ([sampler], [steps], [cfg]...).
+                    # The prompt is for a sub-folder pattern such as [prompt].
+                    named = self._standalone_infotext_p(p)
+                    folder = {}
+                    if "[seed" in str(getattr(opts, "directories_filename_pattern", "")):
+                        # The seed for the folder only: given to save_image, it
+                        # would change the names of the files too.
+                        inside = self._pattern_folder(
+                            Path(save_dir), named, seed, p.prompt, pp.image
+                        )
+                        if inside is not None:
+                            save_dir, folder = str(inside), {"save_to_dirs": False}
                     images.save_image(
-                        pp.image, save_dir, "",
+                        pp.image, save_dir, "", prompt=p.prompt,
                         extension=opts.samples_format,
-                        p=self._standalone_infotext_p(p), info=info,
+                        p=named, info=info, **folder,
                     )
                     status += f" Saved to the '{AD_APPLY_SUBDIR}' folder."
                     # The WebUI's file format (Settings > Saving images) is
@@ -4785,6 +5938,29 @@ class AfterDetailerScript(scripts.Script):
             i for i, mask in enumerate(ad_mask) if has_intersection(img2img_mask, mask)
         ]
 
+    def get_painted_area(self, p) -> Image.Image | None:
+        """The host's inpaint mask on the picture the detections come from.
+        None when there is none, or when "Only masked" did not say which part
+        of the picture it cut out."""
+        if not is_img2img_inpaint(p):
+            return None
+        if not is_inpaint_only_masked(p):
+            return self.get_image_mask(p)
+        # "Only masked": that part holds a margin around the painted area, also
+        # with other faces, which the host covers with the original picture.
+        cut = getattr(p, "paste_to", None)
+        if not cut:
+            return None
+        mask = self.get_image_mask(p)
+        # Forge Neo takes a mask of another size than the picture, and gives
+        # the part on the picture.
+        picture = (getattr(p, "init_images", None) or [None])[0]
+        size = getattr(picture, "size", None) or mask.size
+        if mask.size != size:
+            mask = mask.resize(size, resample=Image.NEAREST)
+        x, y, width, height = cut
+        return mask.crop((x, y, x + width, y + height))
+
     @staticmethod
     def get_image_mask(p) -> Image.Image:
         mask = p.image_mask
@@ -4801,6 +5977,11 @@ class AfterDetailerScript(scripts.Script):
         if getattr(p, "inpainting_mask_invert", False):
             mask = ImageChops.invert(mask)
         mask = create_binary_mask(mask)
+        if is_inpaint_only_masked(p):
+            # The host reads the painted area on the whole mask then, and does
+            # not use the Resize mode: "Crop and resize" could cut the area
+            # away, and Forge Neo's "Latent upscale" raises an error here.
+            return mask
 
         width, height = p.width, p.height
         if is_skip_img2img(p) and hasattr(p, "init_images") and p.init_images:
@@ -4813,13 +5994,14 @@ class AfterDetailerScript(scripts.Script):
         bbox: Sequence[Any],
         image_size: tuple[int, int],
         args: ADetailerArgs | None = None,
+        steps: int | None = None,
     ):
         # Per-tab value wins when set (> 0); 0 falls back to the global
         # Settings value, so users who only set the global option are
         # unaffected and existing behavior is preserved.
         denoise_power = getattr(args, "ad_dynamic_denoise_power", 0) or 0
         if denoise_power == 0:
-            denoise_power = opts.data.get("ad_dynamic_denoise_power", 0)
+            denoise_power = opts.data.get("ad_dynamic_denoise_power", 0) or 0
         if denoise_power == 0:
             return denoise_strength
 
@@ -4834,6 +6016,14 @@ class AfterDetailerScript(scripts.Script):
             # A negative power on a region covering the whole image is
             # 0 ** negative: keep the unmodified strength instead of aborting.
             return denoise_strength
+        # Not below the smallest step of the slider: with the WebUI's "do
+        # exactly the amount of steps the slider specifies" it divides the steps
+        # by the strength, and one near zero gave a schedule of millions. Over
+        # 1000, the model's own steps, some samplers (DDIM, UniPC) stop.
+        least = 0.01
+        if steps and getattr(opts, "img2img_fix_steps", False):
+            least = max(least, steps / 990)
+        modified_strength = max(modified_strength, min(denoise_strength, least))
 
         print(
             f"[-] ADetailer: dynamic denoising -- {denoise_strength:.2f} -> {modified_strength:.2f}"
@@ -4845,8 +6035,8 @@ class AfterDetailerScript(scripts.Script):
     def get_optimal_crop_image_size(
         inpaint_width: int, inpaint_height: int, bbox: Sequence[Any], p2=None
     ) -> tuple[int, int]:
-        calculate_optimal_crop = opts.data.get(
-            "ad_match_inpaint_bbox_size", InpaintBBoxMatchMode.OFF.value
+        calculate_optimal_crop = (
+            opts.data.get("ad_match_inpaint_bbox_size") or InpaintBBoxMatchMode.OFF.value
         )
 
         optimal_resolution: tuple[int, int] | None = None
@@ -4936,7 +6126,20 @@ class AfterDetailerScript(scripts.Script):
                     group = gc[j]
                     cls = group
             had_inline = isinstance(p2.prompt, str) and "[class=" in p2.prompt.lower()
-            new_pos = _resolve_inline_class_prompt(p2.prompt, cls)
+            added, added_neg = (
+                _strip_host_comments(getattr(args, box, "") or "")
+                .strip().lstrip(",").strip()
+                for box in ("ad_prompt_append", "ad_negative_prompt_append")
+            )
+            # As they are in the prompt: with the LoRA trigger words, and the
+            # main prompt's values for their wildcards (see _get_prompt).
+            in_prompt = getattr(self, "_ad_added_texts", {})
+            added, brought = in_prompt.get(p2.prompt, (added, False))
+            added_neg, brought_neg = in_prompt.get(p2.negative_prompt, (added_neg, False))
+            # The blocks can leave a single part of an AND, with its weight, as
+            # a [PROMPT=words] in them can bring one.
+            was_and = had_inline and (brought or bool(re.search(r"\bAND\b", p2.prompt)))
+            new_pos = _resolve_inline_class_prompt(p2.prompt, cls, added, brought)
             # A [SKIP] token surviving inline resolution — e.g. from a matching
             # `[CLASS=hand] [SKIP] [/CLASS]` block — means "skip this region"
             # even when base text is present. Normalise to a bare [SKIP] so the
@@ -4971,7 +6174,7 @@ class AfterDetailerScript(scripts.Script):
                 "[class=" in neg.lower() or "[skip]" in neg.lower()
             )
             if had_inline_neg:
-                new_neg = _resolve_inline_class_prompt(neg, cls)
+                new_neg = _resolve_inline_class_prompt(neg, cls, added_neg, brought_neg)
                 # [SKIP] is a positive-prompt-only control token; a stray one from
                 # a negative inline block is meaningless — drop it so it never
                 # leaks into negative conditioning.
@@ -4998,7 +6201,7 @@ class AfterDetailerScript(scripts.Script):
                 p2.prompt = _merge_lora_tags(p2.prompt, _without_style_loras(extras, p))
                 if args.ad_use_lora_triggers:
                     p2.prompt = _append_lora_triggers(
-                        p2.prompt, _extract_lora_triggers(extras)
+                        p2.prompt, _extract_lora_triggers(extras), was_and
                     )
             # No block matches this region and there is no text outside the
             # blocks (or [PROMPT] sits only in another class's block): decided
@@ -5012,9 +6215,7 @@ class AfterDetailerScript(scripts.Script):
                 ("ad_prompt", "prompt", 0),
                 ("ad_negative_prompt", "negative_prompt", 1),
             ):
-                raw = re.split(
-                    r"\s*\[SEP\]\s*", _strip_host_comments(getattr(args, field))
-                )
+                raw = _split_sep(_strip_host_comments(getattr(args, field)))
                 raw = raw[min(j, len(raw) - 1)]
                 # Around the [PROMPT] and [PROMPT=words] tokens, as the pass.
                 bits = re.split(r"(\[PROMPT(?:=[^\]]*)?\])", raw)
@@ -5158,7 +6359,8 @@ class AfterDetailerScript(scripts.Script):
         p2.seed = self.get_each_tab_seed(seed, j)
         p2.subseed = self.get_each_tab_seed(subseed, j)
         p2.denoising_strength = self.get_dynamic_denoise_strength(
-            p2.denoising_strength, pred.bboxes[j], pp.image.size, args
+            p2.denoising_strength, pred.bboxes[j], pp.image.size, args,
+            getattr(p2, "steps", None),
         )
 
         p2.cached_c = [None, None]
@@ -5239,8 +6441,20 @@ class AfterDetailerScript(scripts.Script):
             getattr(self, "_ad_network_hashes", None),
         )
         _drop_distilled_cfg(self, getattr(p, "extra_generation_params", None))
+        _keep_models_whole()
+        p._ad_file_names = None  # an X/Y/Z cell is a copy of the one before
         if getattr(p, "_ad_disabled", False):
             return
+        _note_job_vae()
+
+        # The page's tabs, read again at each picture: in use from now on, so
+        # that a field changed while the WebUI works goes to a copy
+        # (on_widget_change). Generate marks them; the gallery's button and
+        # Shift+Enter do not go through its click.
+        if not getattr(p, "is_api", False):
+            for arg in args_:
+                if isinstance(arg, dict):
+                    arg.setdefault("is_api", ())
 
         # An X/Y/Z "ADetailer model 1st" axis sets the 1st tab's detector for
         # this cell only (get_args merges it), also on a tab left on None:
@@ -5336,7 +6550,18 @@ class AfterDetailerScript(scripts.Script):
         # the detailer passes find the hires model loaded instead.
         _main_model_family()
 
-        arg_list = self.get_args(p, *args_)
+        try:
+            arg_list = self.get_args(p, *args_)
+        except ValueError:
+            # The cell's value is wrong for its only tab: it is not detailed.
+            # Drop what the earlier cells wrote, as above. Not Steps, Sampler
+            # and Size: Skip img2img has just written this cell's.
+            if xyz_cell:
+                for key in [
+                    k for k in p.extra_generation_params if str(k).startswith("ADetailer ")
+                ]:
+                    del p.extra_generation_params[key]
+            raise
 
         if hasattr(p, "_ad_xyz_prompt_sr"):
             self._record_xyz_prompt_sr(p, arg_list)
@@ -5389,7 +6614,7 @@ class AfterDetailerScript(scripts.Script):
         def checked(
             parts: list[str], used: list[str], typed: str, blank: str
         ) -> list[str]:
-            raw = re.split(r"\s*\[SEP\]\s*", typed or "")
+            raw = _split_sep(typed or "")
             if not len(parts) == len(used) == len(raw):
                 return parts
 
@@ -5415,7 +6640,9 @@ class AfterDetailerScript(scripts.Script):
         # or whose text outside the blocks, was only such a token: there the
         # empty tokens stay as typed, and the others are the text they bring.
         def as_typed(parts: list[str], field: str, bare: ADetailerArgs) -> list[str]:
-            raw = re.split(r"\s*\[SEP\]\s*", getattr(bare, field) or "")
+            raw = _split_sep(getattr(bare, field) or "")
+            # First: the S/R's value can write a token too.
+            raw = [_sr_around_tokens(text, p._ad_xyz_prompt_sr) for text in raw]
             parts = list(parts)
             for k, part in enumerate(parts):
                 if k >= len(raw) or "[PROMPT=" not in raw[k]:
@@ -5430,10 +6657,41 @@ class AfterDetailerScript(scripts.Script):
                         found = [brings(token, field, bare) for token in bits[1::2]]
                         if all(text.strip() for text in found):
                             continue
-                        bits[1::2] = [new or old for new, old in zip(found, bits[1::2])]
-                    for pair in p._ad_xyz_prompt_sr:
-                        bits[0::2] = [b.replace(pair.s, pair.r) for b in bits[0::2]]
-                    parts[k] = "".join(bits)
+                        # The weight of the last part stays last, as in the pass.
+                        out = bits[0]
+                        for i, new in enumerate(found):
+                            token, after = bits[2 * i + 1 : 2 * i + 3]
+                            out += main_then_text(
+                                new or token, after, i == len(found) - 1,
+                                bool(new) and token != "[PROMPT]"
+                                and " AND " in brings("[PROMPT]", field, bare),
+                            )
+                        text = out
+                    parts[k] = text
+            return parts
+
+        # The text the tab adds goes before the weight of an AND part, and a part
+        # that a token brought alone ("red hair:0.5") pastes back without its
+        # AND: saved as typed, the token too, when only that gives the pass's
+        # prompt back.
+        def with_added(
+            parts: list[str], field: str, tab: ADetailerArgs, pasted
+        ) -> list[str]:
+            which = field == "ad_negative_prompt"
+            raw = _split_sep(getattr(tab, field) or "")
+            if not any("[PROMPT=" in text for text in raw):
+                return parts
+            parts, used = list(parts), self.get_prompt(p, tab)[which]
+
+            def gives(text: str, k: int) -> bool:
+                again = self.get_prompt(pasted, tab.copy(update={field: text}))[which]
+                return again[0].split() == used[k].split()
+
+            for k in range(min(len(parts), len(raw), len(used))):
+                if "[PROMPT=" in raw[k] and not gives(parts[k], k):
+                    typed = _sr_around_tokens(raw[k], p._ad_xyz_prompt_sr)
+                    if gives(typed, k):
+                        parts[k] = typed
             return parts
 
         # A part that ends inside a comment still open ends its line before
@@ -5487,6 +6745,15 @@ class AfterDetailerScript(scripts.Script):
                     blank_negative[0],
                 ),
                 "ad_negative_prompt", bare,
+            )
+            whole = tab.copy(
+                update={"ad_prompt": positive, "ad_negative_prompt": negative}
+            )
+            replaced_positive_prompt = with_added(
+                replaced_positive_prompt, "ad_prompt", whole, pasted
+            )
+            replaced_negative_prompt = with_added(
+                replaced_negative_prompt, "ad_negative_prompt", whole, pasted
             )
             tab.ad_prompt = join(replaced_positive_prompt, tab.ad_prompt)
             tab.ad_negative_prompt = join(
@@ -5609,6 +6876,8 @@ class AfterDetailerScript(scripts.Script):
                 # at module top) for consistency with the snapshot in the
                 # outer postprocess_image.
                 initial_image = copy(pp.image)
+                # And the LoRA / embedding hashes of the tabs before this one.
+                earlier_hashes = copy(getattr(p, "extra_generation_params", None))
                 was_skipped = False
 
                 is_processed = False
@@ -5696,6 +6965,14 @@ class AfterDetailerScript(scripts.Script):
                     pp.image = initial_image
                     # Nor are the prompts of the classes done so far.
                     drop_resolved_prompts(p, n)
+                    # Nor their LoRAs and embeddings: back to the host's own
+                    # hashes, then those of the earlier tabs, which are kept.
+                    params = getattr(p, "extra_generation_params", None)
+                    record = getattr(self, "_ad_network_hashes", None)
+                    restore_network_hashes(params, record)
+                    self._ad_network_hashes = merge_network_hashes(
+                        params, earlier_hashes, record
+                    )
                     print(
                         f"[-] ADetailer: sequential class pass on tab "
                         f"{n + 1} was skipped - rolled back to the "
@@ -5718,6 +6995,10 @@ class AfterDetailerScript(scripts.Script):
         if skip_note:
             self._ad_family_note = skip_note
             return False
+        # The same for one that already failed to load in this generation: the
+        # next images do not wait for it, and for the main model, again.
+        if _failed_to_load_before(p, n, i2i):
+            return False
         # A __name__ wildcard the main prompt also holds takes the value drawn
         # there for this image. Asked for here, on the text the pass will use
         # (comments gone, X/Y/Z S/R applied, every [SEP] part, the append
@@ -5737,6 +7018,9 @@ class AfterDetailerScript(scripts.Script):
         # One entry per region, in order: its prompts and whether a wildcard
         # or variant in them was resolved (see keep_resolved_prompts).
         resolved_regions: list[list] = []
+        # The LoRA / embedding hashes of the regions, for the image only if
+        # the pass is kept.
+        region_hashes: dict[str, Any] = {}
         # What a script of the pass can draw in them: Dynamic Prompts' variant
         # and wildcard marks, and its own ones of Settings > Dynamic Prompts.
         draw_marks = list(_DYNAMIC_PROMPTS_MARKS[:2])
@@ -5772,7 +7056,10 @@ class AfterDetailerScript(scripts.Script):
                     # "[" that rich would read as markup.
                     sys.stdout.write(note + "\n")
 
-        say_empty(_empty_prompt_note(getattr(args, "ad_prompt", ""), ad_prompts, n))
+        typed_prompt = _sr_around_tokens(
+            getattr(args, "ad_prompt", "") or "", getattr(p, "_ad_xyz_prompt_sr", None) or []
+        )
+        say_empty(_empty_prompt_note(typed_prompt, ad_prompts, n))
 
         is_mediapipe = args.is_mediapipe()
 
@@ -5985,6 +7272,32 @@ class AfterDetailerScript(scripts.Script):
                 )
                 continue
 
+            # A blur too wide for a small region leaves nothing of its mask to
+            # redraw, and when it turns black, with "Inpaint only masked", the
+            # host redraws the whole picture at the inpaint size. Give that
+            # region a smaller one. From i2i: p2 is used again for the next.
+            region_blur = getattr(i2i, "mask_blur", None)
+            if region_blur is not None:
+                visible_blur = visible_mask_blur(
+                    p2.image_mask, region_blur, _soft_inpaints(p2)
+                )
+                if visible_blur is None:
+                    print(
+                        f"[-] ADetailer: tab {n + 1}, region {j + 1} not "
+                        "inpainted: its mask is empty."
+                    )
+                    resolved_regions.append(
+                        [p2.prompt, getattr(p2, "negative_prompt", ""), False, False]
+                    )
+                    continue
+                if visible_blur != region_blur:
+                    print(
+                        f"[-] ADetailer: tab {n + 1}, region {j + 1}: mask blur "
+                        f"{region_blur} hides a region this small, "
+                        f"{visible_blur} used for it."
+                    )
+                p2.mask_blur = region_blur = visible_blur
+
             self._apply_auto_class_guard(
                 p2, args, pred, j, steps, _seq_label is not None
             )
@@ -6009,10 +7322,20 @@ class AfterDetailerScript(scripts.Script):
                             db.apply_negative_styles_to_prompt("", ad_styles),
                         )
                     )
-                    if strip_loras or commented:
-                        styled = db.apply_styles_to_prompt(p2.prompt, ad_styles)
-                        styled_neg = db.apply_negative_styles_to_prompt(
-                            p2.negative_prompt, ad_styles
+                    # The main prompt this region took can still hold the
+                    # styles, when get_prompt() could not take them out.
+                    done = self._holds_styled_main(p, p2.prompt, False)
+                    done_neg = self._holds_styled_main(p, p2.negative_prompt, True)
+                    if strip_loras or commented or done or done_neg:
+                        styled = (
+                            p2.prompt if done
+                            else db.apply_styles_to_prompt(p2.prompt, ad_styles)
+                        )
+                        styled_neg = (
+                            p2.negative_prompt if done_neg
+                            else db.apply_negative_styles_to_prompt(
+                                p2.negative_prompt, ad_styles
+                            )
                         )
                         if commented:
                             styled = _strip_host_comments(styled)
@@ -6098,6 +7421,9 @@ class AfterDetailerScript(scripts.Script):
             # And the model the pass starts with, for _unapplied_lora_note.
             pass_model = _pass_model()
             anima_reference = _anima_reference_off(p2)
+            # "Save init images when using img2img": the pass's are the
+            # half-done picture, one for each region, also in txt2img.
+            init_images = _option_off("save_init_img")
             references = _save_references(p)
             waiting = getattr(pass_model, "ini_latent", None)
             if not getattr(p, "_ad_model_changed", False):
@@ -6110,6 +7436,7 @@ class AfterDetailerScript(scripts.Script):
             p._ad_pass_ran = True
             stitched_undo = _stitched_references_in_pass(p, p2)
             _lora_control_in_pass(p2)
+            late_undo = _late_model_values(p, i2i, p2, args)
             stop_again = _finish_despite_stop(p2)
             # Forge Neo ends a pass cancelled before its first step with the
             # last latent of the job: not that of the main image, whose size
@@ -6118,15 +7445,21 @@ class AfterDetailerScript(scripts.Script):
             last_latent = getattr(state, "current_latent", None)
             if last_latent is not None:
                 state.current_latent = None
+            halfway = False
+            hook = _controlnet_hook(p2)
             try:
                 try:
                     processed = process_images(p2)
                 finally:
                     if stop_again is not None:
                         stop_again()
+                    if late_undo is not None:
+                        late_undo()
                     if stitched_undo is not None:
                         stitched_undo()
-                    _anima_reference_restore(anima_reference)
+                    for put_back in (init_images, anima_reference):
+                        if put_back is not None:
+                            put_back()
                     _restore_references(references)
                     if last_latent is not None and state.current_latent is None:
                         state.current_latent = last_latent
@@ -6137,6 +7470,7 @@ class AfterDetailerScript(scripts.Script):
                             _forget_stitched_references()
                     _keep_distilled_cfg(self, p)
             except NansException as e:
+                _drop_controlnet_hook(hook)
                 msg = f"[-] ADetailer: 'NansException' occurred with {ordinal(n + 1)} settings.\n{e}"
                 print(msg, file=sys.stderr)
                 self._ad_nan_regions = getattr(self, "_ad_nan_regions", 0) + 1
@@ -6152,7 +7486,10 @@ class AfterDetailerScript(scripts.Script):
                 # Forge Neo returns no latent when a cancel lands before the
                 # first sampling step and then fails on it. The user cancelled,
                 # so discard the pass instead of reporting a failure.
+                halfway = _load_stopped_halfway(e)
+                _drop_controlnet_hook(hook)
                 if not (state.interrupted or state.skipped):
+                    model_lost = halfway or _model_lost()
                     # Any other error (out of memory, a model that fails to load, ...)
                     # fails this region only: it is left unchanged and the
                     # next regions and tabs still run, keeping the regions
@@ -6178,7 +7515,11 @@ class AfterDetailerScript(scripts.Script):
                     sys.stderr.write(
                         f"[-] ADetailer: region {j + 1} of tab {n + 1} failed "
                         f"({type(e).__name__}: {detail}); left unchanged, "
-                        "going on with the next one.\n"
+                        + (
+                            "and so are the others: the model of the tab did not load.\n"
+                            if model_lost
+                            else "going on with the next one.\n"
+                        )
                     )
                     try:
                         from modules import devices as _devices
@@ -6191,6 +7532,9 @@ class AfterDetailerScript(scripts.Script):
                         if hasattr(i2i, name):
                             setattr(p2, name, getattr(i2i, name))
                     p2.color_corrections = None
+                    if model_lost:
+                        # The same files would fail again for every region.
+                        break
                     continue
                 # The missing latent is how Forge Neo ends a cancelled pass: no
                 # error to name. Any other one is told, as the cancel hides it.
@@ -6211,6 +7555,9 @@ class AfterDetailerScript(scripts.Script):
                 )
                 if family_note:
                     self._ad_family_note = family_note
+                _main_model_after_failed_load(
+                    p, n, i2i, said=bool(family_note), halfway=halfway
+                )
                 p2.close()
                 if isinstance(_hijack_params, dict):
                     try:
@@ -6260,7 +7607,7 @@ class AfterDetailerScript(scripts.Script):
                     processed.images[0],
                     region_before[1],
                     args.ad_inpaint_only_masked_padding,
-                    args.ad_mask_blur,
+                    args.ad_mask_blur if region_blur is None else region_blur,
                 )
 
             if region_start is not None:
@@ -6309,11 +7656,10 @@ class AfterDetailerScript(scripts.Script):
             # The image is saved with the main pass's "Lora hashes" and "TI
             # hashes": add those of this pass, or a LoRA or an embedding used
             # only in the ADetailer prompt is missing there (as in the
-            # diffus-me/adetailer fork, commit 2a8c7ee).
-            self._ad_network_hashes = merge_network_hashes(
-                getattr(p, "extra_generation_params", None),
-                getattr(p2, "extra_generation_params", None),
-                getattr(self, "_ad_network_hashes", None),
+            # diffus-me/adetailer fork, commit 2a8c7ee). Below, once the pass
+            # is kept: a cancelled one leaves nothing in the image.
+            merge_network_hashes(
+                region_hashes, getattr(p2, "extra_generation_params", None)
             )
             p2 = copy(i2i)
             p2.init_images = [processed.images[0]]
@@ -6334,6 +7680,11 @@ class AfterDetailerScript(scripts.Script):
 
         if processed is not None:
             pp.image = _back_to_overlay_size(p, processed.images[0], pp.image.size)
+            self._ad_network_hashes = merge_network_hashes(
+                getattr(p, "extra_generation_params", None),
+                region_hashes,
+                getattr(self, "_ad_network_hashes", None),
+            )
             # "ADetailer resolved prompt": written only for a tab where a
             # wildcard or variant was resolved. Not for "Run ADetailer on an
             # image" and folder runs: their pass runs no script that draws
@@ -6352,6 +7703,16 @@ class AfterDetailerScript(scripts.Script):
         # WebUI that never calls this hook loses nothing: postprocess_image()
         # takes them out for the image itself.
         start_resolved_prompts(p)
+        # Skip img2img: back to the throwaway pass, for this batch to sample
+        # (see postprocess_image_after_composite).
+        if hasattr(p, "_ad_throwaway_steps"):
+            p.steps, p.sampler_name = p._ad_throwaway_steps, "Euler"
+        # The same for the LoRA / embedding hashes of its detailer passes: the
+        # WebUI writes this batch's own only after this hook, if it has any.
+        restore_network_hashes(
+            getattr(p, "extra_generation_params", None),
+            getattr(self, "_ad_network_hashes", None),
+        )
         _drop_distilled_cfg(self, getattr(p, "extra_generation_params", None))
         # The main model, which the WebUI has just loaded: at the first pass the
         # checkpoint of the hires fix can still be the one loaded. Not so on
@@ -6374,6 +7735,8 @@ class AfterDetailerScript(scripts.Script):
                 _restore_references(getattr(p, "_ad_references", None))
                 if model_changed:
                     _restore_stitched_references(p)
+        if p is not None:
+            p._ad_file_names = None
         # The first batch of a job: init() has just run.
         if not kwargs.get("batch_number"):
             _encode_waiting_photo(p)
@@ -6404,10 +7767,17 @@ class AfterDetailerScript(scripts.Script):
         ):
             return
 
+        _note_file_names(p)
         # Manual mode is decided once per generation, in process(): read here
         # again, a change made mid-job left a Skip img2img image at the
         # throwaway size or the other scripts stopped for the next batches.
         pp.image = self.get_i2i_init_image(p, pp)
+        if is_skip_img2img(p):
+            # The WebUI's img2img color correction, applied right after this
+            # hook, holds the colours of the init image as the throwaway pass
+            # got it, cropped to 128x128. The init image itself needs none, and
+            # each region has had its own in its pass.
+            p.color_corrections = None
         pp.image = ensure_pil_image(pp.image, "RGB")
         init_image = copy(pp.image)
         arg_list = self.get_args(p, *args_)
@@ -6462,49 +7832,57 @@ class AfterDetailerScript(scripts.Script):
         # restart the scripts shut down above and restore params.txt.
         try:
             is_processed = False
-            with CNHijackRestore(), pause_total_tqdm(), cn_allow_script_control():
-                for n, args in enumerate(arg_list):
-                    if args.need_skip():
-                        continue
-                    # Per-tab "Apply only on hires.fix" toggle — if on, run only
-                    # during the post-hires-upscale postprocess call. See helper
-                    # for the full decision matrix.
-                    if _should_skip_for_hires_only(p, args):
-                        continue
-                    tab_processed = self._postprocess_image_inner(p, pp, args, n=n)
-                    is_processed |= tab_processed
-                    # The pass has just loaded the tab's own checkpoint, and
-                    # with it the WebUI worked out its hash: written now when
-                    # it was not known as the generation started.
-                    if tab_processed:
-                        add_model_hashes(getattr(p, "extra_generation_params", None), n)
-                    # Save the image right after THIS tab finished its inpaint
-                    # pass(es), so the user gets one file per ADetailer stage and
-                    # can roll back to a previous one if the next pass spoils it.
-                    # Sequential-class tabs are EXCLUDED here: they already save
-                    # one step image per class inside `_postprocess_image_inner`,
-                    # and the last of those equals this tab's final image — saving
-                    # again would just duplicate it. Saved with Skip img2img too:
-                    # a step is a detailer result, unlike the -ad-before image,
-                    # which is then the init image.
-                    if (
-                        tab_processed
-                        and not self._will_run_sequential(args)
-                    ):
-                        self.save_image(
-                            p,
-                            pp.image,
-                            condition="ad_save_intermediate_steps",
-                            suffix=f"-ad-step-{n + 1}",
-                        )
-
-            if is_processed and not is_skip_img2img(p):
-                self.save_image(
-                    p, init_image, condition="ad_save_images_before", suffix="-ad-before"
-                )
+            first_image = pp.image
+            try:
+                with CNHijackRestore(), pause_total_tqdm(), cn_allow_script_control():
+                    for n, args in enumerate(arg_list):
+                        if args.need_skip():
+                            continue
+                        # Per-tab "Apply only on hires.fix" toggle — if on, run only
+                        # during the post-hires-upscale postprocess call. See helper
+                        # for the full decision matrix.
+                        if _should_skip_for_hires_only(p, args):
+                            continue
+                        tab_processed = self._postprocess_image_inner(p, pp, args, n=n)
+                        is_processed |= tab_processed
+                        # The pass has just loaded the tab's own checkpoint, and
+                        # with it the WebUI worked out its hash: written now when
+                        # it was not known as the generation started.
+                        if tab_processed:
+                            add_model_hashes(getattr(p, "extra_generation_params", None), n)
+                        # Save the image right after THIS tab finished its inpaint
+                        # pass(es), so the user gets one file per ADetailer stage and
+                        # can roll back to a previous one if the next pass spoils it.
+                        # Sequential-class tabs are EXCLUDED here: they already save
+                        # one step image per class inside `_postprocess_image_inner`,
+                        # and the last of those equals this tab's final image — saving
+                        # again would just duplicate it. Saved with Skip img2img too:
+                        # a step is a detailer result, unlike the -ad-before image,
+                        # which is then the init image.
+                        if (
+                            tab_processed
+                            and not self._will_run_sequential(args)
+                        ):
+                            self.save_image(
+                                p,
+                                pp.image,
+                                condition="ad_save_intermediate_steps",
+                                suffix=f"-ad-step-{n + 1}",
+                            )
+            except BaseException:
+                # The picture that an earlier tab, or class, already changed.
+                is_processed |= pp.image is not first_image
+                raise
+            finally:
+                if is_processed and not is_skip_img2img(p):
+                    self.save_image(
+                        p, init_image,
+                        condition="ad_save_images_before", suffix="-ad-before",
+                    )
         finally:
             _restore_soft_inpaint_state(soft_inpaint_state)
             if need_call_process(p):
+                _main_model_for_next_batch(p)
                 with preserve_prompts(p):
                     copy_p = copy(p)
                     # Its own parameters: a script's process() writes there
@@ -6533,8 +7911,14 @@ class AfterDetailerScript(scripts.Script):
 
             self.write_params_txt(params_txt_content)
             _main_for_next_hires_batch(p)
+            _main_model_for_job_vae()
 
     def postprocess_image_after_composite(self, p, pp: PPImage, *args_):  # noqa: ARG002
+        # Skip img2img: [steps] and [sampler] in the name of the file or of the
+        # folder, which the WebUI makes now, are the user's.
+        orig = getattr(p, "_ad_orig", None)
+        if orig is not None:
+            p.steps, p.sampler_name = orig.steps, orig.sampler_name
         # Settings > ADetailer "... keep the transparency of the picture" with
         # Skip img2img: the init image's alpha channel, kept by
         # get_i2i_init_image, goes back on the result here, after the WebUI's
@@ -6610,14 +7994,20 @@ class AfterDetailerScript(scripts.Script):
                         p.extra_generation_params.pop(key, None)
                     else:
                         p.extra_generation_params[key] = value
-            # Skip img2img: the host copied the size, steps and sampler of the
-            # throwaway pass from p into the result, whose JSON is the "info"
-            # of an API answer and what Save writes in log.csv. p keeps them
-            # for the next batches.
-            orig = getattr(p, "_ad_orig", None)
-            if orig is not None:
-                for name in ("width", "height", "steps", "sampler_name"):
+        # Skip img2img: the host copied the size, steps and sampler of the
+        # throwaway pass from p into the result, whose JSON is the "info" of an
+        # API answer and what Save writes in log.csv. p gets the user's back
+        # too: with the Batch tab, SD upscale cut the next file in tiles of
+        # 128x128.
+        orig = getattr(p, "_ad_orig", None)
+        if orig is not None:
+            for name in ("width", "height", "steps", "sampler_name"):
+                if getattr(processed, "images", None):
                     setattr(processed, name, getattr(orig, name))
+                setattr(p, name, getattr(orig, name))
+            for name, value in (getattr(p, "_ad_kept", None) or {}).items():
+                setattr(p, name, value)
+            p._ad_kept = None
         # The pictures that another script gave to the stand-in result of
         # postprocess_image() belong to the real one: that has images. Their
         # parameters come after those of the images, as without ADetailer.
@@ -8538,11 +9928,7 @@ def make_axis_on_xyz_grid():
     first_tab = {"ad_confidence", "ad_mask_blur", "ad_steps"}
     # Read before the Settings are built: an option never saved is still at
     # the default the "Max tabs" setting gives the UI.
-    try:
-        num_models = min(max(int(opts.data.get("ad_max_models", 4)), 1), 15)
-    except (TypeError, ValueError):
-        num_models = 4
-    for tab in range(num_models):
+    for tab in range(_max_tabs()):
         for name, type_, field, choices in per_tab:
             if tab == 0 and field not in first_tab:
                 continue
@@ -8572,6 +9958,7 @@ def make_axis_on_xyz_grid():
 
 
 def on_before_ui():
+    new_page()  # before the tabs read their saved settings
     try:
         make_axis_on_xyz_grid()
     except Exception:
@@ -8670,9 +10057,15 @@ _INFOTEXT_PASTE_DEFAULTS = {
     "ADetailer inpaint masked content": "original",
 }
 # Keys that the infotext leaves out at their defaults only while the key on
-# the left is written: the scheduler of a separate sampler, and the settings
-# of a ControlNet model (a missing module there means "None").
+# the left is written: the scheduler of a separate sampler, the settings of a
+# ControlNet model (a missing module there means "None"), and the model of a
+# "use separate ..." whose menu was empty or that an API request left out.
 _INFOTEXT_PASTE_DEPENDENT_DEFAULTS = {
+    "ADetailer use separate checkpoint": {"ADetailer checkpoint": "Use same checkpoint"},
+    "ADetailer use separate VAE": {"ADetailer VAE": "Use same VAE"},
+    "ADetailer use separate text encoder": {
+        "ADetailer text encoder": "Use same text encoder"
+    },
     "ADetailer use separate sampler": {"ADetailer scheduler": "Use same scheduler"},
     "ADetailer ControlNet model": {
         "ADetailer ControlNet module": "None",
@@ -8690,6 +10083,117 @@ def _scheduler_endings() -> list[list[str | None]]:
         [x.label, getattr(x, "name", None), *(getattr(x, "aliases", None) or ())]
         for x in schedulers
     ]
+
+
+def _panel_choices() -> dict[str, list[str]]:
+    """What the panel's "Use separate ..." dropdowns offer, read now: the
+    WebUI's own refresh buttons add names after the panel was built."""
+    try:
+        checkpoints = modules.sd_models.checkpoint_tiles(use_short=True)
+    except TypeError:
+        # Pre-1.6 WebUI forks lack the `use_short` kwarg — fall back.
+        checkpoints = modules.sd_models.checkpoint_tiles()
+    return {
+        "checkpoint": checkpoints,
+        "VAE": modules.shared_items.sd_vae_items(),
+        "text encoder": _get_forge_text_encoders(),
+        "scheduler": [x.label for x in schedulers],
+    }
+
+
+def _model_file(name: str) -> tuple[str, str]:
+    """The file name of a listed or pasted model, without its folder and
+    extension, and the hash written after it ("" without one)."""
+    path, tag = re.match(r"(?s)(.*?)\s*(?:\[([0-9a-fA-F]+)\])?\s*\Z", name).groups()
+    file = path.replace("\\", "/").rpartition("/")[2]
+    return re.sub(r"\.(?:safetensors|ckpt|pth?|gguf)\Z", "", file), (tag or "").lower()
+
+
+def _paste_known_choices(params: dict, sfx: str, skipped: set) -> None:
+    """A checkpoint, VAE, text encoder, scheduler or ControlNet model of the
+    pasted tab that its dropdown does not offer: as Load, the same model listed
+    with or without its hash, else the dropdown's first choice and a console
+    line. Nothing for a list that is empty or cannot be read. Never raises."""
+    try:
+        cn_models = None
+        if f"ADetailer ControlNet model{sfx}" in params:
+            cn_models = get_cn_models(fresh=True)
+    except Exception:  # noqa: BLE001
+        cn_models = None
+    try:
+        choices = _panel_choices()
+    except Exception:  # noqa: BLE001
+        choices = {}
+    try:
+        for label, toggle, same, names in (
+            ("checkpoint", "checkpoint", ["Use same checkpoint"],
+             choices.get("checkpoint")),
+            ("VAE", "VAE", ["Use same VAE"], choices.get("VAE")),
+            ("text encoder", "text encoder",
+             ["Use same text encoder", "None (use detailer checkpoint's own)"],
+             choices.get("text encoder")),
+            ("scheduler", "sampler", ["Use same scheduler"],
+             choices.get("scheduler")),
+            ("ControlNet model", None, ["None", "Passthrough"], cn_models),
+        ):
+            key = f"ADetailer {label}{sfx}"
+            value = params.get(key)
+            if (
+                not names
+                or key in skipped
+                or not isinstance(value, str)
+                or value in (*same, *names)
+                or (
+                    toggle
+                    and str(params.get(f"ADetailer use separate {toggle}{sfx}")) != "True"
+                )
+            ):
+                continue
+            found = []
+            if label in ("checkpoint", "ControlNet model"):
+                found = [name for name in names if _same_model(value, name)]
+                if not found and label == "checkpoint":
+                    # The same file in another folder, or named without its
+                    # extension: the WebUI finds it too. Not with another hash.
+                    file, tag = _model_file(value)
+                    listed = [(name, *_model_file(name)) for name in names]
+                    found = [
+                        name for name, other, its in listed
+                        if other == file and (not tag or not its or tag == its)
+                    ]
+            elif label == "scheduler":
+                # Its other names run too: the API takes them.
+                found = [x[0] for x in _scheduler_endings() if value in x]
+            if found:
+                if len(found) == 1:
+                    params[key] = found[0]
+                continue
+            params[key] = same[0]
+            module = f"ADetailer ControlNet module{sfx}"
+            if label == "ControlNet model" and module not in skipped:
+                params[module] = "None"
+            sys.stdout.write(
+                f"[-] ADetailer: the {label} {value!a} of the pasted "
+                f"{sfx.strip() or '1st'} tab is not in this WebUI: "
+                f"that tab uses {same[0]!a} instead.\n"
+            )
+        # Its preprocessor too, as Load: with the ControlNet model the tab
+        # already has, no .change corrects it.
+        model = params.get(f"ADetailer ControlNet model{sfx}")
+        key = f"ADetailer ControlNet module{sfx}"
+        module = params.get(key)
+        if cn_models and isinstance(model, str) and module and key not in skipped:
+            menu = on_cn_model_update(model, module, keep_none=True)
+            if menu["visible"] and menu["value"] != module:
+                params[key] = menu["value"]
+                if str(module).lower() != "none":
+                    sys.stdout.write(
+                        f"[-] ADetailer: the ControlNet module {module!a} of the "
+                        f"pasted {sfx.strip() or '1st'} tab is not in this WebUI: "
+                        f"that tab uses {menu['value']!a} instead.\n"
+                    )
+    except Exception:  # noqa: BLE001
+        return
 
 
 def _clear_missing_class_prompts(_infotext: str, params: dict) -> None:
@@ -8713,6 +10217,16 @@ def _clear_missing_class_prompts(_infotext: str, params: dict) -> None:
             if not match:
                 continue
             sfx = match.group(1) or ""
+            if sfx and int(re.search(r"\d+", sfx)[0]) > _tabs_in_panel():
+                # A tab the panel does not have: nothing takes its values, and
+                # it does not switch ADetailer on.
+                if str(params[key]) != "None":
+                    sys.stdout.write(
+                        f"[-] ADetailer: the pasted {sfx.strip()} tab is left out: "
+                        f"the ADetailer panel has {_tabs_in_panel()} "
+                        '("Max tabs" in Settings > ADetailer, then Reload UI).\n'
+                    )
+                continue
             # A detector not installed here would fail Generate for this tab
             # and the later ones: as Load does, the tab keeps its detector
             # and classes, and this detector does not switch ADetailer on.
@@ -8721,6 +10235,14 @@ def _clear_missing_class_prompts(_infotext: str, params: dict) -> None:
                 not _known_model(model)
             )
             detector = detector or (model != "None" and not missing)
+            # The original ADetailer's name for it up to v24.9.0, always by area.
+            top_k = "ADetailer mask only top k" + sfx
+            old_top_k = params.get("ADetailer mask only top k largest" + sfx)
+            if old_top_k is not None and top_k not in params and top_k not in skipped:
+                params[top_k] = old_top_k
+                by = "ADetailer method to decide top k masks" + sfx
+                if by not in params and by not in skipped:
+                    params[by] = "Area"
             defaults = dict(_INFOTEXT_PASTE_DEFAULTS)
             for written, extra in _INFOTEXT_PASTE_DEPENDENT_DEFAULTS.items():
                 if written + sfx in params:
@@ -8760,6 +10282,7 @@ def _clear_missing_class_prompts(_infotext: str, params: dict) -> None:
                         params["ADetailer sampler" + sfx] = base
                     if label and not keep_scheduler:
                         params["ADetailer scheduler" + sfx] = label
+            _paste_known_choices(params, sfx, skipped)
             if missing:
                 # Without its detector key the tab's detector, class filter
                 # and detection numbers are left alone and the tab is
@@ -8779,6 +10302,7 @@ def _clear_missing_class_prompts(_infotext: str, params: dict) -> None:
 
 
 script_callbacks.on_ui_settings(on_ui_settings)
+script_callbacks.on_model_loaded(_job_vae_again)
 script_callbacks.on_after_component(on_after_component)
 script_callbacks.on_app_started(add_api_endpoints)
 script_callbacks.on_before_ui(on_before_ui)

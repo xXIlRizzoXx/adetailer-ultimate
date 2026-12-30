@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -106,6 +107,7 @@ def load_names():
     return {
         **given, "model_mapping": list(given["model_mapping"]),
         "refresh_models": given["refresh_models"](),
+        "panel_choices": given["panel_choices"](),
     }
 
 
@@ -178,7 +180,12 @@ script_class = next(
     n for n in ast.parse(source).body if getattr(n, "name", "") == "AfterDetailerScript"
 )
 script_ui = next(n for n in script_class.body if getattr(n, "name", "") == "ui")
-script_ui = compile(ast.Module(body=[script_ui], type_ignores=[]), "!adetailer.py", "exec")
+script_choices = next(
+    n for n in ast.parse(source).body if getattr(n, "name", "") == "_panel_choices"
+)
+script_ui = compile(
+    ast.Module(body=[script_choices, script_ui], type_ignores=[]), "!adetailer.py", "exec"
+)
 script_names = {
     s.get_name() for s in symtable.symtable(source, "!adetailer.py", "exec").get_symbols()
     if s.is_assigned() or s.is_imported()
@@ -196,7 +203,8 @@ def script_globals(is_img2img):
     return {
         "WebuiInfo": ui.WebuiInfo,
         "adui": ui.adui,
-        "opts": SimpleNamespace(data={"ad_max_models": 2}),
+        "_max_tabs": lambda: 2,
+        "_TABS_BUILT": [],
         "model_mapping": dict.fromkeys(models, ""),
         "all_samplers": named("name", "Euler a", "Euler", "Heun"),
         "schedulers": named("label", "Karras", "Simple"),
@@ -463,6 +471,13 @@ def test_each_list_of_the_webui_fills_its_own_menu(built, panel):
         "vae_names": ["Automatic", "sharp"],
         "text_encoder_names": ["one", "two"],
         "cn_model_names": ["control_inpaint [abc]", "control_openpose [def]"],
+        # Read again by Load, for a model added since.
+        "panel_choices": {
+            "checkpoint": ["model", "detail"],
+            "VAE": ["Automatic", "sharp"],
+            "text encoder": ["one", "two"],
+            "scheduler": ["Karras", "Simple"],
+        },
     }
 
 
@@ -588,7 +603,8 @@ def test_the_script_hands_the_panel_each_list_box_and_function_in_its_place(
     names = {
         "WebuiInfo": SimpleNamespace,
         "adui": adui,
-        "opts": SimpleNamespace(data={"ad_max_models": 3}),
+        "_max_tabs": lambda: 3,
+        "_TABS_BUILT": [],
         "model_mapping": {"detector": "its path"},
         "all_samplers": [SimpleNamespace(name="sampler", label="not this one")],
         "schedulers": [SimpleNamespace(label="scheduler", name="not this one")],
@@ -602,11 +618,18 @@ def test_the_script_hands_the_panel_each_list_box_and_function_in_its_place(
         "_scheduler_endings": lambda: [["ending"]],
         **{name: name for name in as_they_are},
     }
-    exec(compile(ast.Module(body=[script_ui], type_ignores=[]), str(path), "exec"), names)
+    choices = next(n for n in tree.body if getattr(n, "name", "") == "_panel_choices")
+    body = ast.Module(body=[choices, script_ui], type_ignores=[])
+    exec(compile(body, str(path), "exec"), names)
     script = SimpleNamespace()
 
     assert names["ui"](script, is_img2img) == ["component"]
     assert script.infotext_fields == ["infotext field"]
+    # A paste compares the names of a picture with what the menus offer.
+    assert names["_panel_choices"]() == {
+        "checkpoint": ["checkpoint" if old_webui else "short checkpoint"],
+        "VAE": ["vae"], "text encoder": ["text encoder"], "scheduler": ["scheduler"],
+    }
     ((num_models, side, info, given_script),) = given
     assert (num_models, side) == (3, is_img2img)
     assert given_script is script
@@ -628,6 +651,7 @@ def test_the_script_hands_the_panel_each_list_box_and_function_in_its_place(
         "reads_lyco": "_reads_lyco_tags",
         "sort_order": "_sort_order_settings",
         "strip_comments": "_strip_host_comments",
+        "panel_choices": names["_panel_choices"],
     }
 
 
@@ -637,10 +661,13 @@ def test_a_changed_field_is_written_in_the_state_and_the_fields_keep_their_order
     tree = ast.parse(path.read_text(encoding="utf-8"))
     nodes = [
         node for node in tree.body
-        if getattr(node, "name", "") in ("on_widget_change", "Widgets")
+        if getattr(node, "name", "") in ("on_widget_change", "Widgets", "_state_copy")
     ]
-    assert len(nodes) == 2
-    namespace = {"ALL_ARGS": ALL_ARGS, "SimpleNamespace": SimpleNamespace}
+    assert len(nodes) == 3
+    namespace = {
+        "ALL_ARGS": ALL_ARGS, "SimpleNamespace": SimpleNamespace,
+        "_STATE_COPIES": {}, "_STATE_COPIES_LOCK": nullcontext(),
+    }
     module = ast.Module(body=[tree.body[0], *nodes], type_ignores=[])
     exec(compile(module, str(path), "exec"), namespace)
 

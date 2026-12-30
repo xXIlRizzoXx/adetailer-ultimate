@@ -1353,6 +1353,114 @@ def test_the_shift_saved_is_the_one_of_the_main_model(monkeypatch, main, tabs, n
     assert ("Shift" in extra) == (new and main[1])
 
 
+class _ClipSkipHost(_DistilledHost):
+    """Forge Neo writes "Clip skip" for an SD 1.5 model only, and the Epsilon
+    Scaling for one that predicts the noise. A model is (SD 1.5, noise)."""
+
+    def load(self, uses):
+        sd1, eps = uses
+        self.data.sd_model = SimpleNamespace(
+            use_distilled_cfg_scale=False, is_sd1=sd1,
+            model_config=SimpleNamespace(
+                model_type=SimpleNamespace(name="EPS" if eps else "FLOW")
+            ),
+        )
+
+    def __init__(self, monkeypatch, main, tabs):
+        super().__init__(monkeypatch, main, tabs)
+        self.monkeypatch = monkeypatch
+
+    def writes(self, create_infotext):
+        self.monkeypatch.setitem(
+            sys.modules, "modules.processing", SimpleNamespace(create_infotext=create_infotext)
+        )
+
+    def line(self):
+        return self.infotext(self.job.opts)
+
+    def infotext(self, opts):
+        model = self.data.sd_model
+        return _host_line({
+            "Clip skip": opts.CLIP_stop_at_last_layers if model.is_sd1 else None,
+            "eps_scaling_factor": opts.scaling_factor
+            if opts.scaling_factor > 1.0 and model.model_config.model_type.name == "EPS"
+            else None,
+            **self.job.p.extra_generation_params,
+        })
+
+
+_SD15, _XL, _ANIMA = (True, True), (False, True), (False, False)
+
+
+@pytest.mark.parametrize("scaling", [1.0, 1.05])
+@pytest.mark.parametrize("main", [_SD15, _XL, _ANIMA])
+@pytest.mark.parametrize("tabs", [[_SD15], [_XL], [_ANIMA], [None, _XL], [_XL, None]])
+def test_the_clip_skip_saved_is_the_one_of_the_main_model(monkeypatch, main, tabs, scaling):
+    # An SD 1.5 picture detailed with an SDXL checkpoint lost its Clip skip,
+    # and an SDXL one detailed with SD 1.5 said one it never used.
+    host = _ClipSkipHost(monkeypatch, main, tabs)
+    host.job.opts.CLIP_stop_at_last_layers = 2
+    host.job.opts.scaling_factor = scaling
+    host.writes(host.infotext)
+    host.load(main)
+    own = host.job.start()
+    for n in range(2):
+        before, after = host.batch(n, images=2)
+        for line in [before, *after, *host.steps]:
+            assert line.count("Clip skip: 2") == main[0]
+            assert line.count("eps_scaling_factor: 1.05") == (main[1] and scaling > 1)
+    host.load(main)
+    host.job.start()
+    assert host.job.p.extra_generation_params == own
+
+
+class _Fp8Host(_ClipSkipHost):
+    """AUTOMATIC1111 with "FP8 weight: Enable for SDXL". A model is (SDXL,)."""
+
+    def load(self, uses):
+        self.data.sd_model = SimpleNamespace(use_distilled_cfg_scale=False)
+        self.monkeypatch.setitem(sys.modules, "modules.devices", SimpleNamespace(fp8=uses[0]))
+
+    def infotext(self, opts):
+        devices = sys.modules["modules.devices"]
+        return _host_line({
+            "FP8 weight": opts.fp8_storage if devices.fp8 else None,
+            "Cache FP16 weight for LoRA": opts.cache_fp16_weight if devices.fp8 else None,
+            **self.job.p.extra_generation_params,
+        })
+
+
+@pytest.mark.parametrize("main", [True, False])
+@pytest.mark.parametrize("tabs", [[True], [False], [None, True], [False, None]])
+def test_the_fp8_saved_is_the_one_of_the_main_model(monkeypatch, main, tabs):
+    # An SDXL picture detailed with an SD 1.5 checkpoint lost its "FP8 weight".
+    host = _Fp8Host(monkeypatch, (main,), [None if tab is None else (tab,) for tab in tabs])
+    host.job.opts.fp8_storage, host.job.opts.cache_fp16_weight = "SDXL", True
+    host.writes(host.infotext)
+    host.load((main,))
+    own = host.job.start()
+    for n in range(2):
+        before, after = host.batch(n, images=2)
+        for line in [before, *after, *host.steps]:
+            assert line.count("FP8 weight: SDXL") == main
+            assert line.count("Cache FP16 weight for LoRA: True") == main
+    host.load((main,))
+    host.job.start()
+    assert host.job.p.extra_generation_params == own
+
+
+def test_a_webui_that_always_writes_the_clip_skip_is_left_alone(monkeypatch):
+    # AUTOMATIC1111 and classic Forge have the same names in their models.
+    host = _ClipSkipHost(monkeypatch, _XL, [_SD15])
+    host.job.opts.CLIP_stop_at_last_layers, host.job.opts.scaling_factor = 2, 1.0
+    host.writes(lambda: None)
+    host.load(_XL)
+    own = dict(host.job.start())
+    host.load(_XL)
+    _host_before_process_batch(host.job, 0)
+    assert host.job.image_parameters() == own
+
+
 def test_a_webui_without_distilled_cfg_saves_the_same_parameters(monkeypatch):
     model = SimpleNamespace()
     data = SimpleNamespace(sd_model=model)

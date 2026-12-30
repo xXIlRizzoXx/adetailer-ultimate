@@ -60,7 +60,7 @@ def _ui(monkeypatch, controlnet_type):
 
     def wanted(node):
         if isinstance(node, ast.FunctionDef):
-            return node.name == "on_cn_model_update"
+            return node.name in ("on_cn_model_update", "_refresh_forge_preprocessors")
         if isinstance(node, ast.If):
             return "controlnet_type" in ast.unparse(node.test)
         if isinstance(node, ast.Assign):
@@ -179,8 +179,8 @@ def test_a_forge_request_without_a_preprocessor(monkeypatch, model, module, expe
         ("sdxl_any_test_v3 [abcd]", "None", "none"),
         ("anytest_depth_v1 [abcd]", "None", "depth_midas"),
         # A union model that also holds "anytest" stays a union model, as in
-        # the UI: no module, as for any union model.
-        ("anytest_union_v1 [abcd]", "None", None),
+        # the UI: the first preprocessor of its list.
+        ("anytest_union_v1 [abcd]", "None", "inpaint_global_harmonious"),
         ("control_v11f1p_sd15_depth [cfd03158]", "None", "depth_midas"),
         ("control_v11p_sd15_openpose [cab727d4]", None, "openpose_full"),
         ("anima-lllite-any-test-like-v2 [1a2b]", "lineart_anime", "lineart_anime"),
@@ -190,3 +190,33 @@ def test_an_automatic1111_anytest_model_runs_without_a_preprocessor(
     monkeypatch, model, module, expected
 ):
     assert _module_sent(monkeypatch, model, module) == expected
+
+
+def test_the_preprocessors_of_a_later_extension_are_not_lost(monkeypatch):
+    # Forge Neo keeps the first list it gives: asked for while the extensions
+    # are still loading, it missed those of the folders after this one, also in
+    # the WebUI's own ControlNet.
+    from functools import lru_cache
+
+    found = {"None": ["Depth"], "depth_midas": ["Depth"]}
+
+    @lru_cache(maxsize=1)
+    def get_sorted_preprocessors():
+        return dict(found)
+
+    ui = _ui(monkeypatch, "forge")
+    global_state = sys.modules["lib_controlnet.global_state"]
+    global_state.get_sorted_preprocessors = get_sorted_preprocessors
+    global_state.get_filtered_preprocessors = lambda tag: {
+        k: None for k, tags in get_sorted_preprocessors().items() if tag in tags or k == "None"
+    }
+
+    ui["_forge_preprocessors"]()
+    found["depth_later"] = ["Depth"]
+    assert "depth_later" in get_sorted_preprocessors()
+
+    ui["_refresh_forge_preprocessors"]()
+    choices = ui["cn_module_choices"]
+    assert choices["depth"] == ["None", "depth_midas", "depth_later"]
+    assert "depth_later" in choices["union"]
+    assert choices["anytest"] == ["None"]

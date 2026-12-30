@@ -57,8 +57,10 @@
         /^(.*)_ad_preset_(load|save|rename|delete|reset|export_btn)((?:_\d+(?:st|nd|rd|th))?)$/;
     // "<prefix>_ad_paste_settings[_2nd …]" writes "<prefix>_ad_preset_status"
     // only with its "Swap with the copied tab" (_ad_paste_swap) or "Paste
-    // into every tab" (_ad_paste_all) checkbox ticked; a plain Paste leaves
-    // the status alone, so arming it would bring back an old message.
+    // into every tab" (_ad_paste_all) checkbox ticked, or to warn about a
+    // detector that is not installed; a plain Paste empties it, so arming it
+    // would bring back an old message for a moment. Only a warning, which the
+    // next Paste can repeat, is armed.
     const PASTE_RE = /^(.*)_ad_paste_settings((?:_\d+(?:st|nd|rd|th))?)$/;
     // "<prefix>_ad_preset_import_btn[_2nd …]" writes "<prefix>_ad_preset_io_status".
     const IMPORT_RE = /^(.*)_ad_preset_import_btn((?:_\d+(?:st|nd|rd|th))?)$/;
@@ -182,9 +184,11 @@
         for (let n = e.target; n && n.nodeType === 1; n = n.parentElement) {
             const p = PASTE_RE.exec(n.id || "");
             if (p) {
-                const scoped =
-                    ticked(p[1] + "_ad_paste_swap" + p[2]) || ticked(p[1] + "_ad_paste_all" + p[2]);
                 const own = document.getElementById(p[1] + "_ad_preset_status" + p[2]);
+                const scoped =
+                    ticked(p[1] + "_ad_paste_swap" + p[2]) ||
+                    ticked(p[1] + "_ad_paste_all" + p[2]) ||
+                    !!own && (own.textContent || "").trim().startsWith("\u26A0");
                 // Paste lists the status of every tab of the panel among its
                 // outputs, and most get no new message: on Gradio 3 the end of
                 // its request (`pending` going away) brought their old message

@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
+import time
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -38,6 +40,10 @@ _RESERVED_NAME = "(none)"
 # A preset is a flat {setting: value} dict; an imported one nested deeper
 # than this is skipped.
 _MAX_IMPORT_DEPTH = 32
+# A backup or antivirus program can hold the file for a moment while the WebUI
+# starts: tries, and seconds between them (as persistence.py does).
+_READ_RETRIES = 5
+_READ_WAIT = 0.2
 
 
 def _nested_too_deeply(value: Any) -> bool:
@@ -101,7 +107,10 @@ def _write_raw(presets: dict[str, Any]) -> bool:
     save, import, rename, or deletion that never reached disk.
     """
     try:
-        tmp = _PRESETS_FILE.with_suffix(".json.tmp")
+        # The file behind a symbolic link: replacing the link itself left the
+        # shared file as it was.
+        target = Path(os.path.realpath(_PRESETS_FILE))
+        tmp = target.with_name(target.name + ".tmp")
         with tmp.open("w", encoding="utf-8") as f:
             f.write(json.dumps(presets, indent=2, default=str))
             # On disk before the rename: after a power cut the library is
@@ -111,7 +120,7 @@ def _write_raw(presets: dict[str, Any]) -> bool:
                 os.fsync(f.fileno())
             except OSError:
                 pass  # best effort: some file systems cannot sync
-        os.replace(tmp, _PRESETS_FILE)
+        os.replace(tmp, target)
     # An encoding error caught here is a failed write too.
     except (OSError, RecursionError):
         return False
@@ -131,6 +140,23 @@ def load_presets() -> dict[str, dict[str, Any]]:
 def get_preset_names() -> list[str]:
     """Sorted list of preset names. Used to populate Gradio dropdowns."""
     return sorted(load_presets())
+
+
+def wait_for_library() -> None:
+    """Before the panel is built: gives a library file that cannot be read
+    right now about a second, then says that the menus start empty. A damaged
+    file is not waited for: the first save sets it aside, with its own note."""
+    for left in range(_READ_RETRIES, -1, -1):
+        data, damaged = _read_raw()
+        if data is not None or damaged:
+            return
+        if left:
+            time.sleep(_READ_WAIT)
+    print(
+        f"[-] ADetailer: {_PRESETS_FILE.name} could not be read, so the preset "
+        "menus start empty. The file is not changed: click Reload UI to try again.",
+        file=sys.stderr,
+    )
 
 
 def is_valid_name(name: str) -> bool:
@@ -159,13 +185,18 @@ def save_preset(name: str, state: dict[str, Any]) -> bool:
         return _replace_library(presets, damaged)
 
 
+def _stored_name(presets: dict[str, Any], name: str) -> str:
+    """The key `name` stands for: in a file written by hand a name can have
+    spaces around it, which the menus show as it is."""
+    name = name or ""
+    return name if name in presets else name.strip()
+
+
 def delete_preset(name: str) -> bool:
     """Remove a preset by name. Returns True if it existed and was removed."""
-    name = (name or "").strip()
-    if not name:
-        return False
     with _PRESETS_LOCK:
         presets = _load_raw()
+        name = _stored_name(presets, name)
         if name not in presets:
             return False
         presets.pop(name, None)
@@ -174,7 +205,8 @@ def delete_preset(name: str) -> bool:
 
 def get_preset(name: str) -> dict[str, Any]:
     """Return the preset's state dict, or {} if not found."""
-    return load_presets().get((name or "").strip(), {})
+    presets = load_presets()
+    return presets.get(_stored_name(presets, name), {})
 
 
 def export_presets_json() -> str:
@@ -262,16 +294,17 @@ def rename_preset(old_name: str, new_name: str) -> tuple[bool, str]:
     Returns (success, message). On failure `message` describes why so the
     UI can surface it (preset missing, invalid name, name already taken).
     """
-    old_name = (old_name or "").strip()
+    old_name = old_name or ""
     new_name = (new_name or "").strip()
-    if not old_name:
+    if not old_name.strip():
         return False, "no preset selected"
     if not is_valid_name(new_name):
         return False, f"invalid name '{new_name}'"
-    if new_name == old_name:
-        return True, "no change"
     with _PRESETS_LOCK:
         presets = _load_raw()
+        old_name = _stored_name(presets, old_name)
+        if new_name == old_name:
+            return True, "no change"
         if old_name not in presets:
             return False, f"preset '{old_name}' not found"
         if new_name in presets:

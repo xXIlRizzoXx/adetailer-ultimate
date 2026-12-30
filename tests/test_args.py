@@ -198,3 +198,13 @@ def test_need_skip(ad_model: str, expect: bool) -> None:
 def test_need_skip_tab_enable(ad_model: str, ad_tab_enable: bool, expect: bool) -> None:
     args = ADetailerArgs(ad_model=ad_model, ad_tab_enable=ad_tab_enable)
     assert args.need_skip() is expect
+
+
+def test_a_request_with_the_old_name_of_top_k_is_read():
+    # The original ADetailer up to v24.9.0: the whole tab was skipped.
+    assert ADetailerArgs(ad_model="face.pt", ad_mask_k_largest=2).ad_mask_k == 2
+    assert ADetailerArgs(ad_mask_k_largest=2, ad_mask_k=1).ad_mask_k == 1
+    given = {"ad_model": "face.pt", "ad_mask_k_largest": 0}
+    assert ADetailerArgs(**given).ad_mask_k == 0
+    with pytest.raises(ValueError, match="ad_mask_k"):
+        ADetailerArgs(ad_mask_k_largest=-1)

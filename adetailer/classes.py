@@ -140,7 +140,13 @@ def get_model_class_names(model_path: str) -> list[str]:
         return names
     # Where the WebUI would refuse the .pt here (and print an error report for
     # it), only a sidecar or the checkpoint's metadata is read.
-    names = _read_class_names(model_path, load_pt=not _host_refuses_unpickle())
+    # Without the spaces around a name: every filter is read without them.
+    names = [
+        str(name).strip()
+        for name in _read_class_names(
+            model_path, load_pt=not _host_refuses_unpickle()
+        )
+    ]
     if names:
         _RESOLVED_NAMES[model_path] = names
     return names

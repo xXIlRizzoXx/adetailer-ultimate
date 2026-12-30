@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -32,6 +33,7 @@ from adetailer.presets import (
     rename_preset,
     save_preset,
     take_recovery_note,
+    wait_for_library,
 )
 from adetailer.subject_guide import (
     DEFAULT_WEIGHT,
@@ -43,6 +45,7 @@ from adetailer.subject_guide import (
     build_subject_guide,
     host_comment_marks,
     lora_choices,
+    md_plain,
 )
 from controlnet_ext import controlnet_exists, controlnet_type, get_cn_models
 from controlnet_ext.common import anytest_choices, default_cn_module
@@ -50,14 +53,29 @@ from controlnet_ext.common import anytest_choices, default_cn_module
 if controlnet_type == "forge":
     from lib_controlnet import global_state
 
-    cn_module_choices = {
-        "inpaint": list(global_state.get_filtered_preprocessors("Inpaint")),
-        "lineart": list(global_state.get_filtered_preprocessors("Lineart")),
-        "openpose": list(global_state.get_filtered_preprocessors("OpenPose")),
-        "tile": list(global_state.get_filtered_preprocessors("Tile")),
-        "scribble": list(global_state.get_filtered_preprocessors("Scribble")),
-        "depth": list(global_state.get_filtered_preprocessors("Depth")),
-    }
+    def _forge_preprocessors() -> dict[str, list[str]]:
+        kinds = {
+            "inpaint": "Inpaint",
+            "lineart": "Lineart",
+            "openpose": "OpenPose",
+            "tile": "Tile",
+            "scribble": "Scribble",
+            "depth": "Depth",
+        }
+        found = {
+            key: list(global_state.get_filtered_preprocessors(tag))
+            for key, tag in kinds.items()
+        }
+        # Forge Neo keeps the first answer. The extensions loaded after this one
+        # still add their preprocessors: the WebUI's ControlNet missed them.
+        forget = getattr(
+            getattr(global_state, "get_sorted_preprocessors", None), "cache_clear", None
+        )
+        if forget is not None:
+            forget()
+        return found
+
+    cn_module_choices = _forge_preprocessors()
 else:
     cn_module_choices = {
         "inpaint": [
@@ -86,6 +104,14 @@ cn_module_choices["anytest"] = anytest_choices(
 )
 
 
+def _refresh_forge_preprocessors() -> None:
+    """The preprocessors again, when the panel is built: also those of the
+    extensions loaded after this one."""
+    found = _forge_preprocessors()
+    every = list(chain.from_iterable(found.values()))
+    cn_module_choices.update(found, union=every, anytest=anytest_choices(every, "None"))
+
+
 def _apply_exif_orientation(im):
     """Rotate a user-supplied image to upright per its EXIF orientation tag.
 
@@ -94,16 +120,36 @@ def _apply_exif_orientation(im):
     face and misses it (or finds garbage). This mirrors Gradio's own upload
     guard exactly — it only acts when the tag says "rotated" and
     ``exif_transpose`` clears the tag, so it is a strict no-op on images Gradio
-    (or anyone else) already transposed and can never double-rotate. Guarded:
-    returns the image unchanged on anything unexpected (e.g. a numpy array)."""
+    (or anyone else) already transposed. Two cases Pillow 9.5 (AUTOMATIC1111)
+    would turn twice: a TIFF, which Pillow turns itself while it reads the
+    pixels, and a second orientation in the XMP data, which stays behind.
+    Guarded: returns the image unchanged on anything unexpected (e.g. a numpy
+    array)."""
     try:
+        import re
+
         from PIL import Image as _PImg
         from PIL import ImageOps
 
         if not isinstance(im, _PImg.Image):
             return im
-        if im.getexif().get(274, 1) != 1:
-            return ImageOps.exif_transpose(im)
+        if im.format == "TIFF":
+            im.load()
+            upright = im
+        elif im.getexif().get(274, 1) != 1:
+            upright = ImageOps.exif_transpose(im)
+        else:
+            return im
+        for key in ("XML:com.adobe.xmp", "xmp"):
+            xmp = upright.info.get(key)
+            if isinstance(xmp, str):
+                xmp = re.sub(r'(tiff:Orientation(?:="|>))[0-9]', r"\g<1>1", xmp)
+            elif isinstance(xmp, bytes):
+                xmp = re.sub(rb'(tiff:Orientation(?:="|>))[0-9]', rb"\g<1>1", xmp)
+            else:
+                continue
+            upright.info[key] = xmp
+        return upright
     except Exception:  # noqa: BLE001
         pass
     return im
@@ -159,6 +205,8 @@ class WebuiInfo:
     # Reads the detector folders again and returns the detector names (the
     # 🔄 button next to the detector menu). None: the names in model_mapping.
     refresh_models: Any = None
+    # Reads the lists of the "Use separate ..." dropdowns again: a dict.
+    panel_choices: Any = None
     # The endings the WebUI takes off a sampler name, per scheduler (label,
     # name, aliases), for a restart's split_sampler_name. Empty: labels only.
     scheduler_endings: list[list[str | None]] = field(default_factory=list)
@@ -476,12 +524,11 @@ def _format_preset_preview(name: str | None):
 
     # Every value as typed, none of its characters read as Markdown:
     # "__eyecolor__" is a wildcard, not bold text.
-    from adetailer.subject_guide import md_plain
-
-    name = (name or "").strip()
-    if not name or name == PRESET_NONE:
+    if not (name or "").strip() or name.strip() == PRESET_NONE:
         return gr.update(value="", visible=False)
     data = get_preset(name)
+    if not data and library_unreadable():
+        return gr.update(value="_(the preset file could not be read)_", visible=True)
     if not data:
         return gr.update(
             value=f"_(preset '{md_plain(name)}' not found on disk)_", visible=True
@@ -571,7 +618,10 @@ def suffix(n: int, c: str = " ") -> str:
 # search text in it (a click outside the menu) and sends None, which
 # ADetailerArgs refuses: the whole tab was skipped, also with the option the
 # dropdown belongs to off. Only here: a null in an API request stays an error.
+# The detector too: get_args leaves a tab without one out, and the tabs after
+# it were written in the parameters, and restored, one place too early.
 _EMPTIED_DROPDOWNS = {
+    "ad_model": "None",
     "ad_sampler": "Use same sampler",
     "ad_scheduler": "Use same scheduler",
     "ad_controlnet_model": "None",
@@ -585,10 +635,32 @@ def _emptied_value(attr: str, cn_model_name: str | None = None):
     return _EMPTIED_DROPDOWNS.get(attr)
 
 
+# The copies on_widget_change made of the states of the last generations, with
+# those states: id -> (state, its copy).
+_STATE_COPIES: dict[int, tuple[dict, dict]] = {}
+_STATE_COPIES_LOCK = threading.Lock()
+
+
+def _state_copy(state: dict) -> dict:
+    """A copy of a tab's state, which a generation is using, for the changes
+    made after it. Load, Paste, Reset and pasted parameters change many fields
+    together, each with a call of its own that gets the same state: they share
+    one copy. With a copy each, only the fields of the last call stayed."""
+    with _STATE_COPIES_LOCK:
+        while "is_api" in state:
+            made = _STATE_COPIES.get(id(state))
+            if made is None or made[0] is not state:
+                while len(_STATE_COPIES) >= 100:
+                    _STATE_COPIES.pop(next(iter(_STATE_COPIES)))
+                copied = {k: v for k, v in state.items() if k != "is_api"}
+                made = _STATE_COPIES[id(state)] = (state, copied)
+            state = made[1]
+    return state
+
+
 def on_widget_change(state: dict, value: Any, *, attr: str):
     if "is_api" in state:
-        state = state.copy()
-        state.pop("is_api")
+        state = _state_copy(state)
     if value is None:
         value = _emptied_value(attr, state.get("ad_controlnet_model"))
     state[attr] = value
@@ -1017,6 +1089,10 @@ def adui(
     # values. The dict is passed down into one_ui_group so each widget
     # can read its previous value as a default.
     saved_state = load_state("img2img" if is_img2img else "txt2img")
+    if not is_img2img:  # built first: once is enough
+        wait_for_library()
+        if controlnet_type == "forge":
+            _refresh_forge_preprocessors()
 
     with InputAccordion(
         value=False,
@@ -1104,6 +1180,7 @@ def adui(
             model_mapping=webui_info.model_mapping,
             all_paste_options=all_paste_options,
             all_status_mds=[p[7] for p in all_presets],
+            panel_choices=webui_info.panel_choices,
         )
         try:
             _cn_models = get_cn_models()
@@ -1134,6 +1211,7 @@ def adui(
             cn_model_names=_cn_models,
             # Load finds a detector added since the start, as Generate does.
             refresh_models=webui_info.refresh_models,
+            panel_choices=webui_info.panel_choices,
         )
         # Cross-tab Detection-preview wiring (also a post-loop "second pass"):
         # lets each tab's "Combine all tabs" checkbox run every tab's detector.
@@ -1882,7 +1960,6 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
             from pathlib import Path as _Path
 
             # The status is Markdown: a path in it is shown as typed.
-            from adetailer.subject_guide import md_plain
 
             # Recognise this tool's own outputs: "<name>-ad" or "<name>-ad-<n>".
             _AD_OUT_RE = _re.compile(r"-ad(?:-\d+)?$", _re.IGNORECASE)
@@ -2075,17 +2152,23 @@ def _wire_detection_previews(all_widgets, webui_info, num_models, script=None):
                             # "<name>-ad[-N]" slot so no existing file is clobbered.
                             dst = f.with_name(f"{f.stem}-ad{f.suffix}")
                             _n = 1
-                            while dst.exists() and _n <= 9999:
-                                dst = f.with_name(f"{f.stem}-ad-{_n}{f.suffix}")
-                                _n += 1
+                            _no_name = ""
+                            try:
+                                while dst.exists() and _n <= 9999:
+                                    dst = f.with_name(f"{f.stem}-ad-{_n}{f.suffix}")
+                                    _n += 1
+                                if dst.exists():
+                                    _no_name = "no free '-ad' file name left."
+                            except OSError as e:  # "File name too long"
+                                _no_name = str(e)
                             # Console lines in ASCII (as in adetailer/classes.py):
                             # a path a legacy code page lacks would make print
                             # raise and count the file again as unreadable.
-                            if dst.exists():
+                            if _no_name:
                                 not_saved += 1  # gave up finding a free name
                                 msg = (
                                     f"[-] ADetailer: couldn't save the result for "
-                                    f"{f.name}: no free '-ad' file name left."
+                                    f"{f.name}: {_no_name}"
                                 )
                                 print(msg.encode("ascii", "backslashreplace").decode("ascii"))
                             else:
@@ -2426,10 +2509,28 @@ def _model_choices(names: list[str], n: int) -> list[str]:
     return [*names, "None"] if n == 0 else ["None", *names]
 
 
+def _set_startup_value(dd, value: Any, prop: str = "value") -> None:
+    # What a browser reload shows in `dd`. The tab's state reads the menu
+    # itself; the page reads the config made from it at startup, which holds
+    # the list of choices itself (see _sync_preset_choices) but its own value.
+    setattr(dd, prop, value)
+    try:
+        from modules import shared
+
+        components = shared.demo.config["components"]
+    except (ImportError, AttributeError, KeyError, TypeError):
+        return
+    for component in components:
+        if component["id"] == dd._id and component["props"].get("elem_id") == dd.elem_id:
+            component["props"][prop] = value
+
+
 def _sync_model_choices(dropdowns: list, names: list[str]) -> None:
     # A browser reload is served the page config built at startup: update each
     # detector dropdown's own choices list in place, as _sync_preset_choices
-    # does, so a reload lists the refreshed detectors. Best effort.
+    # does, so a reload lists the refreshed detectors. The detector the tab
+    # started with comes back too: one that is gone gives way to the tab's
+    # first choice, as in the open page. Best effort.
     for dd in dropdowns:
         try:
             cur = dd.choices
@@ -2437,7 +2538,24 @@ def _sync_model_choices(dropdowns: list, names: list[str]) -> None:
                 continue
             first = "None" in (cur[0] if isinstance(cur[0], (tuple, list)) else [cur[0]])
             new = ["None", *names] if first else [*names, "None"]
-            cur[:] = [(x, x) for x in new] if isinstance(cur[0], (tuple, list)) else new
+            pairs = isinstance(cur[0], (tuple, list))
+            cur[:] = [(x, x) for x in new] if pairs else new
+            if isinstance(dd.value, str) and dd.value not in new:
+                _set_startup_value(dd, new[0])
+                if new[0] != "None":  # as one_ui_group does at a restart
+                    # The class fields as this detector's own .change leaves
+                    # them: no filter, its classes in the menu, and the boxes
+                    # that a YOLO-World detector shows or hides.
+                    widgets, updates = getattr(dd, "ad_class_filter", ((), None))
+                    for widget, update in zip(widgets, updates(new[0]) if widgets else ()):
+                        for prop in ("value", "visible", "choices"):
+                            if prop in update:
+                                found = update[prop]
+                                if prop == "choices" and pairs:
+                                    found = [
+                                        c if isinstance(c, tuple) else (c, c) for c in found
+                                    ]
+                                _set_startup_value(widget, found, prop)
         except Exception:  # noqa: BLE001 — never cost the action its result
             pass
 
@@ -2455,6 +2573,104 @@ def _added_model_update(update, model, n: int, model_mapping) -> Any:
     ):
         return gr.update(choices=_model_choices(list(model_mapping), n), value=model)
     return update
+
+
+class _ModelInfotextKey(str):
+    """The infotext key of a tab's detector. With the key alone the WebUI
+    sends only the value, and on Gradio 4 a detector added after the menu was
+    built left the menu empty, though Generate used it. A str, as
+    _BoolInfotextKey is, for "Disregard fields from pasted infotext"."""
+
+    def __new__(cls, n: int, model_mapping):
+        key = super().__new__(cls, dict(ALL_ARGS)["ad_model"] + suffix(n))
+        key.tab, key.model_mapping = n, model_mapping
+        return key
+
+    def __call__(self, params: dict[str, Any]):
+        model = params.get(str(self))
+        if model is None:
+            return None  # leave the field as it is
+        return _added_model_update(str(model), str(model), self.tab, self.model_mapping)
+
+
+# The dropdowns whose lists can grow while the WebUI runs: their name in
+# WebuiInfo.panel_choices() and the choices before it.
+_GROWING_DROPDOWNS = {
+    "ad_checkpoint": ("checkpoint", ["Use same checkpoint"]),
+    "ad_vae": ("VAE", ["Use same VAE"]),
+    "ad_text_encoder": (
+        "text encoder",
+        ["Use same text encoder", "None (use detailer checkpoint's own)"],
+    ),
+    "ad_controlnet_model": ("ControlNet model", ["None", "Passthrough"]),
+}
+
+
+def _choices_now(attr: str, panel_choices) -> list[str]:
+    """What the dropdown would offer if it was built now. Empty when that is
+    not known. Never raises."""
+    if attr not in _GROWING_DROPDOWNS:
+        return []
+    name, head = _GROWING_DROPDOWNS[attr]
+    try:
+        names = (
+            get_cn_models(fresh=True)
+            if attr == "ad_controlnet_model"
+            else panel_choices()[name]
+        )
+        return [*head, *names]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+# The dropdowns whose menu got the choices of now in some tab.
+_GROWN_MENUS: set[str] = set()
+
+
+def _menu_update(attr: str, value: Any, built: list[str], panel_choices):
+    """The update that shows `value` in one of _GROWING_DROPDOWNS, with the
+    choices of now when it is not among those the panel was built with. Once a
+    menu got them every value brings them: a name can have got its hash since,
+    and that menu no longer has it as it was. None: the value alone will do."""
+    known = value in built
+    if known and attr not in _GROWN_MENUS:
+        return None
+    now = _choices_now(attr, panel_choices)
+    # Also one that got its hash since another tab's menu got it.
+    listed = known or value in now or (
+        isinstance(value, str) and any(_same_model(value, name) for name in now)
+    )
+    if not now or not listed:
+        return None
+    _GROWN_MENUS.add(attr)
+    return gr.update(choices=list(dict.fromkeys([*now, value])), value=value)
+
+
+def _built_choices(dropdown) -> list[str]:
+    # Gradio 4 keeps each choice as (label, value).
+    return [
+        c[1] if isinstance(c, (tuple, list)) else c
+        for c in getattr(dropdown, "choices", None) or []
+    ]
+
+
+class _ChoiceInfotextKey(str):
+    """The infotext key of one of _GROWING_DROPDOWNS. A model added since the
+    panel was built, or whose name got its hash since, comes with the choices
+    of now, or Gradio 4 shows it empty. A str, as _ModelInfotextKey."""
+
+    def __new__(cls, attr: str, n: int, built: list[str], panel_choices):
+        key = super().__new__(cls, dict(ALL_ARGS)[attr] + suffix(n))
+        key.attr, key.built, key.panel_choices = attr, built, panel_choices
+        return key
+
+    def __call__(self, params: dict[str, Any]):
+        value = params.get(str(self))
+        if value is None:
+            return None  # leave the field as it is
+        value = str(value)
+        update = _menu_update(self.attr, value, self.built, self.panel_choices)
+        return value if update is None else update
 
 
 def _wire_model_refresh(all_widgets, webui_info, num_models):
@@ -2898,8 +3114,16 @@ def _wire_copy_paste(
     model_mapping: dict[str, str] | None = None,
     all_paste_options: list[tuple] | None = None,
     all_status_mds: list | None = None,
+    panel_choices: Any = None,
 ) -> None:
     attrs = _copyable_attrs()
+
+    def as_generate(values) -> dict[str, Any]:
+        # An emptied dropdown (see _EMPTIED_DROPDOWNS), as Generate reads it.
+        state = dict(zip(attrs, values))
+        for attr in [a for a, v in state.items() if v is None]:
+            state[attr] = _emptied_value(attr, state.get("ad_controlnet_model"))
+        return state
 
     # Wire each Copy button: capture this tab's values into clipboard_state and
     # update all paste-button labels in one event.
@@ -2974,7 +3198,7 @@ def _wire_copy_paste(
                     and source_idx != idx
                     and len(values) == n_attrs
                 ):
-                    copied = dict(zip(attrs, values))
+                    copied = as_generate(values)
                     if swap and to_all:
                         if status_updates:
                             status_updates[idx] = (
@@ -2993,7 +3217,7 @@ def _wire_copy_paste(
                         if len(current) == n_attrs:
                             targets = {
                                 idx: copied,
-                                source_idx: dict(zip(attrs, current)),
+                                source_idx: as_generate(current),
                             }
                             clip_update = (-1, [])
                             paste_updates = [
@@ -3011,6 +3235,10 @@ def _wire_copy_paste(
                                     )
                     else:
                         targets = {idx: copied}
+                        if status_updates:
+                            # No old message left there: the warning below is
+                            # told from it by preset-status-fade.js.
+                            status_updates[idx] = ""
                 # A detector removed since the Copy (🔄 no longer lists it)
                 # would fail the pass: as Load does, the tab keeps its
                 # detector and class filter. A copy for each tab: "Paste into
@@ -3068,6 +3296,17 @@ def _wire_copy_paste(
                                 i,
                                 model_mapping,
                             )
+                        # A model added since the panel was built brings the
+                        # choices of now, as Load does.
+                        for attr in _GROWING_DROPDOWNS:
+                            update = attr in targets[i] and _menu_update(
+                                attr,
+                                targets[i][attr],
+                                _built_choices(getattr(all_widgets[i], attr)),
+                                panel_choices,
+                            )
+                            if update:
+                                restored[attrs.index(attr)] = update
                         widget_updates.extend(restored[:-1])
                         dropdown_updates.append(restored[-1])
                     else:
@@ -3134,6 +3373,7 @@ def _wire_presets(
     cn_model_names: list[str] | None = None,
     scheduler_endings: list[list[str | None]] | None = None,
     refresh_models: Any = None,
+    panel_choices: Any = None,
 ) -> None:
     """Wire each tab's preset Load/Save/Delete/Rename/Reset buttons.
 
@@ -3195,7 +3435,10 @@ def _wire_presets(
         # Every tab gets the new choices but keeps its own selection (`current`,
         # one value per tab): only the acting tab `idx` takes `selected`, a tab
         # showing a renamed preset follows its new name, and a preset that no
-        # longer exists falls back to PRESET_NONE.
+        # longer exists falls back to PRESET_NONE. A library that cannot be
+        # read right now lists no names: every menu then stays as it is.
+        if library_unreadable():
+            return [gr.update() for _ in current]
         names = [PRESET_NONE] + get_preset_names()
         _sync_preset_choices(names)
         updates = []
@@ -3211,6 +3454,12 @@ def _wire_presets(
 
     def _is_none(selected: str | None) -> bool:
         return not selected or selected == PRESET_NONE
+
+    def _unreadable_status(done: str) -> str:
+        return (
+            f"⚠️ The preset file could not be read, so nothing was {done}: "
+            "check user_presets.json in the extension folder."
+        )
 
     # The choices of the override dropdowns, as the UI build makes them
     # (inpainting(), controlnet()); a list that is not given is not checked.
@@ -3259,13 +3508,15 @@ def _wire_presets(
                 preset = get_preset(selected)
                 if not preset:
                     return [
-                        "⚠️ The preset file could not be read, so nothing was "
-                        "loaded: check user_presets.json in the extension folder."
+                        _unreadable_status("loaded")
                         if library_unreadable()
-                        else f"⚠️ Preset '{selected}' not found.",
+                        else f"⚠️ Preset '{md_plain(selected)}' not found.",
                         *(gr.update() for _ in range(n_attrs)),
                         gr.update(),
                     ]
+                # Up to plus.11 a detector menu left empty was saved as a null.
+                if "ad_model" in preset and preset["ad_model"] is None:
+                    preset = {**preset, "ad_model": "None"}
                 # A preset saved by an older version lacks the settings added
                 # since: those take their defaults instead of keeping the tab's
                 # current values. "Enable this tab" is left as it is, and so are
@@ -3317,7 +3568,10 @@ def _wire_presets(
                     ("ad_vae", "Use same VAE"),
                     ("ad_text_encoder", "Use same text encoder"),
                 ):
-                    if attr in state and state[attr] is None:
+                    # Also when the preset ticks its box without a name: the tab
+                    # kept the one it had.
+                    _ticked = state.get(attr.replace("ad_", "ad_use_", 1))
+                    if state.get(attr) is None and (attr in state or _ticked):
                         state[attr] = same
                 _name = state.get("ad_sampler")
                 if (
@@ -3363,15 +3617,22 @@ def _wire_presets(
                 # Gradio 4 and was swapped by the WebUI at Generate, while the
                 # image's parameters named it: it takes the dropdown's first
                 # choice ("Use same …", "None"), as after a restart.
+                # One added since the panel was built brings the choices of now.
                 _missing = [_lost_sampler] if _lost_sampler else []
                 for attr, label, choices, by_name in _override_choices:
                     _value = state.get(attr)
                     if attr not in state or _value in choices:
                         continue
-                    _found = [
-                        c for c in choices
-                        if by_name and isinstance(_value, str) and _same_model(_value, c)
-                    ]
+                    _now = _choices_now(attr, panel_choices)
+                    if _value in _now:
+                        continue
+                    for _options in (choices, _now):
+                        _found = [
+                            c for c in _options
+                            if by_name and isinstance(_value, str) and _same_model(_value, c)
+                        ]
+                        if _found:
+                            break
                     if len(_found) == 1:
                         state[attr] = _found[0]
                     elif not _found:
@@ -3379,7 +3640,21 @@ def _wire_presets(
                         state[attr] = choices[0]
                         if attr == "ad_controlnet_model":
                             state["ad_controlnet_module"] = "None"
-                status = f"✅ Loaded '{selected}'."
+                # Its preprocessor too, as at a restart: with the ControlNet
+                # model the tab already has, no .change corrects it, the menu
+                # was empty on Gradio 4 and Forge ran without ControlNet.
+                _lost_module = None
+                if cn_model_names is not None and "ad_controlnet_model" in state:
+                    _module = state.get("ad_controlnet_module")
+                    _menu = on_cn_model_update(
+                        state["ad_controlnet_model"], _module, keep_none=True
+                    )
+                    if _menu["visible"] and _menu["value"] != _module:
+                        state["ad_controlnet_module"] = _menu["value"]
+                        # "None" or "none": no preprocessor chosen.
+                        if str(_module).lower() != "none":
+                            _lost_module = _module
+                status = f"✅ Loaded '{md_plain(selected)}'."
                 # A detector that is not installed here (a preset moved with
                 # Export/Import, a model deleted or renamed) would fail the
                 # pass: the tab keeps its detector and class filter instead.
@@ -3408,7 +3683,7 @@ def _wire_presets(
                     for attr in ("ad_model", *_CLASS_FILTER_DEFAULTS):
                         state.pop(attr, None)
                     status = (
-                        f"⚠️ Loaded '{selected}', but its detector '{_model}' is "
+                        f"⚠️ Loaded '{md_plain(selected)}', but its detector '{_model}' is "
                         "not installed: the tab keeps its detector and classes."
                     )
                 if _missing:
@@ -3425,7 +3700,17 @@ def _wire_presets(
                     status = (
                         f"{status} This WebUI also {_note}"
                         if status.startswith("⚠️")
-                        else f"⚠️ Loaded '{selected}', but this WebUI {_note}"
+                        else f"⚠️ Loaded '{md_plain(selected)}', but this WebUI {_note}"
+                    )
+                if _lost_module:
+                    _note = (
+                        f"does not offer its ControlNet module '{_lost_module}' for "
+                        f"that model: the tab uses '{state['ad_controlnet_module']}'."
+                    )
+                    status = (
+                        f"{status} This WebUI also {_note}"
+                        if status.startswith("⚠️")
+                        else f"⚠️ Loaded '{md_plain(selected)}', but this WebUI {_note}"
                     )
                 # A tab that keeps its own class filter loses nothing of it.
                 if "ad_model" not in state:
@@ -3435,7 +3720,7 @@ def _wire_presets(
                     status = (
                         f"{status} It also left out the preset's {_note}"
                         if status.startswith("⚠️")
-                        else f"⚠️ Loaded '{selected}', but left out its {_note}"
+                        else f"⚠️ Loaded '{md_plain(selected)}', but left out its {_note}"
                     )
                     _filter = (
                         "ad_model_classes_excluded"
@@ -3445,6 +3730,13 @@ def _wire_presets(
                     if _filter in _wrong:
                         status += " Without its class filter, the tab details every class."
                 updates = _restored_tab_updates(state, attrs, model_mapping)
+                for attr, _label, choices, _by_name in _override_choices:
+                    _update = (
+                        attr in state and attr in _GROWING_DROPDOWNS
+                        and _menu_update(attr, state[attr], choices, panel_choices)
+                    )
+                    if _update:
+                        updates[attrs.index(attr)] = _update
                 if _names is not None:
                     # Its menu lists the detectors read now, as after 🔄 (on
                     # Gradio 4 a value that is not a choice shows empty).
@@ -3490,7 +3782,7 @@ def _wire_presets(
                     ]
                 if not is_valid_name(name):
                     return [
-                        f"⚠️ Invalid preset name '{name}'.",
+                        f"⚠️ Invalid preset name '{md_plain(name)}'.",
                         *_refresh_dropdowns_update(current),
                         *keep_previews,
                     ]
@@ -3505,19 +3797,23 @@ def _wire_presets(
                 note = take_recovery_note()
                 if not ok:
                     return [
-                        f"⚠️ Could not save preset '{name}'. Check disk space and folder permissions."
+                        _unreadable_status("saved")
+                        if library_unreadable()
+                        else f"⚠️ Could not save preset '{md_plain(name)}'. Check disk space and folder permissions."
                         + (f" {note}" if note else ""),
                         *_refresh_dropdowns_update(current),
                         *keep_previews,
                     ]
                 dd_updates = _refresh_dropdowns_update(current, idx, selected=name)
                 return [
-                    f"✅ Saved preset '{name}'." + (f" ⚠️ {note}" if note else ""),
+                    f"✅ Saved preset '{md_plain(name)}'." + (f" ⚠️ {note}" if note else ""),
                     *dd_updates,
                     # One fresh update per tab: Gradio 4 pops "value" out of
                     # an update dict in place, so tabs cannot share one.
                     *(
-                        _format_preset_preview(name) if u["value"] == name else gr.update()
+                        _format_preset_preview(name)
+                        if u.get("value") == name
+                        else gr.update()
                         for u in dd_updates
                     ),
                 ]
@@ -3537,15 +3833,16 @@ def _wire_presets(
                 selected = current[idx]
                 if _is_none(selected):
                     return ["⚠️ Pick a preset first.", *_refresh_dropdowns_update(current)]
-                selected = selected.strip()
                 ok = delete_preset(selected)
                 if not ok:
                     return [
-                        f"⚠️ Could not delete preset '{selected}'. It may be missing or the preset file is not writable.",
+                        _unreadable_status("deleted")
+                        if library_unreadable()
+                        else f"⚠️ Could not delete preset '{md_plain(selected)}'. It may be missing or the preset file is not writable.",
                         *_refresh_dropdowns_update(current),
                     ]
                 return [
-                    f"\U0001F5D1 Deleted '{selected}'.",
+                    f"\U0001F5D1 Deleted '{md_plain(selected)}'.",
                     *_refresh_dropdowns_update(current, idx, selected=PRESET_NONE),
                 ]
 
@@ -3579,11 +3876,13 @@ def _wire_presets(
                 ok, msg = rename_preset(selected, new_name)
                 if not ok:
                     return [
-                        f"⚠️ Rename failed: {msg}.",
+                        _unreadable_status("renamed")
+                        if library_unreadable()
+                        else f"⚠️ Rename failed: {md_plain(msg)}.",
                         *_refresh_dropdowns_update(current),
                     ]
                 return [
-                    f"✏️ Renamed '{selected}' → '{new_name}'.",
+                    f"✏️ Renamed '{md_plain(selected)}' → '{md_plain(new_name)}'.",
                     *_refresh_dropdowns_update(current, renamed=(selected, new_name)),
                 ]
 
@@ -3737,6 +4036,38 @@ def _front_end_js_key(button: Any) -> "str | None":
     return next((k for k in ("_js", "js") if k in params), None)
 
 
+def _drop_refused_values(saved: dict[str, Any], n: int) -> None:
+    """Take out of a remembered tab the values the pass refuses (a file written
+    by hand, a menu left empty): they skipped the tab at every Generate. The
+    defaults are used, as Load does."""
+    from adetailer.args import ADetailerArgs
+
+    # Up to plus.11 a detector menu left empty was saved as a null: "None", and
+    # not the first detector.
+    if "ad_model" in saved and saved["ad_model"] is None:
+        saved["ad_model"] = "None"
+    wrong = []
+    for attr, value in list(saved.items()):
+        if attr not in ADetailerArgs.__fields__:
+            continue
+        error = None
+        if value is not None:
+            value, error = ADetailerArgs.__fields__[attr].validate(  # noqa: PLW2901
+                value, {}, loc=attr
+            )
+        if error:
+            wrong.append(attr)
+        if error or value is None:
+            del saved[attr]
+        else:
+            saved[attr] = value
+    if wrong:
+        print(
+            f"[-] ADetailer: tab {n + 1} - saved values that are not valid, the "
+            f"defaults are used: {', '.join(wrong)}"
+        )
+
+
 def one_ui_group(
     n: int,
     is_img2img: bool,
@@ -3753,6 +4084,7 @@ def one_ui_group(
         if isinstance(value, str)
         or attr not in ("ad_model_classes", "ad_model_classes_excluded")
     }
+    _drop_refused_values(saved, n)
     sv = partial(_sv, saved)
 
     model_choices = (
@@ -4036,9 +4368,18 @@ def one_ui_group(
             )
             return gr.update(), f"{_do_export_status()}\n\n<!-- {_EXPORT_MARK}{token} -->"
         payload = export_presets_json()
-        tmp_dir = Path(tempfile.gettempdir())
-        out = tmp_dir / "adetailer-ultimate-presets.json"
-        out.write_text(payload, encoding="utf-8")
+        try:
+            # A folder of its own: in the shared one the file can be another
+            # user's.
+            tmp_dir = Path(tempfile.mkdtemp(prefix="adetailer-"))
+            out = tmp_dir / "adetailer-ultimate-presets.json"
+            out.write_text(payload, encoding="utf-8")
+        except OSError as e:
+            return gr.update(), (
+                "⚠️ Nothing was exported: the temporary file could not be written "
+                f"({type(e).__name__}). user_presets.json in the extension folder "
+                "has the same content."
+            )
         return str(out), _do_export_status()
 
     def _do_export_status() -> str:
@@ -4090,6 +4431,14 @@ def one_ui_group(
         note = take_recovery_note()
         if note:
             msg += f" · ⚠️ {note}"
+        if library_unreadable():
+            # Its names are not known now: the menu and the preview stay.
+            if skipped and not (added or replaced):
+                msg = (
+                    "⚠️ The preset file could not be read, so nothing was imported: "
+                    "check user_presets.json in the extension folder."
+                )
+            return gr.update(), msg, gr.update()
         names = [PRESET_NONE] + get_preset_names()
         _sync_preset_choices(names)
         try:
@@ -4140,6 +4489,11 @@ def one_ui_group(
     _saved_model = sv("ad_model", model_choices[0])
     if _saved_model not in model_choices:
         _saved_model = model_choices[0]
+        # The class filter belongs to the detector that is gone: the one in
+        # its place would show it and still detail every class. On "None" it
+        # does nothing and waits for the detector picked next.
+        if _saved_model != "None":
+            sv = partial(_sv, {**saved, **_CLASS_FILTER_DEFAULTS})
 
     # Group label, like "Preset library" above: a plain gr.Markdown with no
     # event, so the listeners and Forge's fn_index stay as they are.
@@ -4250,6 +4604,10 @@ def one_ui_group(
                     dict.fromkeys([*(_full_classes or []), *_wanted_classes])
                 )
                 _dd_value: list[str] = list(dict.fromkeys(_wanted_classes))
+            elif _saved_model == "None":
+                # The filter of a detector that is gone waits for the next one:
+                # class-sync.js copies an empty menu over it as the page loads.
+                _dd_choices = _dd_value = list(dict.fromkeys(_wanted_classes))
             else:
                 _dd_choices = []
                 _dd_value = []
@@ -4266,12 +4624,20 @@ def one_ui_group(
             # shows the classes typed in its free-text box.
             _saved_model_raw = saved.get("ad_model")
             if _saved_model_raw and _saved_model_raw != _saved_model:
-                _mode_word = "NOT/exclude" if _saved_exclude else "include"
+                # From the file: the tab itself may start without this filter.
+                _not = bool(saved.get("ad_model_classes_exclude"))
+                _mode_word = "NOT/exclude" if _not else "include"
+                _gone_csv = saved.get(
+                    "ad_model_classes_excluded" if _not else "ad_model_classes"
+                )
+                _gone_classes = [
+                    c.strip() for c in (_gone_csv or "").split(",") if c.strip()
+                ]
                 print(
                     f"[-] ADetailer: tab {n + 1} - saved detector "
                     f"{_saved_model_raw!a} is NOT in the current model list; "
                     f"fell back to {_saved_model!a}. (saved classes[{_mode_word}]: "
-                    f"{_wanted_classes!a})"
+                    f"{_gone_classes!a})"
                 )
             elif _saved_model_raw and _saved_model_raw != "None":
                 _not = _saved_exclude and not _is_world_saved  # as the checkbox
@@ -4324,6 +4690,15 @@ def one_ui_group(
                 visible=False,
                 elem_id=eid("ad_model_classes_excluded"),
             )
+
+        # What a removed detector takes with it (_sync_model_choices).
+        w.ad_model.ad_class_filter = (
+            [
+                w.ad_model_classes, w.ad_model_classes_dropdown,
+                w.ad_model_classes_exclude, w.ad_model_classes_excluded,
+            ],
+            lambda model: on_ad_model_update(model, [], webui_info.model_mapping),
+        )
 
         def _on_ad_model_update(model, selected, include, exclude, excluded):
             return on_ad_model_update(
@@ -4794,8 +5169,23 @@ def one_ui_group(
     infotext_fields = [
         (getattr(w, attr), name + suffix(n))
         for attr, name in ALL_ARGS
-        if attr not in _CLASS_FILTER_DEFAULTS and attr not in _TAB_PASTE_ATTRS
+        if attr not in _CLASS_FILTER_DEFAULTS
+        and attr not in _TAB_PASTE_ATTRS
+        and attr != "ad_model"
+        and attr not in _GROWING_DROPDOWNS
     ]
+    infotext_fields.extend(
+        (
+            getattr(w, attr),
+            _ChoiceInfotextKey(
+                attr, n, _built_choices(getattr(w, attr)), webui_info.panel_choices
+            ),
+        )
+        for attr in _GROWING_DROPDOWNS
+    )
+    infotext_fields.append(
+        (w.ad_model, _ModelInfotextKey(n, webui_info.model_mapping))
+    )
     infotext_fields.extend(
         _class_filter_infotext_fields(w, n, webui_info.model_mapping)
     )

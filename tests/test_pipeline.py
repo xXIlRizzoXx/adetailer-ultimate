@@ -88,18 +88,32 @@ _MODEL_CHANGE_FUNCTIONS = {
     "_finish_despite_stop",
     # And the LoRA weights that change during a pass, of Forge Neo.
     "_is_lora_control", "_lora_control_in_pass",
+    # And the preset of a model known only once the pass has loaded it.
+    "_late_model_values",
+    # And the main model, back after a tab whose checkpoint did not load.
+    "_model_lost", "_model_choice", "_failed_to_load_before",
+    "_main_model_after_failed_load", "_load_stopped_halfway",
+    # And the ControlNet hook of a region that failed.
+    "_controlnet_hook", "_drop_controlnet_hook",
+    # And a model that AUTOMATIC1111 takes back from its memory, or keeps broken.
+    "_keep_models_whole", "_look_at_model", "_forget_broken_model",
+    # And the model in the name of the file.
+    "_note_file_names", "_file_name_of_main", "_own_file_names", "_files_of_a_run", "_vae_file_for",
 }
 
 
 def _load_runtime(**host_globals):
+    host_globals.setdefault("opts", SimpleNamespace())  # the WebUI's settings
+    host_globals.setdefault("_note_job_vae", lambda: None)
     tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"))
     selected = ast.parse("from __future__ import annotations").body
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in {
             "_forge_wanted_modules", "_parse_class_prompts", "_class_prompt_for",
-            "_empty_prompt_note", "_strip_host_comments", "_without_dynamic_prompts",
+            "_empty_prompt_note", "_sr_around_tokens", "_strip_host_comments",
+            "_without_dynamic_prompts",
             "_repeated_lora_note", "_unapplied_lora_note", "_pass_model",
-            "_anima_reference_off", "_anima_reference_restore",
+            "_anima_reference_off", "_option_off", "_replace_settings_save",
             "_forge_other_model_pending", "_save_references", "_restore_references",
             "_drop_waiting_crop", "_back_from_vae_size", "_back_to_overlay_size",
             *_MODEL_CHANGE_FUNCTIONS,
@@ -114,6 +128,8 @@ def _load_runtime(**host_globals):
                 "_DISTILLED_CFG_KEYS", *_FAMILY_WARNING_ASSIGNS)
             for target in node.targets
         ):
+            selected.append(node)
+        elif isinstance(node, ast.ClassDef) and node.name == "_OptionOff":
             selected.append(node)
         elif isinstance(node, ast.ClassDef) and node.name == "AfterDetailerScript":
             node.bases = []
@@ -635,6 +651,666 @@ def test_the_stop_request_survives_a_region_that_fails():
     assert pp.image.tobytes() == host.result.tobytes()
 
 
+class _ForgeLoads:
+    """Forge Neo's way of loading a model: the one of the settings, or of the
+    pass, is loaded inside process_images; the one before it is unloaded first
+    and a load that fails leaves the placeholder. ``bad`` never load."""
+
+    def __init__(self, *bad):
+        self.bad, self.loads, self.sampled = bad, [], []
+        self.main = type("Engine", (), {"use_distilled_cfg_scale": False})()
+        self.data = SimpleNamespace(
+            sd_model=self.main, forge_loading_parameters={"checkpoint_info": "main"}
+        )
+
+    def load(self, name):
+        self.loads.append(name)
+        self.data.sd_model = type("FakeInitialModel", (), {})()
+        if name in self.bad:
+            raise ValueError(f"Failed to recognize model type of {name}")
+        self.data.sd_model = self.main if name == "main" else object()
+
+    def process_images(self, p2):
+        self.load(p2.override_settings.get("sd_model_checkpoint", "main"))
+        self.sampled.append(1)
+        return SimpleNamespace(images=[Image.new("RGB", (8, 8), "red")])
+
+    def detailer(self, own, n_masks=2):
+        state = SimpleNamespace(
+            interrupted=False, skipped=False, job_count=1, stopping_generation=False,
+            assign_current_image=lambda _image: None,
+        )
+        sd_models = SimpleNamespace(
+            model_data=self.data, forge_model_reload=lambda: self.load("main")
+        )
+        run, pp, before = _detailer(
+            state, self.process_images, n_masks,
+            modules=SimpleNamespace(sd_models=sd_models),
+        )
+        run.script.get_i2i_p = lambda *_args: SimpleNamespace(
+            init_images=[pp.image], prompt="face", close=lambda: None,
+            override_settings={"sd_model_checkpoint": own} if own else {},
+        )
+        return run, pp, before
+
+
+def test_a_checkpoint_that_does_not_load_costs_only_its_tab(capsys):
+    # Forge Neo was left with 'FakeInitialModel': it failed writing the
+    # parameters of the image, and the whole generation was lost.
+    host = _ForgeLoads("broken")
+    run, pp, before = host.detailer("broken")
+    comments = []
+    job = {"comment": comments.append, "_ad_failed_loads": {}}
+
+    assert run(extra_p=job) is False
+
+    assert host.data.sd_model is host.main
+    # Once: every other region would fail with the same files.
+    assert host.loads == ["broken", "main"]
+    assert pp.image is before
+    assert comments == [
+        "ADetailer: tab 1 skipped: its checkpoint, VAE or text encoder could not "
+        "be loaded. The picture is saved without the work of this tab (see the console)."
+    ]
+    assert "the model of the tab did not load" in capsys.readouterr().err
+
+    # The next images of the job do not load the two models again...
+    assert run(extra_p=job) is False
+    assert host.loads == ["broken", "main"]
+    assert len(comments) == 1
+    # ...and the next generation tries again.
+    run(extra_p={"comment": comments.append})
+    assert host.loads == ["broken", "main"] * 2
+
+
+@pytest.mark.parametrize(
+    ("tab", "expected"),
+    [
+        ({}, (12, 1.0, "Euler", "Beta", 3.0)),
+        # What the tab chooses itself stays.
+        (
+            {"ad_use_steps": True, "ad_use_cfg_scale": True},
+            (28, 7.0, "Euler", "Beta", 3.0),
+        ),
+        (
+            {"ad_use_sampler": True, "ad_sampler": "DDIM", "ad_scheduler": "Karras"},
+            (12, 1.0, "own", "own", 3.0),
+        ),
+    ],
+)
+def test_a_standalone_run_takes_the_preset_of_a_model_known_only_once_loaded(tab, expected):
+    # Forge Neo loads the model inside the pass: when its file does not tell
+    # the family, the pass ran a Flux model with 28 steps and CFG scale 7.
+    runtime = _load_runtime()
+    assert {"_late_model_values", "_model_family"} <= set(vars(runtime))
+    runtime._late_model_values.__globals__.update(
+        _model_family=lambda model: model, _pass_model=lambda: loaded[0]
+    )
+    loaded = [None]
+    values = {
+        "steps": 12, "cfg_scale": 1.0, "sampler": "Euler", "scheduler": "Beta",
+        "distilled_cfg_scale": 3.0,
+    }
+    p = SimpleNamespace(_ad_late_values=lambda family: values if family == "flux" else {})
+    base = {"steps": 28, "cfg_scale": 7.0, "sampler_name": "Euler a", "scheduler": "Automatic"}
+    if tab.get("ad_use_sampler"):
+        base |= {"sampler_name": "own", "scheduler": "own"}
+    i2i, p2 = SimpleNamespace(**base), SimpleNamespace(**base)
+    seen = []
+    p2.init = host_init = lambda: seen.append(p2.steps)
+    args = SimpleNamespace(**{
+        "ad_use_steps": False, "ad_use_cfg_scale": False, "ad_use_sampler": False,
+        "ad_sampler": "Use same sampler", "ad_scheduler": "Use same scheduler", **tab,
+    })
+
+    undo = runtime._late_model_values(p, i2i, p2, args)
+    loaded[0] = "flux"  # process_images, before p2.init()
+    p2.init()
+    undo()
+
+    assert seen == [expected[0]]  # before the host makes the sampler
+    assert p2.init is host_init
+    for each in (i2i, p2):
+        assert (
+            each.steps, each.cfg_scale, each.sampler_name, each.scheduler,
+            each.distilled_cfg_scale,
+        ) == expected
+    # Once: the next regions are copies of i2i.
+    assert runtime._late_model_values(p, i2i, p2, args) is None
+
+
+def test_only_a_standalone_run_with_an_unknown_model_asks_its_values_again():
+    runtime = _load_runtime()
+    p2 = SimpleNamespace(init=lambda: None)
+    assert runtime._late_model_values(SimpleNamespace(), None, p2, None) is None
+
+
+def test_a_standalone_run_does_not_load_the_main_model_after_a_failed_load():
+    host = _ForgeLoads("broken")
+    run, _pp, _before = host.detailer("broken")
+
+    assert run(extra_p={"_ad_standalone": True}) is False
+    assert host.loads == ["broken"]
+
+
+@pytest.mark.parametrize("error", ["memory", "nan", None, "before"])
+def test_a_failed_region_leaves_no_controlnet_on_the_model(error):
+    # AUTOMATIC1111's extension takes its hook off at the end of a pass or at
+    # its own next run: the next tab, without ControlNet, was drawn with it.
+    class Network:
+        restored = 0
+
+        def restore(self):
+            self.restored += 1
+
+    main, made = Network(), []
+    script = SimpleNamespace(latest_network=main)
+
+    def process_images(_p2):
+        if error != "before":  # it runs once the model of the pass is loaded
+            made.append(Network())
+            script.latest_network = made[-1]
+        if error == "nan":
+            raise run.script._postprocess_image_inner.__globals__["NansException"]
+        if error:
+            raise RuntimeError("out of memory")
+        script.latest_network = None
+        return SimpleNamespace(images=[Image.new("RGB", (8, 8), "red")])
+
+    state = SimpleNamespace(
+        interrupted=False, skipped=False, job_count=1, stopping_generation=False,
+        assign_current_image=lambda _image: None,
+    )
+    run, pp, _before = _detailer(
+        state, process_images, 1, ordinal=str,
+        modules=SimpleNamespace(sd_models=SimpleNamespace()),
+    )
+    run.script.get_i2i_p = lambda *_args: SimpleNamespace(
+        init_images=[pp.image], prompt="face", close=lambda: None,
+        denoising_strength=0.4, width=8, height=8,
+        scripts=SimpleNamespace(alwayson_scripts=[SimpleNamespace(), script]),
+    )
+    run()
+    assert main.restored == 0
+    if error == "before":  # the main image's own hook is not touched
+        assert script.latest_network is main
+    else:
+        assert script.latest_network is None
+        assert made[0].restored == (1 if error else 0)
+
+
+class _A1111Loads(_ForgeLoads):
+    """AUTOMATIC1111's way: the model loaded goes to the CPU, its prompt encoder
+    is taken apart, and only then the new file is read. The checkpoint of the
+    model loaded is not loaded again unless ``forced_reload``."""
+
+    def __init__(self, *bad):
+        super().__init__(*bad)
+        self.ready, self.wanted, self.data = True, "main", SimpleNamespace()
+        self.data.sd_model = self.main
+
+    def detailer(self, own, n_masks=2):
+        def reload_model_weights(sd_model=None, info=None, forced_reload=False):
+            if self.wanted == self.loaded and not forced_reload:
+                return
+            self.ready = False
+            self.loads.append(self.wanted)
+            if self.wanted in self.bad:
+                raise ValueError("MetadataIncompleteBuffer")
+            self.loaded, self.ready = self.wanted, True
+
+        self.loaded = "main"
+        self.reload = reload_model_weights
+        run, pp, before = super().detailer(own, n_masks)
+        sd_models = run.script._postprocess_image_inner.__globals__["modules"].sd_models
+        del sd_models.forge_model_reload
+        sd_models.reload_model_weights = reload_model_weights
+        return run, pp, before
+
+    def process_images(self, p2):
+        self.wanted = p2.override_settings.get("sd_model_checkpoint", "main")
+        try:
+            self.reload()
+            if "sampling" in self.bad:
+                raise RuntimeError("out of memory")
+        finally:
+            self.wanted = "main"
+        return SimpleNamespace(images=[Image.new("RGB", (8, 8), "red")])
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_a1111_main_model_works_again_after_a_checkpoint_that_does_not_load(
+    standalone, capsys
+):
+    # It stayed on the CPU: the next tabs, pictures and generations failed.
+    host = _A1111Loads("broken")
+    run, pp, before = host.detailer("broken")
+    comments = []
+    job = {"comment": comments.append, "_ad_failed_loads": {}, "_ad_standalone": standalone}
+
+    assert run(extra_p=job) is False
+    assert (host.loaded, host.ready) == ("main", True)
+    assert host.loads == ["broken", "main"]  # not once per region
+    assert pp.image is before
+    assert len(comments) == 1
+    assert "the model of the tab did not load" in capsys.readouterr().err
+
+    assert run(extra_p=job) is False  # the next image does not try again
+    assert host.loads == ["broken", "main"]
+
+
+def test_a1111_main_model_works_again_after_a_vae_that_does_not_load(monkeypatch):
+    def reload_vae_weights():
+        host.ready = False  # on the CPU, then the file is read
+        raise FileNotFoundError("tab.vae.safetensors")
+
+    host = _A1111Loads()
+    run, _pp, _before = host.detailer("tab")
+    host.reload = reload_vae_weights
+    vae = ModuleType("modules.sd_vae")
+    vae.reload_vae_weights = reload_vae_weights
+    package = ModuleType("modules")
+    package.sd_vae = vae
+    monkeypatch.setitem(sys.modules, "modules", package)
+    monkeypatch.setitem(sys.modules, "modules.sd_vae", vae)
+
+    assert run(extra_p={"comment": lambda _note: None}) is False
+    assert host.ready
+    assert host.loads == ["main"]
+
+
+class _KeptModels:
+    """AUTOMATIC1111's model_data with several checkpoints in memory, and what
+    its model_hijack and sd_vae look at."""
+
+    def __init__(self, monkeypatch, *names):
+        self.models = {name: self.model(name, shape) for name, shape in names}
+        kept = list(self.models.values())
+        self.data = SimpleNamespace(
+            sd_model=kept[0], loaded_sd_models=kept, set_sd_model=self.set_sd_model,
+        )
+        self.trash, self.read = [], []
+        embeddings = SimpleNamespace(
+            expected_shape=-1,
+            get_expected_shape=lambda: self.data.sd_model.shape,
+            load_textual_inversion_embeddings=self.load_embeddings,
+        )
+        self.hijack = SimpleNamespace(
+            clip=None, layers=[], circular_enabled=False, embedding_db=embeddings,
+            apply_circular=self.apply_circular,
+        )
+        package = ModuleType("modules")
+        package.sd_hijack = ModuleType("modules.sd_hijack")
+        package.sd_hijack.model_hijack = self.hijack
+        package.sd_vae = self.vae = ModuleType("modules.sd_vae")
+        self.vae.base_vae = self.vae.loaded_vae_file = self.vae.checkpoint_info = None
+        for name in [name for name in sys.modules if name.partition(".")[0] == "modules_forge"]:
+            monkeypatch.delitem(sys.modules, name)
+        monkeypatch.setitem(sys.modules, "modules", package)
+        monkeypatch.setitem(sys.modules, "modules.sd_hijack", package.sd_hijack)
+        monkeypatch.setitem(sys.modules, "modules.sd_vae", self.vae)
+        self.main = kept[0].sd_checkpoint_info
+        self.modules = SimpleNamespace(
+            sd_models=SimpleNamespace(
+                model_data=self.data, select_checkpoint=lambda: self.main,
+                send_model_to_trash=self.trash.append,
+            )
+        )
+
+    @staticmethod
+    def model(name, shape):
+        model = SimpleNamespace(
+            sd_checkpoint_info=SimpleNamespace(filename=name), shape=shape,
+            conv=SimpleNamespace(padding_mode="zeros"), cond_stage_model=SimpleNamespace(),
+        )
+        model.modules = lambda: iter([model, model.conv])
+        return model
+
+    def set_sd_model(self, v, already_loaded=False):
+        self.data.sd_model = v
+        if already_loaded:
+            self.vae.base_vae = getattr(v, "base_vae", None)
+            self.vae.loaded_vae_file = getattr(v, "loaded_vae_file", None)
+            self.vae.checkpoint_info = v.sd_checkpoint_info
+
+    def load_embeddings(self, force_reload=False):
+        assert force_reload
+        self.hijack.embedding_db.expected_shape = self.data.sd_model.shape
+        self.read.append(self.data.sd_model.shape)
+
+    def apply_circular(self, enable):
+        if self.hijack.circular_enabled == enable:
+            return
+        self.hijack.circular_enabled = enable
+        for layer in self.hijack.layers:
+            if hasattr(layer, "padding_mode"):
+                layer.padding_mode = "circular" if enable else "zeros"
+
+
+def test_a1111_checkpoint_taken_back_from_memory_has_its_embeddings_and_tiling(monkeypatch):
+    # Its embeddings were read as text, and Tiling stayed on in later pictures.
+    host = _KeptModels(monkeypatch, ("xl", 2048), ("sd15", 768), ("other sd15", 768))
+    runtime = _load_runtime(modules=host.modules)
+    runtime._keep_models_whole()
+    wrapped = host.data.set_sd_model
+    runtime._keep_models_whole()  # at each generation: only once
+    assert host.data.set_sd_model is wrapped
+
+    def use(name, tiling):
+        host.data.set_sd_model(host.models[name], already_loaded=True)
+        host.apply_circular(tiling)  # process_images_inner, before the scripts
+        assert host.hijack.clip is host.models[name].cond_stage_model
+        assert host.hijack.embedding_db.expected_shape == host.models[name].shape
+        return host.models[name].conv.padding_mode
+
+    assert use("xl", True) == "circular"
+    assert use("sd15", True) == "circular"
+    assert use("other sd15", True) == "circular"
+    assert use("xl", False) == "zeros"
+    assert use("sd15", False) == "zeros"
+    # The files are read again only for a model of another size.
+    assert host.read == [2048, 768, 2048, 768]
+
+
+def test_a1111_model_that_takes_other_weights_has_its_embeddings(monkeypatch):
+    # The WebUI reads the new file into a model kept in memory, and not the
+    # embeddings; for a model it builds it reads them itself.
+    host = _KeptModels(monkeypatch, ("xl", 2048), ("sd15", 768))
+    runtime = _load_runtime(modules=host.modules)
+    runtime._keep_models_whole()
+    new = host.model("new", 1024)
+    host.data.set_sd_model(new)
+    assert host.read == [2048]
+    host.data.set_sd_model(host.models["xl"])
+    assert host.read == [2048]
+    host.data.set_sd_model(new)
+    assert host.read == [2048, 1024]
+
+
+def test_a1111_checkpoint_taken_back_from_memory_keeps_its_own_vae(monkeypatch):
+    # The WebUI believed the VAE of the checkpoint saved, and put a tab's own
+    # VAE over it for good.
+    host = _KeptModels(monkeypatch, ("main", 1), ("tab", 1))
+    runtime = _load_runtime(modules=host.modules)
+    runtime._keep_models_whole()
+    main, tab = host.models.values()
+    host.data.set_sd_model(tab, already_loaded=True)
+    assert host.vae.checkpoint_info is None
+    tab.base_vae, tab.loaded_vae_file = {"kept": 1}, "own.safetensors"
+    host.data.set_sd_model(tab, already_loaded=True)
+    assert host.vae.checkpoint_info is tab.sd_checkpoint_info
+    host.data.set_sd_model(None)
+    assert host.data.sd_model is None
+
+
+def test_the_models_of_forge_are_left_alone(monkeypatch):
+    host = _KeptModels(monkeypatch, ("xl", 2048), ("sd15", 768))
+    monkeypatch.setitem(sys.modules, "modules_forge.utils", ModuleType("utils"))
+    runtime = _load_runtime(modules=host.modules)
+    runtime._keep_models_whole()
+    assert host.data.set_sd_model == host.set_sd_model
+    assert host.read == []
+
+
+def test_the_name_of_the_file_has_the_main_model():
+    # AUTOMATIC1111's [model_name] is the model loaded: the tab's, after it.
+    loaded = ["main"]
+
+    class Generator:
+        replacements = {
+            "model_name": lambda _self: loaded[0], "vae_filename": lambda _self: "NoneType",
+            "seed": lambda self: self.p.seed,
+        }
+
+        def __init__(self, p):
+            self.p = p
+
+    def name(p, key="model_name"):
+        return Generator.replacements[key](Generator(p))
+
+    runtime = _load_runtime(
+        modules=SimpleNamespace(images=SimpleNamespace(FilenameGenerator=Generator))
+    )
+    p = SimpleNamespace(seed=5)
+    for _image in range(2):  # Batch size 2: the second one after the tab too
+        runtime._note_file_names(p)
+        loaded[0] = "tab"
+        assert (name(p), name(p, "vae_filename"), name(p, "seed")) == ("main", "NoneType", 5)
+    # A picture without passes, or saved by something else: as the WebUI does.
+    assert name(SimpleNamespace(seed=1)) == "tab"
+    assert name(None) == "tab"
+    p._ad_file_names, loaded[0] = None, "other"  # the next batch
+    runtime._note_file_names(p)
+    assert name(p) == "other"
+    assert _load_runtime(modules=SimpleNamespace())._note_file_names(p) is None
+
+
+def test_a_result_that_is_saved_again_keeps_the_name_of_its_model():
+    # The gallery's Save and Zip and the X/Y/Z grids give the finished result,
+    # not the generation: its files had the name of the tab's checkpoint.
+    class Generator:
+        replacements = {
+            "model_name": lambda _self: "tab", "vae_filename": lambda _self: "tab vae",
+        }
+
+        def __init__(self, p):
+            self.p = p
+
+    images = SimpleNamespace(
+        FilenameGenerator=Generator,
+        sanitize_filename_part=lambda text, replace_spaces: f"{text}|{replace_spaces}",
+    )
+    runtime = _load_runtime(modules=SimpleNamespace(images=images))
+    generation = type("Generation", (), {"sd_model": None, "sd_model_name": "main"})
+    runtime._note_file_names(generation())
+
+    def names(p):
+        return tuple(replacement(Generator(p)) for replacement in Generator.replacements.values())
+
+    saved = SimpleNamespace(sd_model_name="main", sd_vae_name="own.v2.safetensors")
+    assert names(saved) == ("main|False", "own")
+    saved.sd_vae_name = ".hidden.pt"
+    assert names(saved)[1] == "hidden"
+    saved.sd_vae_name = None
+    assert names(saved)[1] == "NoneType"
+    # One without those fields, or a generation (its hires fix has another
+    # checkpoint): as the WebUI does.
+    assert names(SimpleNamespace(sd_model_name=None)) == ("tab", "tab vae")
+    assert names(generation()) == ("tab", "tab vae")
+    assert names(None) == ("tab", "tab vae")
+    # "Run ADetailer on an image" with the tab's own Clip skip.
+    Generator.replacements["clip_skip"] = lambda _self: 2
+    runtime._own_file_names()
+    clip_skip = Generator.replacements["clip_skip"]
+    assert clip_skip(Generator(SimpleNamespace(_ad_standalone=True, clip_skip=1))) == 1
+    assert clip_skip(Generator(SimpleNamespace(_ad_standalone=True))) == 2
+    assert clip_skip(Generator(SimpleNamespace(clip_skip=1))) == 2
+
+
+def _run_files(  # noqa: PLR0913
+    monkeypatch, own, *, loaded="main", forge=None, vae_loaded=None, metadata=None,
+    vae_path=None, **settings,
+):
+    """_files_of_a_run() of a WebUI whose own model is "main"."""
+    def info(name):
+        return SimpleNamespace(
+            filename=f"/m/{name}.safetensors", name_for_extra=name, shorthash=None,
+            calculate_shorthash=lambda: f"#{name}",
+        )
+
+    models = SimpleNamespace(
+        select_checkpoint=lambda: info("main"), checkpoint_aliases={"tab": info("tab")},
+        model_data=SimpleNamespace(
+            sd_model=SimpleNamespace(sd_checkpoint_info=info(loaded), sd_model_hash=f"={loaded}")
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "modules.sd_models", models)
+    monkeypatch.setitem(sys.modules, "modules.sd_vae", SimpleNamespace(
+        vae_dict={"own.pt": "/v/own.pt"}, loaded_vae_file=vae_loaded,
+        resolve_vae=lambda file: SimpleNamespace(vae=file.replace("safetensors", "vae.pt")),
+        resolve_vae_from_user_metadata=lambda _file: SimpleNamespace(
+            vae=metadata, resolved=metadata is not None
+        ),
+        find_vae_near_checkpoint=lambda file: "/m/tab.vae.pt" if "tab" in file else None,
+    ))
+    monkeypatch.setitem(sys.modules, "modules.hashes", SimpleNamespace(
+        sha256=lambda file, kind: f"{kind}:{file}" + "0" * 9
+    ))
+    runtime = _load_runtime(
+        modules=SimpleNamespace(sd_models=models), _is_forge_modules=lambda: forge is not None,
+        opts=SimpleNamespace(forge_additional_modules=forge, **settings), Path=Path,
+        shared=SimpleNamespace(cmd_opts=SimpleNamespace(vae_path=vae_path)),
+    )
+    return (*runtime._files_of_a_run(own), models.model_data.sd_model)
+
+
+def test_a_run_on_an_image_names_the_model_and_vae_of_its_pass(monkeypatch):
+    # The preview had the model of the run before, and the folder of the result
+    # the VAE and the Clip skip that the WebUI had put back.
+    fields, extra, live = _run_files(monkeypatch, {}, vae_loaded="/v/web.pt")
+    assert fields == {
+        "sd_model": live, "sd_model_name": "main", "sd_model_hash": "=main",
+        "sd_vae_name": "web.pt", "sd_vae_hash": "vae:/v/web",
+    }
+    assert extra == {}
+    # Another one is still loaded: its FP8 is not that of the pass either.
+    fields, extra, _live = _run_files(monkeypatch, {}, loaded="tab", vae_loaded="/v/web.pt")
+    assert fields == {
+        "sd_model": None, "sd_model_name": "main", "sd_model_hash": "#main",
+        "sd_vae_name": "main.vae.pt", "sd_vae_hash": "vae:/m/mai",
+    }
+    assert set(extra) == {"FP8 weight", "Cache FP16 weight for LoRA"}
+    assert set(extra.values()) == {None}
+    own = {"sd_model_checkpoint": "tab", "sd_vae": "own.pt", "CLIP_stop_at_last_layers": 1}
+    fields, _extra, live = _run_files(monkeypatch, own, loaded="tab")
+    assert (fields["sd_model"], fields["sd_model_name"]) == (live, "tab")
+    assert (fields["sd_vae_name"], fields["clip_skip"]) == ("own.pt", 1)
+    # A file moved since: the WebUI does not look for a similar name.
+    fields, _extra, _live = _run_files(monkeypatch, {"sd_model_checkpoint": "old/tab"})
+    assert fields["sd_model_name"] == "main"
+    fields, _extra, _live = _run_files(monkeypatch, {"sd_vae": "None"}, vae_loaded="/v/web.pt")
+    assert (fields["sd_vae_name"], fields["sd_vae_hash"]) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("choice", "checkpoint", "given", "expected"),
+    [
+        # "Automatic" in the tab, and a file in the Settings (web.pt).
+        ("Automatic", "main", {}, None),
+        ("Automatic", "tab", {}, "tab.vae.pt"),
+        ("Automatic", "tab", {"metadata": "/v/meta.pt"}, "meta.pt"),
+        ("own.pt", "tab", {"metadata": "/v/meta.pt"}, "own.pt"),
+        # "Selected VAE overrides per-model preferences" off.
+        ("own.pt", "tab", {"sd_vae_overrides_per_model_preferences": False}, "tab.vae.pt"),
+        ("own.pt", "main", {"sd_vae_overrides_per_model_preferences": False}, "own.pt"),
+        ("own.pt", "tab", {"vae_path": "/v/forced.pt"}, "forced.pt"),
+    ],
+)
+def test_a_run_on_an_image_names_the_vae_that_the_webui_finds(
+    monkeypatch, choice, checkpoint, given, expected
+):
+    own = {"sd_vae": choice, "sd_model_checkpoint": checkpoint}
+    fields, _extra, _live = _run_files(monkeypatch, own, vae_loaded="/v/web.pt", **given)
+    assert fields["sd_vae_name"] == expected
+
+
+def test_a_run_on_an_image_names_the_files_of_its_pass_on_forge(monkeypatch):
+    fields, extra, _live = _run_files(monkeypatch, {}, forge=["/v/ae.sft"])
+    assert extra == {}
+    assert "sd_vae_name" not in fields
+    own = {"forge_additional_modules": ["/v/te.gguf"]}
+    _fields, extra, _live = _run_files(monkeypatch, own, forge=["/v/ae.sft", "/v/t5.sft"])
+    assert extra == {"Module 1": "te", "Module 2": None}
+
+
+@pytest.mark.parametrize("loaded", ["main", "tab"])
+def test_the_files_of_a_run_take_the_fields_of_its_pass(loaded):
+    model = SimpleNamespace(name=loaded)
+    fields = {"sd_model": model if loaded == "main" else None, "sd_model_name": "main", "clip_skip": 1}
+    script = _load_script(
+        methods={"_standalone_infotext_p"}, shared=SimpleNamespace(sd_model="another"),
+        _files_of_a_run=lambda own: (dict(fields), {"Module 1": own["x"]}),
+        _own_file_names=lambda: {},
+    ).AfterDetailerScript()
+    shell = _standalone_shell()
+    shell.sd_model = "the one of the run before"
+    shell._ad_pass_overrides = lambda: {"x": 5}
+    named = script._standalone_infotext_p(shell)
+    assert (named.sd_model_name, named.clip_skip) == ("main", 1)
+    assert named.extra_generation_params["Module 1"] == 5
+    assert "Module 1" not in shell.extra_generation_params
+    if loaded == "main":
+        assert named.sd_model is model
+    else:
+        assert named.sd_model.is_sd1 is False
+
+
+def test_a1111_checkpoint_loaded_before_the_first_generation_is_known(monkeypatch):
+    # Chosen in the menu before; the first tab then put other weights in it.
+    host = _KeptModels(monkeypatch, ("xl", 2048), ("sd15", 768))
+    runtime = _load_runtime(modules=host.modules)
+    host.data.sd_model = host.models["xl"]
+    host.hijack.embedding_db.expected_shape = 2048
+    runtime._keep_models_whole()
+    host.data.set_sd_model(host.models["sd15"])
+    assert host.read == [768]
+
+
+def test_a1111_checkpoint_whose_vae_did_not_load_is_not_kept_broken(monkeypatch):
+    # The next tab or picture that used it had no embeddings and no weights.
+    host = _KeptModels(monkeypatch, ("main", 1), ("tab", 1), ("third", 1))
+    runtime = _load_runtime(modules=host.modules)
+    main, tab, third = host.data.loaded_sd_models
+    host.data.sd_model = tab
+    runtime._forget_broken_model()
+    assert host.data.loaded_sd_models == [main, third]
+    assert host.data.sd_model is None
+    assert host.trash == [tab]
+
+
+def test_a1111_main_model_or_the_only_one_is_not_forgotten(monkeypatch):
+    host = _KeptModels(monkeypatch, ("main", 1), ("tab", 1))
+    runtime = _load_runtime(modules=host.modules)
+    main, tab = host.data.loaded_sd_models
+    runtime._forget_broken_model()
+    host.data.loaded_sd_models = [tab]
+    host.data.sd_model = tab
+    runtime._forget_broken_model()
+    assert host.data.sd_model is tab
+    # One the WebUI had already taken out of its list to read another into it.
+    host.data.loaded_sd_models = [main, main]
+    runtime._forget_broken_model()
+    assert host.data.sd_model is tab
+    assert host.trash == []
+
+
+def test_a1111_main_model_is_not_loaded_again_after_another_error(capsys):
+    host = _A1111Loads("sampling")
+    run, _pp, _before = host.detailer("tab")
+    assert run(extra_p={"comment": lambda _note: None}) is False
+    assert host.loads == ["tab"]
+    assert "going on with the next one" in capsys.readouterr().err
+
+
+def test_a1111_main_model_that_does_not_load_again_is_said(capsys):
+    host = _A1111Loads("broken", "main")
+    run, _pp, _before = host.detailer("broken")
+    assert run(extra_p={"comment": lambda _note: None}) is False
+    err = capsys.readouterr().err
+    assert "the main model could not be loaded again (ValueError:" in err
+    assert "choose another checkpoint in the WebUI" in err
+
+
+def test_a_main_model_that_does_not_load_again_is_said(capsys):
+    host = _ForgeLoads("broken", "main")
+    run, _pp, _before = host.detailer("broken")
+    comments = []
+
+    assert run(extra_p={"comment": comments.append}) is False
+    assert comments == []
+    assert "the main model could not be loaded again (ValueError:" in capsys.readouterr().err
+
+
 def test_the_stop_request_hooks_leave_the_pass_as_it_was():
     # p2 is used again for the next region: the hooks never pile up, and
     # another extension's own sample() on the pass comes back.
@@ -835,6 +1511,13 @@ def test_region_count_is_added_to_the_host_job_count(start, expected):
 # Final debugging pass: generation pipeline, prompts and docs.
 
 
+# What "Run ADetailer on an image" reads of a tab to name the saved result.
+_PLAIN_TAB = SimpleNamespace(
+    ad_use_steps=False, ad_use_cfg_scale=False, ad_use_sampler=False,
+    ad_denoising_strength=0.4,
+)
+
+
 def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     """Like _load_runtime, for any methods and module-level names.
 
@@ -848,6 +1531,17 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     # And the pictures another script gave to the stand-in result, once each.
     if {"postprocess", "postprocess_image"} & set(methods):
         functions = {*functions, "_pictures_not_in"}
+    # And what names the folders of the saved images.
+    if {"save_image", "run_detailer_on_image"} & set(methods):
+        methods = {*methods, "_pattern_folder"}
+    if "run_detailer_on_image" in methods:
+        import json
+
+        functions = {*functions, "_with_network_hashes"}
+        host_globals.setdefault("json", json)
+        host_globals.setdefault("_keep_models_whole", lambda: None)
+    if "infotext" in methods:
+        host_globals.setdefault("opts", SimpleNamespace())
     # And the Auto class-guard, which reads the per-class lines without comments.
     if "_apply_auto_class_guard" in methods:
         functions = {*functions, "_strip_host_comments"}
@@ -859,7 +1553,7 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     if "get_override_settings" in methods:
         functions = {*functions, "_own_checkpoint", "_hires_checkpoint", "_hires_modules"}
     if "get_i2i_p" in methods:
-        functions = {*functions, "_own_checkpoint"}
+        functions = {*functions, "_own_checkpoint", "_replace_settings_save"}
     # And the hooks for the gallery's hires button, which ask for the main model.
     if {"before_process", "postprocess_image"} & set(methods):
         functions = {
@@ -869,7 +1563,7 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         }
     # And the scripts of the pass, with Forge Neo's LoRA Control.
     if "script_filter" in methods:
-        functions = {*functions, "_is_lora_control"}
+        functions = {*functions, "_is_lora_control", "_is_pid"}
     # And those that read Settings > ADetailer "Max inpaint size".
     if {"fix_p2", "extra_params"} & set(methods):
         functions = {*functions, "_max_inpaint_side", "_cap_inpaint_size"}
@@ -894,6 +1588,24 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     # And the inline class blocks, whose empty weights are not text.
     if "_apply_inline_class_prompts" in methods:
         functions = {*functions, "_drop_empty_tokens"}
+    # And the blocks themselves, which take an emptied part of an AND along.
+    if "_resolve_inline_class_prompt" in functions:
+        functions = {*functions, "_drop_emptied_parts", "_drop_empty_tokens", "_unmatched"}
+        assigns = {*assigns, "_LORA_TAG_RE"}
+    # And the texts added at the end of a prompt.
+    if "_append_lora_triggers" in functions:
+        functions = {*functions, "_missing_triggers"}
+    if "_get_prompt" in methods or {
+        "_append_lora_triggers", "_drop_emptied_parts"
+    } & set(functions):
+        from adetailer import subject_guide
+
+        for name in ("append_to_prompt", "main_then_text", "keep_weight", "weight_last"):
+            host_globals.setdefault(name, getattr(subject_guide, name))
+    # And what reads the [SEP] parts, which can be inside a block.
+    if {"_get_prompt", "_apply_inline_class_prompts", "_record_xyz_prompt_sr"} & set(methods):
+        functions = {*functions, "_split_sep"}
+        assigns = {*assigns, "_INLINE_CLASS_RE"}
     # And the parameters line of the "1 megapixel" bbox size matching.
     if "extra_params" in methods:
         from adetailer.args import InpaintBBoxMatchMode
@@ -902,7 +1614,9 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         host_globals.setdefault("InpaintBBoxMatchMode", InpaintBBoxMatchMode)
     # And the pass, which says when [PROMPT=words] left a prompt empty.
     if "_postprocess_image_inner" in methods:
-        functions = {*functions, "_empty_prompt_note", "_strip_host_comments"}
+        functions = {
+            *functions, "_empty_prompt_note", "_sr_around_tokens", "_strip_host_comments",
+        }
         assigns = {*assigns, "_PROMPT_TOKEN_RE"}
         # And gives the tab's wildcards the main prompt's values.
         functions = {*functions, *(_MAIN_WILDCARD_FUNCTIONS - set(host_globals))}
@@ -919,7 +1633,8 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         assigns = {*assigns, "_LORA_NAME_RE", "_MODEL_OVERRIDES"}
         # And turns Forge Neo's "[Anima] Enable Reference" off for the pass.
         functions = {
-            *functions, "_anima_reference_off", "_anima_reference_restore",
+            *functions, "_anima_reference_off", "_option_off",
+            "_replace_settings_save", "_OptionOff",
             "_forge_other_model_pending",
         }
         # And gives the main generation its reference pictures back.
@@ -929,8 +1644,15 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         assigns = {*assigns, "_REFERENCE_STATE"}
         # And gives a whole picture back at its size.
         functions = {*functions, "_back_from_vae_size", "_back_to_overlay_size"}
+        functions = {*functions, "_soft_inpaints"}
         host_globals.setdefault("Image", Image)
+        host_globals.setdefault("opts", SimpleNamespace())  # the WebUI's settings
+        host_globals.setdefault("_note_job_vae", lambda: None)
         host_globals.setdefault("is_img2img_inpaint", lambda _p: False)
+        # And lowers a mask blur that would hide a small region.
+        from adetailer.mask import visible_mask_blur
+
+        host_globals.setdefault("visible_mask_blur", visible_mask_blur)
     # And an X/Y/Z Prompt S/R cell, which asks what a blank part pastes back as.
     if "_record_xyz_prompt_sr" in methods:
         host_globals.setdefault("copy", copy)
@@ -959,6 +1681,7 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
         assigns = {*assigns, "_XYZ_MODEL_LIST"}
     # And the standalone run, which can read the prompts saved in the picture.
     if "run_detailer_on_image" in methods:
+        methods = {*methods, "get_steps", "get_cfg_scale", "get_sampler", "get_scheduler"}
         functions = {
             *functions, "_prompts_saved_in_image", "_with_prompts_saved_in_image",
             "_family_status_note", "_strip_host_comments", "_lora_status_note",
@@ -997,6 +1720,14 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     # when the WebUI's reader fails.
     if "_prompts_saved_in_image" in functions:
         functions = {*functions, "_exif_comment_saved_in_image"}
+    # And the VAE that an X/Y/Z axis of Forge Neo puts into the main model.
+    if {"process", "postprocess_image"} & set(methods):
+        functions = {
+            *functions, "_job_vae_file", "_note_job_vae", "_job_vae_again",
+            "_main_model_for_job_vae", "_forge_other_model_pending",
+            "_main_model_for_next_batch",
+        }
+        assigns = {*assigns, "_JOB_VAE"}
     # And the hook that gives Soft Inpainting back the main image's overlay.
     if "postprocess_image" in methods:
         functions = {*functions, "_save_soft_inpaint_state", "_restore_soft_inpaint_state"}
@@ -1004,7 +1735,7 @@ def _load_script(methods=(), functions=(), assigns=(), **host_globals):
     tree = ast.parse(_SCRIPT_PATH.read_text(encoding="utf-8"))
     selected = ast.parse("from __future__ import annotations").body
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in functions:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in functions:
             selected.append(node)
         elif isinstance(node, ast.Assign) and any(
             getattr(target, "id", "") in assigns for target in node.targets
@@ -1150,6 +1881,16 @@ def test_a_detector_that_found_nothing_still_says_nothing_detected(
     assert "nothing detected on image 1 with 2 settings" in said.out
     assert said.err == ""
     assert not getattr(script, "_ad_detector_note", "")
+
+
+def test_standalone_run_keeps_the_models_whole_before_any_generation(tmp_path):
+    # Used first after the start, it left the VAE of a tab in the main model.
+    script, args = _detector_note_runtime(tmp_path, SimpleNamespace(preview=None, note=""))
+    calls = []
+    names = type(script).run_detailer_on_image.__globals__
+    names["_keep_models_whole"] = lambda: calls.append(1)
+    script.run_detailer_on_image(Image.new("RGB", (64, 64)), args, save=False)
+    assert calls == [1]
 
 
 def test_standalone_run_says_why_its_detector_could_not_be_used(tmp_path, capsys):
@@ -1308,6 +2049,53 @@ def test_region_after_a_nan_error_gets_its_own_dynamic_denoise():
     assert seen == [(0.3241, 512, 512), (0.3241, 512, 512)]
 
 
+@pytest.mark.parametrize("only_masked", [True, False])
+def test_a_wide_mask_blur_does_not_hide_a_small_region_from_the_host(
+    tmp_path, capsys, only_masked
+):
+    # The host blurs the mask itself. A small one turned all black, and with
+    # "Inpaint only masked" the host then redrew the whole picture, squeezed
+    # to the inpaint size; without it, or with one left faint, nothing.
+    run, image = _nan_standalone(tmp_path)
+    script = _script_of(run)
+    inner = script._postprocess_image_inner.__func__.__globals__
+    boxes = [(100, 100, 124, 124), None, (0, 0, 400, 400)]
+    masks = [Image.new("L", (512, 512), 0) for _ in boxes]
+    for mask, box in zip(masks, boxes):
+        if box:
+            mask.paste(255, box)
+    image = Image.new("RGB", (512, 512), "white")
+    seen = []
+
+    def process_images(p2):
+        seen.append((p2.image_mask.getbbox(), p2.mask_blur))
+        return SimpleNamespace(images=[image])
+
+    inner["process_images"] = process_images
+    inner["ultralytics_predict"] = lambda *_args, **_kwargs: SimpleNamespace(preview=image)
+    script.pred_preprocessing = lambda *_args: masks
+    script.get_i2i_p = lambda _p, args, im: SimpleNamespace(
+        init_images=[im], prompt="face", negative_prompt="", close=lambda: None,
+        denoising_strength=0.4, width=512, height=512, mask_blur=args.ad_mask_blur,
+        inpaint_full_res=args.ad_inpaint_only_masked,
+    )
+    from adetailer.args import ADetailerArgs
+
+    args = ADetailerArgs(
+        ad_model="faces.pt", ad_mask_blur=256, ad_inpaint_only_masked=only_masked
+    )
+    script.run_detailer_on_image(image, args, save=False)
+
+    out = capsys.readouterr().out
+    (small, blur), (large, wide) = seen
+    assert (small, large) == (boxes[0], boxes[2])
+    assert 0 < blur < 24
+    # The next region starts from the blur of the tab again.
+    assert blur < wide <= 256
+    assert f"region 1: mask blur 256 hides a region this small, {blur} used" in out
+    assert "region 2 not inpainted: its mask is empty" in out
+
+
 def test_skip_img2img_keeps_the_users_sampler_and_infotext():
     from adetailer.args import ADetailerArgs, SkipImg2ImgOrig
 
@@ -1458,9 +2246,12 @@ def test_skip_img2img_gives_the_result_the_users_size_steps_and_sampler():
         result = _host_result(p, [object()])
         script.postprocess(p, result)
         assert values(result) == (1024, 768, 30, "DPM++ 2M")
-        assert (values(p) == throwaway) is skip
+        # p too: SD upscale in the Batch tab cut the next file in 128x128 tiles.
+        assert values(p) == (1024, 768, 30, "DPM++ 2M")
         if not skip:
             continue
+        script.set_skip_img2img(p, True, True, {})
+        assert values(p) == throwaway
         # The stand-in result of postprocess_image() has no pictures.
         empty = _host_result(p, [])
         script.postprocess(p, empty)
@@ -1471,7 +2262,95 @@ def test_skip_img2img_gives_the_result_the_users_size_steps_and_sampler():
         result = _host_result(p, [object()])
         script.postprocess(p, result)
         assert values(result) == (640, 960, 30, "DPM++ 2M")
-        assert values(p) == throwaway
+        assert values(p) == (640, 960, 30, "DPM++ 2M")
+
+
+def test_skip_img2img_names_the_file_with_the_users_steps_and_sampler():
+    # "123-Euler-1": the WebUI saves the image while p has the throwaway values.
+    from adetailer.args import SkipImg2ImgOrig
+
+    script = _load_script(
+        methods={
+            "set_skip_img2img", "before_process_batch",
+            "postprocess_image_after_composite",
+        },
+        is_img2img_inpaint=lambda _p: False, SkipImg2ImgOrig=SkipImg2ImgOrig,
+        start_resolved_prompts=lambda _p: None,
+        restore_network_hashes=lambda *_args: None,
+        _drop_distilled_cfg=lambda *_args: None,
+        _distilled_cfg_uses=lambda _model: False, _pass_model=lambda: None,
+        _encode_waiting_photo=lambda _p: None,
+    ).AfterDetailerScript()
+    p = SimpleNamespace(
+        init_images=[object()], width=1024, height=768, steps=30,
+        sampler_name="DPM++ 2M", extra_generation_params={},
+    )
+    script.set_skip_img2img(p, True, True, {})
+    for batch in range(2):
+        script.before_process_batch(p, batch_number=batch)
+        assert (p.steps, p.sampler_name, p.width) == (1, "Euler", 128)
+        script.postprocess_image_after_composite(p, SimpleNamespace())
+        assert (p.steps, p.sampler_name, p.width) == (30, "DPM++ 2M", 128)
+
+
+def test_skip_img2img_leaves_restore_faces_out_of_the_throwaway_pass():
+    from adetailer.args import SkipImg2ImgOrig
+
+    script = _load_script(
+        methods={"set_skip_img2img", "postprocess"},
+        is_img2img_inpaint=lambda _p: False, SkipImg2ImgOrig=SkipImg2ImgOrig,
+    ).AfterDetailerScript()
+    p = SimpleNamespace(
+        init_images=[object()], width=1024, height=768, steps=30,
+        sampler_name="DPM++ 2M", extra_generation_params={}, restore_faces=True,
+    )
+    for _file in range(2):
+        script.set_skip_img2img(p, True, True, {})
+        assert p.restore_faces is False
+        script.postprocess(p, SimpleNamespace(images=[]))
+        assert p.restore_faces is True
+
+
+@pytest.mark.parametrize("resize_mode", [0, 1, 3, 4])
+@pytest.mark.parametrize("size", [(832, 1216), (2048, 448)])
+def test_skip_img2img_keeps_the_users_size_in_every_loop(resize_mode, size):
+    # Forge Neo's "Preserve Aspect Ratio" (4) makes init() change the size of
+    # the throwaway pass to multiples of 64 and write it on p: the next loop of
+    # Loopback, or the next tiles of SD Upscale, took 64x128 for a new size of
+    # the user's. A side of a very long picture became 0, an error.
+    from adetailer.args import SkipImg2ImgOrig
+
+    script = _load_script(
+        methods={"set_skip_img2img", "get_width_height", "postprocess"},
+        is_img2img_inpaint=lambda _p: False, SkipImg2ImgOrig=SkipImg2ImgOrig,
+    ).AfterDetailerScript()
+    p = SimpleNamespace(
+        init_images=[Image.new("RGB", size)], width=size[0], height=size[1],
+        steps=30, sampler_name="DPM++ 2M", extra_generation_params={},
+        resize_mode=resize_mode,
+    )
+    args = SimpleNamespace(ad_use_inpaint_width_height=False)
+
+    for _loop in range(3):
+        script.set_skip_img2img(p, True, True, {})
+        if p.resize_mode == 4:  # Forge Neo's init(), resize_image() and sRound()
+            ratio = min(p.width / size[0], p.height / size[1])
+            p.width, p.height = (round(side * ratio / 64) * 64 for side in size)
+        assert min(p.width, p.height) > 0
+        assert script.get_width_height(p, args) == size
+        assert p.extra_generation_params["Size"] == f"{size[0]}x{size[1]}"
+
+    # The Batch tab runs p again for each file, and resizes the file itself in
+    # the modes that are not 4: the job puts the user's mode back at its end.
+    script.postprocess(p, SimpleNamespace(images=[]))
+    assert p.resize_mode == resize_mode
+    script.set_skip_img2img(p, True, True, {})
+    # The other modes, and a job without Skip img2img, keep theirs.
+    # In 3 ("latent upscale") init() encoded the picture at its full size.
+    assert p.resize_mode == (0 if resize_mode in (3, 4) else resize_mode)
+    plain = SimpleNamespace(init_images=p.init_images, resize_mode=resize_mode)
+    script.set_skip_img2img(plain, True, False, {})
+    assert plain.resize_mode == resize_mode
 
 
 def _skip_img2img_paste_key():
@@ -2655,6 +3534,12 @@ _REGION_PARAMETERS = (
 _REGION_PARAMETERS_LINE = _REGION_PARAMETERS.split("\n")[-1]
 
 
+def _pass_args():
+    from adetailer.args import ADetailerArgs
+
+    return ADetailerArgs()
+
+
 def _region_pass_runtime(tmp_path, *, on, saved=None, reader=_webui_info_reader):
     """_prompt_runtime whose inner pass returns, like the WebUI's, a new
     picture with the region pass's parameters; `saved` collects the
@@ -2695,7 +3580,7 @@ def test_image_prompt_option_gives_the_result_the_pictures_own_prompts(tmp_path,
     script, shells = _region_pass_runtime(tmp_path, on=True, saved=saved)
 
     result, status = script.run_detailer_on_image(
-        _picture_with_parameters("png"), SimpleNamespace(), save=save
+        _picture_with_parameters("png"), _pass_args(), save=save
     )
 
     assert status.startswith("✅ ADetailer pass complete.")
@@ -2750,7 +3635,7 @@ def test_image_prompt_option_takes_the_comments_out_of_the_pass_only(
     _globals["opts"].data.update(data)
 
     result, status = script.run_detailer_on_image(
-        _picture_with_parameters("png", _SAVED_WITH_COMMENTS), SimpleNamespace(),
+        _picture_with_parameters("png", _SAVED_WITH_COMMENTS), _pass_args(),
         save=save,
     )
 
@@ -2778,11 +3663,36 @@ def test_image_prompt_option_off_or_unread_keeps_the_results_parameters(
     script, _shells = _region_pass_runtime(tmp_path, on=on, saved=saved)
 
     result, _status = script.run_detailer_on_image(
-        _picture_with_parameters(kind), SimpleNamespace(), save=True
+        _picture_with_parameters(kind), _PLAIN_TAB, save=True
     )
 
     assert result.info["parameters"] == _REGION_PARAMETERS
     assert saved[0]["info"] == _REGION_PARAMETERS
+
+
+@pytest.mark.parametrize(
+    ("on", "prompt"), [(True, "a woman, smile"), (False, "")]
+)
+def test_the_saved_result_gives_the_webui_the_prompt_of_its_sub_folder(
+    tmp_path, on, prompt
+):
+    # Settings > Saving to a directory with [prompt] in the pattern: without a
+    # prompt every result went to a sub-folder called "[prompt]".
+    saved = []
+    script, _shells = _region_pass_runtime(tmp_path, on=on, saved=saved)
+
+    script.run_detailer_on_image(
+        _picture_with_parameters(
+            "png",
+            "a woman, smile\n" + _REGION_PARAMETERS_LINE,
+        ),
+        _PLAIN_TAB, save=True,
+    )
+
+    (kwargs,) = saved
+    assert kwargs["prompt"] == prompt
+    # Without a seed, as before: with one the file name would change too.
+    assert "seed" not in kwargs
 
 
 def _unreadable(_image):
@@ -2808,7 +3718,7 @@ def test_image_prompt_option_gives_a_result_without_a_read_prompt_an_empty_one(
     )
 
     result, status = script.run_detailer_on_image(
-        _picture_with_parameters("plain"), SimpleNamespace(), save=save
+        _picture_with_parameters("plain"), _pass_args(), save=save
     )
 
     assert status.startswith("✅ ADetailer pass complete.")
@@ -3518,6 +4428,7 @@ def _class_prompt_script(opts_data=None, **host):
     runtime = _load_script(
         methods={
             "pred_preprocessing", "_reindex_pred", "sort_bboxes", "inpaint_mask_filter",
+            "get_painted_area",
             "_apply_auto_class_guard", "_apply_inline_class_prompts",
         },
         functions={
@@ -3715,6 +4626,56 @@ def test_merge_takes_only_the_detections_in_the_painted_area(
     )
 
 
+@pytest.mark.parametrize(
+    ("painted", "mode", "k", "regions", "classes"),
+    [
+        # The place went to a bigger face outside the painted area, which was
+        # then dropped: nothing was inpainted.
+        ((160, 20, 200, 60), "None", 1, [_FACE_BOXES[1]], ["face"]),
+        ((160, 20, 200, 60), "Merge", 1, [_FACE_BOXES[1]], ["face"]),
+        ((310, 310, 320, 320), "None", 1, [_HAND_BOX], ["hand"]),
+        # Still the k best of the painted ones.
+        ((0, 0, 512, 512), "None", 2, [_FACE_BOXES[0], _FACE_BOXES[1]], ["face"] * 2),
+        ((0, 0, 512, 200), "None", 1, [_FACE_BOXES[0]], ["face"]),
+        # The dilation counts: painted next to the box.
+        ((252, 20, 258, 60), "None", 1, [_FACE_BOXES[1]], ["face"]),
+        ((450, 450, 500, 500), "None", 1, [], []),
+        # The background is what no kept detection covers, painted or not.
+        ((160, 20, 200, 60), "Merge and Invert", 1, [(0, 0, 512, 512)], ["face"]),
+    ],
+)
+def test_top_k_counts_only_the_detections_in_the_painted_area(
+    painted, mode, k, regions, classes
+):
+    from aaaaaa.p_method import is_img2img_inpaint, is_inpaint_only_masked
+    from adetailer.args import ADetailerArgs
+
+    script = _class_prompt_script(
+        is_img2img_inpaint=is_img2img_inpaint,
+        is_inpaint_only_masked=is_inpaint_only_masked,
+    )
+    drawn = Image.new("L", (512, 512), 0)
+    drawn.paste(255, painted)
+    script.get_image_mask = lambda p: p.image_mask
+    p = SimpleNamespace(image_mask=drawn, inpaint_full_res=False)
+    pred = _detections(["face", "face", "hand"])
+    args = ADetailerArgs(
+        ad_model="faces.pt", ad_mask_merge_invert=mode, ad_mask_k=k,
+        ad_dilate_erode=8,
+    )
+
+    masks = script.pred_preprocessing(p, pred, args)
+
+    def grown(box):
+        return (box[0] - 3, box[1] - 3, box[2] + 4, box[3] + 4)
+
+    assert [mask.getbbox() for mask in masks] == [
+        box if mode == "Merge and Invert" else grown(box) for box in regions
+    ]
+    assert pred.class_names == classes
+    assert len(pred.bboxes) == len(pred.confidences) == len(masks)
+
+
 @pytest.mark.parametrize("scale", [0.5, 1, 2])
 @pytest.mark.parametrize("mode", ["None", "Merge"])
 def test_whole_picture_inpaint_redraws_only_the_painted_detection(mode, scale):
@@ -3826,6 +4787,39 @@ def test_the_top_k_and_the_order_of_the_tab_choose_the_regions(by, k, order, kep
 
     assert [m.getbbox() for m in masks] == [found[name][0] for name in kept]
     assert pred.confidences == [found[name][1] for name in kept]
+
+
+@pytest.mark.parametrize(
+    ("mode", "k", "regions"),
+    [("None", 0, [_HAND_BOX]), ("None", 1, [_HAND_BOX]), ("Merge", 0, [_HAND_BOX]),
+     ("Merge and Invert", 1, [(0, 0, 512, 512)])],
+)
+def test_only_masked_inpaint_leaves_out_the_faces_of_the_margin(mode, k, regions):
+    # The part cut out by the WebUI holds a margin around the painted area: a
+    # bigger face there took the place of the painted one, and the WebUI then
+    # covered it with the original picture.
+    from aaaaaa.p_method import is_img2img_inpaint, is_inpaint_only_masked
+    from adetailer.args import ADetailerArgs
+
+    script = _class_prompt_script(
+        is_img2img_inpaint=is_img2img_inpaint,
+        is_inpaint_only_masked=is_inpaint_only_masked,
+    )
+    script.get_image_mask = lambda p: p.image_mask
+    # The cut is half the size of the picture the detections come from.
+    drawn = Image.new("L", (2000, 1000), 0)
+    drawn.paste(255, tuple(o + v // 2 for o, v in zip((700, 300) * 2, (320, 320, 360, 360))))
+    p = SimpleNamespace(
+        image_mask=drawn, inpaint_full_res=True, paste_to=(700, 300, 256, 256)
+    )
+    pred = _detections(["face", "face", "hand"])
+    args = ADetailerArgs(
+        ad_model="faces.pt", ad_mask_merge_invert=mode, ad_mask_k=k, ad_dilate_erode=0
+    )
+
+    masks = script.pred_preprocessing(p, pred, args)
+
+    assert [m.getbbox() for m in masks] == regions
 
 
 def test_merge_looks_at_the_painted_area_after_the_offset():
@@ -4137,7 +5131,7 @@ def test_saved_tab_line_only_when_the_tab_was_written(
     assert ("saved tab 1 (txt2img)" in capsys.readouterr().out) is remember
 
 
-def _start_up_class_filter(monkeypatch, saved):
+def _start_up_class_filter(monkeypatch, saved, n=0):
     # Runs one_ui_group's own start-up code for the detector and its class
     # filter (the fallback for a detector that is gone, the class widgets'
     # starting values and the "tab N restored" / "fell back" line) on a
@@ -4173,6 +5167,7 @@ def _start_up_class_filter(monkeypatch, saved):
     body = [
         tree.body[0],  # from __future__ import annotations
         *(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_sv"),
+        tree.body[index(tree.body, "_CLASS_FILTER_DEFAULTS")],
         group.body[index(group.body, "saved")],
         group.body[index(group.body, "sv")],
         *group.body[start : start + 2],  # a detector that is gone falls back
@@ -4188,8 +5183,11 @@ def _start_up_class_filter(monkeypatch, saved):
     namespace = {
         "partial": partial,
         "saved_tab_state": saved,
-        "n": 0,
-        "model_choices": ["animals.pt", "custom-world.pt", "yoloe-11s-seg.pt", "None"],
+        "n": n,
+        "model_choices": [
+            *(["None"] if n else []), "animals.pt", "custom-world.pt",
+            "yoloe-11s-seg.pt", *([] if n else ["None"]),
+        ],
         "webui_info": SimpleNamespace(model_mapping={"animals.pt": "animals.pt"}),
         "MEDIAPIPE_FACE_FEATURES_MODEL": "mediapipe_face_features",
         "get_model_class_names": lambda path: {"animals.pt": ["cat", "dog"]}.get(path, []),
@@ -4280,6 +5278,30 @@ def test_start_up_line_names_the_class_filter_each_tab_restored(monkeypatch, sav
         assert line.endswith(f"={(shown['classes'] if world else shown['selection'])!a}")
         if shown["not"]:
             assert ",".join(shown["selection"]) == shown["excluded"]
+
+
+@pytest.mark.parametrize("exclude", [False, True])
+def test_a_detector_that_is_gone_takes_its_class_filter_with_it(monkeypatch, exclude):
+    # The first detector came up with the classes of the missing one: the panel
+    # said eyes and hands only, and Generate, whose detector has neither,
+    # detailed everything.
+    saved = {
+        "ad_model": "gone.pt", "ad_model_classes": "" if exclude else "eyes,hand",
+        "ad_model_classes_exclude": exclude,
+        "ad_model_classes_excluded": "eyes,hand" if exclude else "",
+    }
+
+    _output, shown = _start_up_class_filter(monkeypatch, saved)
+    assert shown == {"classes": "", "selection": [], "not": False, "excluded": ""}
+
+    # A later tab falls back to "None", which detects nothing: its filter waits
+    # for the detector picked next, which keeps the classes it has.
+    _output, shown = _start_up_class_filter(monkeypatch, saved, n=1)
+    assert shown["excluded" if exclude else "classes"] == "eyes,hand"
+    assert shown["not"] is exclude
+    # class-sync.js copies the menu to that field as the page loads: an empty
+    # one cleared the filter there.
+    assert shown["selection"] == ["eyes", "hand"]
 
 
 def test_class_skip_block_does_not_skip_the_inverted_background():
@@ -4466,9 +5488,17 @@ def _paste_callback(
     # folders again: by default they hold the same detectors.
     host.setdefault("get_models", _detector_folders(list((model_mapping or {}).items()))[0])
     host.setdefault("adetailer_dir", Path("."))
+    # What the panel's dropdowns offer: by default not known, so not checked.
+    host.setdefault("_panel_choices", dict)
+    host.setdefault("get_cn_models", lambda fresh=False: [])
+    host.setdefault("on_cn_model_update", lambda *_args, **_kwargs: {"visible": False})
+    host.setdefault("_tabs_in_panel", lambda: 4)
     return _load_script(
         **host,
-        functions={"_clear_missing_class_prompts", "_scheduler_endings"},
+        functions={
+            "_clear_missing_class_prompts", "_scheduler_endings", "_paste_known_choices",
+            "_model_file",
+        },
         assigns={
             "_INFOTEXT_MODEL_KEY",
             "_INFOTEXT_PASTE_DEFAULTS",
@@ -4609,6 +5639,66 @@ def test_pasting_keeps_values_that_only_apply_with_their_toggle():
     assert not any(k.endswith(" 3rd") for k in params)
 
 
+@pytest.mark.parametrize("suffix", ["", " 2nd"])
+@pytest.mark.parametrize(
+    ("extra", "skipped", "top_k", "method"),
+    [
+        ({}, [], "1", "Area"),
+        # Written by a newer version too: that one stays.
+        ({"ADetailer mask only top k": "3",
+          "ADetailer method to decide top k masks": "Confidence"}, [], "3", "Confidence"),
+        # "Disregard fields from pasted infotext".
+        ({}, ["ADetailer mask only top k"], None, None),
+        ({}, ["ADetailer method to decide top k masks"], "1", None),
+    ],
+)
+def test_pasting_an_image_of_the_original_extension_keeps_its_top_k(
+    suffix, extra, skipped, top_k, method
+):
+    # From v23.8.0 to v24.9.0 the original wrote the setting under another
+    # name: pasted, the tab went to 0 and every face was redrawn.
+    params = {
+        "ADetailer model" + suffix: "face_yolov8n.pt",
+        "ADetailer mask only top k largest" + suffix: "1",
+        **{name + suffix: value for name, value in extra.items()},
+    }
+
+    _paste_callback([name + suffix for name in skipped])._clear_missing_class_prompts(
+        "", params
+    )
+
+    assert params.get("ADetailer mask only top k" + suffix) == top_k
+    assert params.get("ADetailer method to decide top k masks" + suffix) == method
+
+
+@pytest.mark.parametrize("first", ["face_yolov8n.pt", None])
+def test_pasting_an_image_with_more_tabs_than_the_panel_says_which_are_left_out(
+    first, capsys
+):
+    # They were dropped without a word, and ADetailer went on for them alone.
+    params = {
+        **({"ADetailer model": first} if first else {}),
+        "ADetailer model 3rd": "hand_yolov8n.pt", "ADetailer prompt 3rd": "five fingers",
+    }
+    _paste_callback(_tabs_in_panel=lambda: 2)._clear_missing_class_prompts("", params)
+    out = capsys.readouterr().out
+    assert "the pasted 3rd tab is left out" in out
+    assert 'the ADetailer panel has 2 ("Max tabs" in Settings > ADetailer' in out
+    assert out.count("[-]") == 1
+    assert params.get("ADetailer enable") == ("True" if first else None)
+
+
+def test_the_tabs_of_the_panel_count_until_the_next_reload_ui():
+    # "Max tabs" saved without Reload UI: a tab on the page was half pasted.
+    opts = SimpleNamespace(data={"ad_max_models": 2})
+    runtime = _load_script(
+        functions={"_max_tabs", "_tabs_in_panel"}, assigns={"_TABS_BUILT"}, opts=opts,
+    )
+    assert runtime._tabs_in_panel() == 2
+    runtime._TABS_BUILT[:] = [4]
+    assert (runtime._tabs_in_panel(), runtime._max_tabs()) == (4, 2)
+
+
 def test_pasting_parameters_without_a_detector_adds_nothing():
     params = {"Steps": "20", "ADetailer version": "test"}
 
@@ -4632,7 +5722,10 @@ def test_paste_defaults_cover_every_key_the_infotext_leaves_out():
     attrs = {name: attr for attr, name in ALL_ARGS}
     args = ADetailerArgs()
     for name, value in defaults.items():
-        assert str(getattr(args, attrs[name])) == value, name
+        # The panel's "Use same ..." stands for no model of its own.
+        same = {"None": f"Use same {name.removeprefix('ADetailer ')}"}
+        own = str(getattr(args, attrs[name]))
+        assert value in (own, same.get(own)), name
 
     # Used only while their toggle (itself filled) is on.
     dependent = {
@@ -4896,6 +5989,196 @@ def test_pasting_leaves_other_sampler_names_alone(pasted, skipped, schedulers, e
 
     assert (params["ADetailer sampler"], params.get("ADetailer scheduler")) == expected
     assert params["ADetailer enable"] == "True"
+
+
+def _paste_with_choices(skipped=(), **host):
+    ui_path = _SCRIPT_PATH.parents[1] / "aaaaaa" / "ui.py"
+    nodes = [
+        node for node in ast.parse(ui_path.read_text(encoding="utf-8")).body
+        if getattr(node, "name", "") in ("_without_hash", "_same_model")
+    ]
+    ui = {}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(ui_path), "exec"), ui)
+    host = {
+        "_panel_choices": lambda: {
+            "checkpoint": [
+                "base [aaaaaaaaaa]", "detail", "twice", "twice [bbbbbbbbbb]",
+                "SDXL/moved.safetensors [1234567890]", "A\\copy", "B/copy.ckpt",
+            ],
+            "VAE": ["Automatic", "None", "sharp.vae.pt"],
+            "text encoder": ["clip_l.safetensors"],
+            "scheduler": ["Automatic", "Karras", "SGM Uniform"],
+        },
+        "get_cn_models": lambda fresh: ["control_v11p_sd15_openpose", "tile [cccccccc]"],
+        **host,
+    }
+    return _paste_callback(skipped, _NAMED_SCHEDULERS, _same_model=ui["_same_model"], **host)
+
+
+_OVERRIDES = {
+    "checkpoint": "ADetailer use separate checkpoint",
+    "VAE": "ADetailer use separate VAE",
+    "text encoder": "ADetailer use separate text encoder",
+    "scheduler": "ADetailer use separate sampler",
+    "ControlNet model": None,
+}
+
+
+@pytest.mark.parametrize("sfx", ["", " 2nd"])
+@pytest.mark.parametrize(
+    ("name", "pasted", "expected"),
+    [
+        # Listed without its hash on Forge, or with it since it was loaded.
+        ("ControlNet model", "control_v11p_sd15_openpose [cab727d4]",
+         "control_v11p_sd15_openpose"),
+        ("ControlNet model", "tile", "tile [cccccccc]"),
+        ("checkpoint", "base", "base [aaaaaaaaaa]"),
+        ("checkpoint", "detail [dddddddddd]", "detail"),
+        # In another folder here, or the short name.
+        ("checkpoint", "moved.safetensors [1234567890]", "SDXL/moved.safetensors [1234567890]"),
+        ("checkpoint", "moved", "SDXL/moved.safetensors [1234567890]"),
+        ("checkpoint", "old\\base.safetensors", "base [aaaaaaaaaa]"),
+        ("checkpoint", "copy", "copy"),
+        ("checkpoint", "moved [0000000000]", None),
+        # Not here: the dropdown's first choice, as Load.
+        ("checkpoint", "base [eeeeeeeeee]", None),
+        ("checkpoint", "gone.safetensors [1234567890]", None),
+        ("VAE", "gone.vae.pt", None),
+        ("text encoder", "gone_te", None),
+        ("scheduler", "Beta 57", None),
+        ("ControlNet model", "control_openpose_gone [cab727d4]", None),
+        # A name the WebUI runs, from the API: its label in the menu.
+        ("scheduler", "sgm_uniform", "SGM Uniform"),
+        # Left as they are.
+        ("checkpoint", "detail", "detail"),
+        ("checkpoint", "twice [ffffffffff]", "twice"),
+        ("checkpoint", "Use same checkpoint", "Use same checkpoint"),
+        ("VAE", "None", "None"),
+        ("text encoder", "None (use detailer checkpoint's own)",
+         "None (use detailer checkpoint's own)"),
+        ("ControlNet model", "Passthrough", "Passthrough"),
+    ],
+)
+def test_pasting_finds_or_names_what_this_webui_does_not_have(
+    capsys, sfx, name, pasted, expected
+):
+    # The name stayed in the tab, though the menu looked empty: the pass ran
+    # without it (ControlNet with an error in the console), and the new
+    # picture's parameters named it again.
+    key = f"ADetailer {name}{sfx}"
+    params = {"ADetailer model" + sfx: "face_yolov8n.pt", key: pasted}
+    toggle = _OVERRIDES[name]
+    if toggle:
+        params[toggle + sfx] = "True"
+    if toggle == "ADetailer use separate sampler":
+        params["ADetailer sampler" + sfx] = "Euler"
+    if name == "ControlNet model":
+        params["ADetailer ControlNet module" + sfx] = "openpose_full"
+
+    _paste_with_choices()._clear_missing_class_prompts("", params)
+
+    first = "None" if name == "ControlNet model" else f"Use same {name}"
+    assert params[key] == (expected or first)
+    if name == "ControlNet model":
+        assert params["ADetailer ControlNet module" + sfx] == (
+            "openpose_full" if expected else "None"
+        )
+    assert params["ADetailer enable"] == "True"
+    out = capsys.readouterr().out
+    assert out == ("" if expected else (
+        f"[-] ADetailer: the {name} {pasted!r} of the pasted {sfx.strip() or '1st'} tab "
+        f"is not in this WebUI: that tab uses {first!r} instead.\n"
+    ))
+
+
+@pytest.mark.parametrize(
+    ("module", "skipped", "expected", "told"),
+    [
+        ("dw_openpose_xl", [], "openpose_full", True),
+        ("openpose_hand", [], "openpose_hand", False),
+        # AUTOMATIC1111 has no "None": the model's own one, as when generating.
+        (None, [], "openpose_full", False),
+        ("dw_openpose_xl", ["ADetailer ControlNet module"], "dw_openpose_xl", False),
+    ],
+)
+def test_pasting_a_controlnet_module_this_webui_does_not_have(
+    capsys, module, skipped, expected, told
+):
+    # With the model the tab already had, no .change corrected it: an empty
+    # menu, and Forge ran the pass without ControlNet.
+    choices = ["openpose_full", "openpose_hand"]
+    seen = []
+
+    def update(_model, current, keep_none=False):
+        seen.append(keep_none)
+        value = current if current in choices else choices[0]
+        return {"visible": True, "value": value}
+
+    params = {
+        "ADetailer model": "face_yolov8n.pt",
+        "ADetailer ControlNet model": "control_openpose",
+    }
+    if module:
+        params["ADetailer ControlNet module"] = module
+    _paste_callback(
+        skipped=skipped, get_cn_models=lambda fresh=False: ["control_openpose"],
+        on_cn_model_update=update,
+    )._clear_missing_class_prompts("", params)
+
+    assert params["ADetailer ControlNet module"] == expected
+    assert all(seen)
+    out = capsys.readouterr().out
+    assert out == (
+        "[-] ADetailer: the ControlNet module 'dw_openpose_xl' of the pasted 1st tab "
+        "is not in this WebUI: that tab uses 'openpose_full' instead.\n" if told else ""
+    )
+
+
+@pytest.mark.parametrize("name", ["checkpoint", "VAE", "text encoder"])
+def test_pasting_a_separate_model_without_a_name_does_not_keep_the_tabs(name):
+    # From a menu left empty, or an API request with the toggle alone: the pass
+    # ran with the main model, and the paste left the tab's own one there.
+    params = {
+        "ADetailer model": "face_yolov8n.pt", f"ADetailer use separate {name}": "True",
+    }
+    _paste_callback()._clear_missing_class_prompts("", params)
+
+    assert params[f"ADetailer {name}"] == f"Use same {name}"
+
+
+def _raise(error):
+    raise error
+
+
+def _no_cn(fresh=False):
+    return []
+
+
+@pytest.mark.parametrize(
+    ("skipped", "host", "toggle"),
+    [
+        (["ADetailer checkpoint", "ADetailer ControlNet model"], {}, "True"),
+        # Lists that are empty or cannot be read tell nothing.
+        ([], {"_panel_choices": lambda: {"checkpoint": []}, "get_cn_models": _no_cn}, "True"),
+        ([], {"_panel_choices": lambda: _raise(OSError()),
+              "get_cn_models": lambda fresh: _raise(OSError())}, "True"),
+        # Not used by the tab.
+        ([], {"get_cn_models": _no_cn}, "False"),
+    ],
+)
+def test_pasting_leaves_the_names_it_cannot_check(capsys, skipped, host, toggle):
+    pasted = {
+        "ADetailer model": "face_yolov8n.pt",
+        "ADetailer use separate checkpoint": toggle, "ADetailer checkpoint": "gone",
+        "ADetailer ControlNet model": "gone too", "ADetailer ControlNet module": "tile",
+    }
+    params = dict(pasted)
+
+    _paste_with_choices(skipped, **host)._clear_missing_class_prompts("", params)
+
+    assert {k: params[k] for k in pasted} == pasted
+    assert params["ADetailer enable"] == "True"
+    assert capsys.readouterr().out == ""
 
 
 def test_class_prompts_paste_callback_is_registered():
@@ -5317,6 +6600,7 @@ def _script_of(run):
 
 _INLINE_PROMPT_METHODS = {
     "_get_prompt", "prompt_blank_replacement", "get_prompt",
+    "_main_prompts", "_holds_styled_main",
     "i2i_prompts_replace", "_apply_inline_class_prompts",
 }
 _INLINE_PROMPT_FUNCTIONS = {
@@ -5324,6 +6608,7 @@ _INLINE_PROMPT_FUNCTIONS = {
     "_merge_lora_tags", "_append_lora_triggers", "_strip_lora_tags",
     "_without_style_loras", "_strip_host_comments",
     "_filter_main_prompt", "_split_prompt_pieces", "_ad_verbose", "_vprint",
+    "_sr_around_tokens",
     "_drop_empty_tokens",
 }
 _INLINE_PROMPT_ASSIGNS = {
@@ -5410,22 +6695,54 @@ _INLINE_PROMPT_ASSIGNS = {
             "[CLASS=hand] five fingers [/CLASS] BREAK [CLASS=eyes] iris [/CLASS]",
             "[CLASS=hand] extra fingers [/CLASS]\nBREAK\n[CLASS=eyes] red [/CLASS]", "",
             ("portrait, smiling", "blurry"),
-            ("five fingers BREAK", "extra fingers BREAK"),
+            ("five fingers", "extra fingers"),
         ),
         (
             "[CLASS=hand]five fingers[/CLASS] AND [CLASS=eyes]iris[/CLASS]",
             "[CLASS=hand]extra fingers[/CLASS] AND", "detailed",
             ("portrait, smiling, detailed", "blurry"),
-            ("five fingers AND , detailed", "extra fingers AND"),
+            ("five fingers, detailed", "extra fingers AND"),
         ),
         (
             "([CLASS=hand]five fingers[/CLASS] BREAK [CLASS=eyes]iris[/CLASS]:1.2)", "", "",
-            ("portrait, smiling", "blurry"), ("(five fingers BREAK :1.2)", "blurry"),
+            ("portrait, smiling", "blurry"), ("(five fingers:1.2)", "blurry"),
         ),
-        # Unchanged: with other text, and words that only look like them.
+        (
+            "([CLASS=eyes]iris[/CLASS] BREAK [CLASS=hand]five fingers[/CLASS]:1.2)", "", "",
+            ("portrait, smiling", "blurry"), ("(five fingers:1.2)", "blurry"),
+        ),
+        (
+            "a BREAK ([CLASS=eyes]iris[/CLASS] BREAK b BREAK [CLASS=hand]c[/CLASS]:1.2)", "", "x",
+            ("a BREAK (b:1.2), x", "blurry"), ("a BREAK (b BREAK c:1.2), x", "blurry"),
+        ),
+        (
+            "a BREAK ([CLASS=eyes]iris[/CLASS] <lora:q:1> BREAK [CLASS=eyes]c[/CLASS]) BREAK b",
+            "", "", ("a BREAK b <lora:q:1>", "blurry"), ("a BREAK b <lora:q:1>", "blurry"),
+        ),
+        # Nor are they kept next to other text, where the WebUI read them as
+        # one more, empty prompt.
         (
             "detailed BREAK [CLASS=hand]five fingers[/CLASS]", "", "",
-            ("detailed BREAK", "blurry"), ("detailed BREAK five fingers", "blurry"),
+            ("detailed", "blurry"), ("detailed BREAK five fingers", "blurry"),
+        ),
+        (
+            "[CLASS=face] smiling [/CLASS] AND [CLASS=hand] five fingers [/CLASS] AND photo",
+            "[CLASS=hand]extra[/CLASS] BREAK bad:0.3 AND [CLASS=face]ugly[/CLASS]:0.5", "",
+            ("smiling AND photo", "bad:0.3 AND ugly:0.5"),
+            ("five fingers AND photo", "extra BREAK bad:0.3"),
+        ),
+        # The weight is of the whole part, also when its last side goes.
+        (
+            "a:0.7 AND b BREAK [CLASS=hand]five fingers[/CLASS]:0.5",
+            "a AND ([CLASS=hand]extra[/CLASS]:1.2):0.5", "",
+            ("a:0.7 AND b :0.5", "a"),
+            ("a:0.7 AND b BREAK five fingers:0.5", "a AND (extra:1.2):0.5"),
+        ),
+        # Unchanged: an empty part typed so, and words that only look like them.
+        (
+            "detailed AND , [CLASS=hand]five fingers[/CLASS] a AND", "", "",
+            ("detailed AND , a AND", "blurry"),
+            ("detailed AND , five fingers a AND", "blurry"),
         ),
         (
             "[CLASS=hand]five fingers[/CLASS] and", "[CLASS=hand]extra[/CLASS] BREAKFAST", "",
@@ -5436,30 +6753,54 @@ _INLINE_PROMPT_ASSIGNS = {
             "[CLASS=hand]five fingers[/CLASS]:0.7 AND [CLASS=eyes]iris[/CLASS]:0.5",
             "[CLASS=hand]extra[/CLASS]:-1 AND [CLASS=eyes]red[/CLASS] : .5", "",
             ("portrait, smiling", "blurry"),
-            ("five fingers:0.7 AND :0.5", "extra:-1 AND : .5"),
+            ("five fingers:0.7", "extra:-1"),
         ),
         (
             "[CLASS=hand]five fingers[/CLASS] AND [CLASS=eyes]iris[/CLASS]:0.5",
             "([CLASS=hand]extra[/CLASS]:1.2):0.7 AND\n[CLASS=eyes]red[/CLASS]:1", "detailed",
             ("portrait, smiling, detailed", "blurry"),
-            ("five fingers AND :0.5, detailed", "(extra:1.2):0.7 AND\n:1"),
+            ("five fingers, detailed", "(extra:1.2):0.7"),
+        ),
+        # The append text goes to the part that is left, before its weight.
+        (
+            "[CLASS=face]smiling[/CLASS]:0.7 AND [CLASS=hand]five[/CLASS] <lora:a:1>:0.5",
+            "", "detailed",
+            ("smiling, detailed:0.7 <lora:a:1>", "blurry"),
+            ("five <lora:a:1>, detailed:0.5", "blurry"),
         ),
         # The WebUI reads the weight at the end without an AND too.
         (
             "[CLASS=hand]five fingers[/CLASS]:0.7", "", "",
             ("portrait, smiling", "blurry"), ("five fingers:0.7", "blurry"),
         ),
-        # Unchanged: with other text, or a LoRA alone.
+        # With other text, or a LoRA alone.
         (
             "detailed:0.7 AND [CLASS=hand]five fingers[/CLASS]:0.5",
             "[CLASS=hand]extra[/CLASS]:0.7 AND photo 16:9", "",
-            ("detailed:0.7 AND :0.5", ":0.7 AND photo 16:9"),
+            ("detailed:0.7", "photo 16:9"),
             ("detailed:0.7 AND five fingers:0.5", "extra:0.7 AND photo 16:9"),
         ),
         (
             "<lora:detail:1>:0.7 AND [CLASS=hand]five fingers[/CLASS]:0.5", "", "",
-            ("<lora:detail:1>:0.7 AND :0.5", "blurry"),
+            ("<lora:detail:1>:0.7", "blurry"),
             ("<lora:detail:1>:0.7 AND five fingers:0.5", "blurry"),
+        ),
+        # Also with a LoRA after the weight, as "Use LoRAs from main prompt"
+        # adds it.
+        (
+            "smile:0.7 AND a BREAK [CLASS=hand]five fingers[/CLASS]:0.5 <lora:detail:1>",
+            "bad:0.7 AND [CLASS=hand]five fingers[/CLASS]:0.5 <lora:detail:1>", "",
+            ("smile:0.7 AND a :0.5 <lora:detail:1>", "bad:0.7 <lora:detail:1>"),
+            (
+                "smile:0.7 AND a BREAK five fingers:0.5 <lora:detail:1>",
+                "bad:0.7 AND five fingers:0.5 <lora:detail:1>",
+            ),
+        ),
+        # The LoRA of a part that goes stays, where no weight is lost.
+        (
+            "smile:0.7 AND [CLASS=hand]five fingers[/CLASS] <lora:detail:1>:0.5", "", "",
+            ("smile:0.7 <lora:detail:1>", "blurry"),
+            ("smile:0.7 AND five fingers <lora:detail:1>:0.5", "blurry"),
         ),
     ],
 )
@@ -5497,6 +6838,247 @@ def test_a_prompt_of_only_class_blocks_keeps_the_main_prompt(
         regions.append((p2.prompt, p2.negative_prompt))
 
     assert regions == [face, hand]
+
+
+@pytest.mark.parametrize(
+    ("prompt", "classes", "expected"),
+    [
+        # The first face "a", the next one "b", and no tag reaches the model.
+        ("[CLASS=face] a [SEP] b [/CLASS] c", ["face", "face"], ["a", "b c"]),
+        # "b" is the text of the faces only, and so is "a": the first hand has
+        # no text of its own.
+        (
+            "[CLASS=face] a [SEP] b [/CLASS] c", ["hand", "hand", "face"],
+            ["portrait", "c", "b c"],
+        ),
+        (
+            "x [CLASS=face,eyes]a[SEP]b\n[SEP]\n[SKIP][/CLASS]",
+            ["hand", "eyes", "face"], ["x", "b", "[SKIP]"],
+        ),
+        # Unchanged: a [SEP] outside the blocks.
+        (
+            "[CLASS=face] a [/CLASS] d [SEP] [CLASS=hand] b [/CLASS] c",
+            ["face", "face"], ["a d", "c"],
+        ),
+    ],
+)
+def test_a_class_block_with_a_sep_inside_keeps_its_class_in_each_part(
+    prompt, classes, expected
+):
+    from adetailer.args import ADetailerArgs
+
+    runtime = _load_script(
+        methods=_INLINE_PROMPT_METHODS, functions=_INLINE_PROMPT_FUNCTIONS,
+        assigns=_INLINE_PROMPT_ASSIGNS, get_i=lambda _p: 0,
+    )
+    script = runtime.AfterDetailerScript()
+    p = SimpleNamespace(
+        prompt="portrait", all_prompts=["portrait"],
+        negative_prompt="", all_negative_prompts=[""],
+    )
+    args = ADetailerArgs(ad_model="faces.pt", ad_prompt=prompt)
+    prompts, negatives = script.get_prompt(p, args)
+    pred = SimpleNamespace(class_names=classes)
+
+    regions = []
+    for j in range(len(classes)):
+        p2 = SimpleNamespace()
+        script.i2i_prompts_replace(p2, prompts, negatives, j)
+        script._apply_inline_class_prompts(p2, pred, j, len(classes), False, p, args)
+        regions.append(p2.prompt)
+
+    assert regions == expected
+
+
+@pytest.mark.parametrize(
+    ("main", "drawn", "fields", "expected"),
+    [
+        ("x", "x", {"ad_prompt_append": "sharp <lora:d:0.5>"}, "smiling, sharp:0.7 <lora:d:0.5>"),
+        (
+            "x", "x", {"ad_prompt_append": "sharp <lora:d:0.5>", "ad_strip_loras": True},
+            "smiling, sharp:0.7",
+        ),
+        (
+            "x", "x", {"ad_prompt_append": "sharp, [CLASS=face]glowing[/CLASS]"},
+            "smiling, sharp, glowing:0.7",
+        ),
+        (
+            "x <lora:q (ink):1>", "x <lora:q (ink):1>",
+            {
+                "ad_prompt_append": "sharp", "ad_use_main_loras": True,
+                "ad_use_lora_triggers": True,
+            },
+            "smiling, sharp, ink:0.7 <lora:q (ink):1>",
+        ),
+    ],
+)
+def test_the_added_texts_follow_a_part_that_a_class_block_left_empty(
+    main, drawn, fields, expected
+):
+    # The part of the other class stayed, with only the added text in it: a
+    # second prompt without a subject.
+    from adetailer.args import ADetailerArgs
+
+    runtime = _load_script(
+        methods=_INLINE_PROMPT_METHODS, functions=_INLINE_PROMPT_FUNCTIONS,
+        assigns=_INLINE_PROMPT_ASSIGNS, get_i=lambda _p: 0,
+    )
+    script = runtime.AfterDetailerScript()
+    p = SimpleNamespace(
+        prompt=main, all_prompts=[drawn], negative_prompt="", all_negative_prompts=[""],
+    )
+    args = ADetailerArgs(
+        ad_model="faces.pt", **fields,
+        ad_prompt="[CLASS=face]smiling[/CLASS]:0.7 AND [CLASS=hand]five[/CLASS]:0.5",
+    )
+    prompts, negatives = script.get_prompt(p, args)
+    p2 = SimpleNamespace()
+    script.i2i_prompts_replace(p2, prompts, negatives, 0)
+    script._apply_inline_class_prompts(
+        p2, SimpleNamespace(class_names=["face"]), 0, 1, False, p, args
+    )
+
+    assert p2.prompt == expected
+
+
+_AND_MAIN = "a girl:0.7 AND red hair, smile:0.5 <lora:q (ink):1>"
+
+
+@pytest.mark.parametrize(
+    ("main", "tab", "fields", "expected"),
+    [
+        (_AND_MAIN, "[PROMPT=red]", {"ad_prompt_append": "sharp"}, "red hair, sharp:0.5"),
+        (
+            _AND_MAIN, "[PROMPT=red]",
+            {"ad_use_main_loras": True, "ad_use_lora_triggers": True},
+            "red hair, ink:0.5 <lora:q (ink):1>",
+        ),
+        (
+            "x <lora:q (ink):1>",
+            "[CLASS=face]smiling[/CLASS]:0.7 AND [CLASS=hand]five, ink[/CLASS]:0.5",
+            {"ad_use_main_loras": True, "ad_use_lora_triggers": True},
+            "smiling, ink:0.7 <lora:q (ink):1>",
+        ),
+        # Without an AND, a number at the end is the text of a part.
+        ("a girl, 16:9", "[PROMPT=16]", {"ad_prompt_append": "sharp"}, "16:9, sharp"),
+    ],
+)
+def test_a_single_part_of_an_and_keeps_its_weight_after_an_added_text(
+    main, tab, fields, expected
+):
+    # "red hair:0.5, sharp": weight 1, and ":0.5" as text for the model.
+    from adetailer.args import ADetailerArgs
+
+    runtime = _load_script(
+        methods=_INLINE_PROMPT_METHODS, functions=_INLINE_PROMPT_FUNCTIONS,
+        assigns=_INLINE_PROMPT_ASSIGNS, get_i=lambda _p: 0,
+    )
+    script = runtime.AfterDetailerScript()
+    p = SimpleNamespace(
+        prompt=main, all_prompts=[main], negative_prompt="", all_negative_prompts=[""],
+    )
+    args = ADetailerArgs(ad_model="faces.pt", ad_prompt=tab, **fields)
+    prompts, negatives = script.get_prompt(p, args)
+    p2 = SimpleNamespace()
+    script.i2i_prompts_replace(p2, prompts, negatives, 0)
+    script._apply_inline_class_prompts(
+        p2, SimpleNamespace(class_names=["face"]), 0, 1, False, p, args
+    )
+
+    assert p2.prompt == expected
+
+
+def _host_and_parts(prompt):
+    """The parts of an AND and their weights, as AUTOMATIC1111 and the Forges
+    read them once the LoRA tags are out (get_multicond_prompt_list)."""
+    prompt = re.sub(r"<(\w+):([^>]+)>", "", prompt)
+    weight = re.compile(r"^((?:\s|.)*?)(?:\s*:\s*([-+]?(?:\d+\.?|\d*\.\d+)))?\s*$")
+    found = [weight.search(part).groups() for part in re.split(r"\bAND\b", prompt)]
+    return [(" ".join(text.split()), float(w or 1)) for text, w in found]
+
+
+@pytest.mark.parametrize(
+    ("main", "fields", "prompt", "parts"),
+    [
+        (
+            "a cat :0.7 AND a dog :0.5", {"ad_prompt_append": "detailed eyes"},
+            "a cat :0.7 AND a dog, detailed eyes :0.5",
+            [("a cat", 0.7), ("a dog, detailed eyes", 0.5)],
+        ),
+        (
+            "x <lora:q (ink):1>",
+            {
+                "ad_prompt": "smile:0.7 AND red:0.5", "ad_use_main_loras": True,
+                "ad_use_lora_triggers": True,
+            },
+            "smile:0.7 AND red, ink:0.5 <lora:q (ink):1>",
+            [("smile", 0.7), ("red, ink", 0.5)],
+        ),
+        (
+            "x", {"ad_prompt": "a:0.7 AND :-1", "ad_prompt_append": "b"},
+            "a:0.7 AND b :-1", [("a", 0.7), ("b", -1)],
+        ),
+        # An append text with parts, or a weight, of its own.
+        (
+            "a cat:0.7 AND a dog:0.5", {"ad_prompt_append": "AND dark:0.3"},
+            "a cat:0.7 AND a dog:0.5 AND dark:0.3",
+            [("a cat", 0.7), ("a dog", 0.5), ("dark", 0.3)],
+        ),
+        (
+            "a cat:0.7 AND a dog:0.5", {"ad_prompt_append": "sharp AND dark:0.3"},
+            "a cat:0.7 AND a dog, sharp:0.5 AND dark:0.3",
+            [("a cat", 0.7), ("a dog, sharp", 0.5), ("dark", 0.3)],
+        ),
+        (
+            "a cat:0.7 AND a dog:0.5", {"ad_prompt_append": "sharp:0.9"},
+            "a cat:0.7 AND a dog, sharp:0.9", [("a cat", 0.7), ("a dog, sharp", 0.9)],
+        ),
+        # A text typed after a token that brings such a prompt.
+        (
+            "a cat:0.7 AND a dog:0.5", {"ad_prompt": "[PROMPT], sharp"},
+            "a cat:0.7 AND a dog, sharp:0.5", [("a cat", 0.7), ("a dog, sharp", 0.5)],
+        ),
+        (
+            "a cat:0.7 AND a dog, red:0.5", {"ad_prompt": "[PROMPT=dog], sharp AND [PROMPT], x:2"},
+            None, [("a dog, sharp", 0.5), ("a cat", 0.7), ("a dog, red, x", 2)],
+        ),
+        (
+            "a:0.7 AND b:0.5", {"ad_prompt": "[PROMPT] AND [PROMPT], c, [PROMPT]"},
+            "a:0.7 AND b:0.5 AND a:0.7 AND b:0.5, c, a:0.7 AND b:0.5", None,
+        ),
+        # Unchanged: no weight at the end, or no AND.
+        (
+            "x", {"ad_prompt": "a:0.7 AND b,", "ad_prompt_append": "c"},
+            "a:0.7 AND b, c", [("a", 0.7), ("b, c", 1)],
+        ),
+        (
+            "x", {"ad_prompt": "a:0.7 AND (b:1.2)", "ad_prompt_append": "c"},
+            "a:0.7 AND (b:1.2), c", [("a", 0.7), ("(b:1.2), c", 1)],
+        ),
+        (
+            "x", {"ad_prompt": "photo 16:9", "ad_prompt_append": "c"},
+            "photo 16:9, c", [("photo 16:9, c", 1)],
+        ),
+    ],
+)
+def test_a_text_added_at_the_end_keeps_the_weight_of_the_last_and_part(
+    main, fields, prompt, parts
+):
+    from adetailer.args import ADetailerArgs
+
+    runtime = _load_script(
+        methods=_INLINE_PROMPT_METHODS, functions=_INLINE_PROMPT_FUNCTIONS,
+        assigns=_INLINE_PROMPT_ASSIGNS, get_i=lambda _p: 0,
+    )
+    p = SimpleNamespace(
+        prompt=main, all_prompts=[main], negative_prompt="", all_negative_prompts=[""],
+    )
+    args = ADetailerArgs(ad_model="faces.pt", **fields)
+
+    used = runtime.AfterDetailerScript().get_prompt(p, args)[0][0]
+
+    assert prompt is None or used == prompt
+    assert parts is None or _host_and_parts(used) == parts
 
 
 _FACE_APPEND = "[CLASS=face] sharp eyes [/CLASS]"
@@ -6479,22 +8061,29 @@ def test_forge_controlnet_none_without_a_script_runner():
     [
         # Hires fix x2: the host keeps p.width/height at the first pass.
         (False, True, False, (1024, 1536)),
-        # Unchanged: the crop resolution, a generation without Hires fix (and
-        # the standalone run's capped canvas), and a separate size.
+        # Without it: an earlier tab with its own size enlarged the picture.
+        (False, False, False, (1024, 1536)),
+        (False, None, False, (1024, 1536)),
+        # Unchanged: the crop resolution, a separate size, and the standalone
+        # run's capped canvas.
         (True, True, False, (512, 768)),
-        (False, None, False, (512, 768)),
+        (True, None, False, (512, 768)),
         (False, True, True, (640, 640)),
+        (False, "standalone", False, (512, 768)),
     ],
 )
 def test_whole_picture_inpaint_keeps_the_hires_fix_size(
     only_masked, enable_hr, separate, canvas
 ):
     # The host resizes the whole image to the canvas and returns it at that
-    # size, so a 1024x1536 hires image came back at the 512x768 first pass.
+    # size, so a 1024x1536 hires image came back at the 512x768 first pass,
+    # and one that the 1st tab had enlarged at the size before that tab.
     from adetailer.args import ADetailerArgs
 
     script = _i2i_script()
-    p = _txt2img_p() if enable_hr is None else _txt2img_p(enable_hr=enable_hr)
+    p = _txt2img_p(**{
+        None: {}, "standalone": {"_ad_standalone": True},
+    }.get(enable_hr, {"enable_hr": enable_hr}))
     args = ADetailerArgs(
         ad_model="face_yolov8n.pt", ad_inpaint_only_masked=only_masked,
         ad_use_inpaint_width_height=separate, ad_inpaint_width=640,
@@ -6944,8 +8533,13 @@ def test_standalone_run_follows_the_global_output_directory(tmp_path, global_dir
 
     script._postprocess_image_inner = inner
 
+    tab = SimpleNamespace(
+        ad_use_steps=True, ad_steps=12, ad_use_cfg_scale=True, ad_cfg_scale=3.5,
+        ad_use_sampler=True, ad_sampler="Euler", ad_scheduler="Karras",
+        ad_denoising_strength=0.35,
+    )
     _image, status = script.run_detailer_on_image(
-        Image.new("RGB", (64, 64)), SimpleNamespace(), save=True
+        Image.new("RGB", (64, 64)), tab, save=True
     )
 
     assert "Saved" in status
@@ -6953,7 +8547,12 @@ def test_standalone_run_follows_the_global_output_directory(tmp_path, global_dir
     # previews are: a [user] or [denoising] file-name token printed a
     # traceback for each result.
     assert names[0] is not shells[0]
-    assert (names[0].user, names[0].denoising_strength) == (None, None)
+    assert names[0].user is None
+    # With the settings of the pass that made it.
+    assert (
+        names[0].steps, names[0].cfg_scale, names[0].sampler_name, names[0].scheduler,
+        names[0].denoising_strength,
+    ) == (12, 3.5, "Euler", "Karras", 0.35)
     if global_dir:
         assert shells[0].outpath_samples == override
         assert saved == [str(Path(override) / "ADetailer-Inpaint")]
@@ -7715,7 +9314,8 @@ def test_the_known_issues_say_pasted_parameters_can_show_an_empty_detector_menu(
     # menu built without it; no event handler may be added to list it.
     ui = (_SCRIPT_PATH.parents[1] / "aaaaaa" / "ui.py").read_text(encoding="utf-8")
     assert "(getattr(w, attr), name + suffix(n))" in ui  # a plain paste key
-    known = _readme_section("### Known issues", "More symptoms")
+    # Fixed in plus.11.1.
+    known = _readme_section("### Known issues of plus.11\n", "\n## ")
     changelog = _public_docs()["CHANGELOG.md"]
     stable = changelog[: changelog.index("## v26.2.0+plus.9.beta.3")]
     for text in (known, stable):
@@ -8571,6 +10171,27 @@ def test_manual_mode_ticked_during_a_skip_img2img_job_keeps_the_init_image():
     assert pp.image.size == (1024, 768)
 
 
+@pytest.mark.parametrize("skip", [True, False])
+def test_skip_img2img_drops_the_color_correction_of_the_throwaway_pass(skip):
+    # With "Apply color correction to img2img results" the host takes the
+    # colours from the init image resized (and cropped) to 128x128, and after
+    # postprocess_image() gave them to the whole init image put back there.
+    script = _manual_mode_script({})
+    init = Image.new("RGB", (832, 1216))
+    p = SimpleNamespace(
+        init_images=[init], width=832, height=1216, steps=30,
+        sampler_name="DPM++ 2M", extra_generation_params={},
+        batch_index=0, batch_size=1, seed=1, scripts=None,
+    )
+    script.process(p, True, skip, {})
+    p.color_corrections = ["colours of the init image"]
+
+    script.postprocess_image(p, SimpleNamespace(image=init), True, skip, {})
+
+    # A real img2img pass keeps its own.
+    assert p.color_corrections == (None if skip else ["colours of the init image"])
+
+
 def test_manual_mode_ticked_during_a_batch_restarts_the_other_scripts():
     # Ticked while image 0 of a batch of 4 was detailed: image 0 had shut the
     # other scripts down, and the last image, which starts them again,
@@ -9061,7 +10682,7 @@ def _sr_cell(  # noqa: PLR0913
             regions.append((p2.prompt, p2.negative_prompt))
         return regions
 
-    p = photo(_ad_xyz_prompt_sr=[SimpleNamespace(s=sr[0], r=sr[1], main=main_too)])
+    p = photo(_ad_xyz_prompt_sr=[_prompt_sr_class()(*sr, main_too)])
     script.process(p, True, False, {})
     params = p.extra_generation_params
     if saved is not None:
@@ -9163,6 +10784,114 @@ def test_an_sr_cell_saves_a_part_that_is_only_a_comment_as_a_blank_one(  # noqa:
     key = "ADetailer prompt" if field == "ad_prompt" else "ADetailer negative prompt"
     # The comment stays where it still gives the pass's text.
     assert ("old" in saved[key]) is (main_too or word == "hat")
+
+
+def test_an_sr_cell_keeps_the_weight_of_the_main_prompt_next_to_an_empty_token():
+    # The parameters had the text after the weight, which the WebUI reads as
+    # text: pasted back, they gave another picture.
+    params = {}
+    cell, pasted = _sr_cell(
+        {"ad_prompt": "[PROMPT], detailed AND [CLASS=hand] [PROMPT=hands] [/CLASS]:0.3"},
+        ("detailed", "sharp"), main_too=False, main="a girl:0.7 AND beach:0.5",
+        classes=("face", "hand"), saved=params,
+    )
+
+    assert [region[0] for region in cell] == ["a girl:0.7 AND beach, sharp:0.5"] * 2
+    assert pasted == cell
+    assert params["ADetailer prompt"] == (
+        "a girl:0.7 AND beach, sharp:0.5 AND [CLASS=hand] [PROMPT=hands] [/CLASS]:0.3"
+    )
+
+
+@pytest.mark.parametrize("main_too", [False, True])
+@pytest.mark.parametrize(
+    ("typed", "sr", "expected"),
+    [
+        # A weight, an AND or a token that the S/R writes, as when it is typed.
+        ("[PROMPT], sharp", ("sharp", "sharp:0.9"), "a girl:0.7 AND red hair, sharp:0.9"),
+        (
+            "[PROMPT], sharp", ("sharp", "sharp AND blue:0.2"),
+            "a girl:0.7 AND red hair, sharp:0.5 AND blue:0.2",
+        ),
+        ("[PROMPT], sharp:0.9", (":0.9", ""), "a girl:0.7 AND red hair, sharp:0.5"),
+        ("PH, sharp", ("PH", "[PROMPT]"), "a girl:0.7 AND red hair, sharp:0.5"),
+        ("PH, sharp", ("PH", "[PROMPT=red]"), "red hair, sharp:0.5"),
+        # ":)" does not close a group.
+        ("[PROMPT], :), sharp", ("unused", "word"), "a girl:0.7 AND red hair, :), sharp:0.5"),
+    ],
+)
+def test_an_sr_around_a_token_keeps_the_weight_of_the_main_prompt(typed, sr, expected, main_too):
+    cell, pasted = _sr_cell(
+        {"ad_prompt": typed}, sr, main_too=main_too, main="a girl:0.7 AND red hair:0.5"
+    )
+
+    assert cell[0] == [expected]
+    assert pasted == cell
+
+
+def test_an_sr_that_matches_across_the_main_prompt_and_the_text_still_replaces():
+    cell, _pasted = _sr_cell(
+        {"ad_prompt": "[PROMPT], sharp"}, ("hair, sharp", "hat"), main_too=False,
+        main="a girl, red hair",
+    )
+
+    assert cell[0] == ["a girl, red hat"]
+
+
+@pytest.mark.parametrize(
+    ("typed", "append", "face", "hand"),
+    [
+        ("{} AND {}", "BREAK sharp", "smile, BREAK sharp", "five , BREAK sharp"),
+        ("{} AND {}", "sharp,", "smile, sharp", "five , sharp"),
+        # With a weight or parts of its own.
+        ("{}:0.7 AND {}:0.5", "sharp:0.9", "smile, sharp:0.9", "five , sharp:0.9"),
+        (
+            "{}:0.7 AND {}:0.5", "sharp AND z:0.2",
+            "smile, sharp :0.7 AND z:0.2", "five , sharp:0.5 AND z:0.2",
+        ),
+        ("{} AND {}", "sharp AND z:0.2", "smile, sharp AND z:0.2", "five , sharp AND z:0.2"),
+        ("{} AND {}", "AND z:0.2", "smile AND z:0.2", "five , AND z:0.2"),
+        ("old AND {1}", "sharp", "old, sharp", "old AND five , sharp"),
+    ],
+)
+def test_an_append_does_not_stay_as_a_second_prompt_next_to_a_removed_block(
+    typed, append, face, hand
+):
+    blocks = ("[CLASS=face] smile [/CLASS]", "[CLASS=hand] five [/CLASS]")
+    tab = {"ad_prompt": typed.format(*blocks), "ad_prompt_append": append}
+    cell, _pasted = _sr_cell(
+        tab, ("unused", "word"), main_too=False, classes=("face", "hand")
+    )
+
+    assert [" ".join(region[0].split()) for region in cell] == [face, hand]
+
+
+@pytest.mark.parametrize(
+    ("typed", "face", "hand"),
+    [
+        # The weight of the part that went: it went to the part before it, or
+        # to an empty prompt.
+        ("[PROMPT] AND [PROMPT=nails]:0.6", "a girl, beach", "a girl, beach"),
+        ("detailed:0.8 AND [PROMPT=nails]:0.6", "detailed:0.8", "detailed:0.8"),
+        ("[PROMPT=nails] : 0.6 AND detailed", "detailed", "detailed"),
+        ("a AND [PROMPT=nails], :-1 AND c:0.9", "a AND c:0.9", "a AND c:0.9"),
+        ("detailed AND [CLASS=hand] [PROMPT=nails] [/CLASS]:0.6", "detailed", "detailed"),
+        # The weight of a part with something else in it stays.
+        ("a, [PROMPT=nails]:0.6 AND c", "a:0.6 AND c", "a:0.6 AND c"),
+        ("a BREAK [PROMPT=nails]:0.6 AND c", "a:0.6 AND c", "a:0.6 AND c"),
+        (
+            "detailed AND [CLASS=hand] [PROMPT=beach] [/CLASS]:0.6",
+            "detailed", "detailed AND beach :0.6",
+        ),
+    ],
+)
+def test_a_part_of_an_and_that_a_token_left_empty_takes_its_weight_along(typed, face, hand):
+    cell, _pasted = _sr_cell(
+        {"ad_prompt": typed}, ("unused", "word"), main_too=False, main="a girl, beach",
+        classes=("face", "hand"),
+    )
+
+    assert [region[0].strip() for region in cell] == [face, hand]
 
 
 @pytest.mark.parametrize("main_too", [False, True])
@@ -9419,7 +11148,9 @@ def _real_pause_total_tqdm(data, defaults=None):
     opts = SimpleNamespace(data=data)
     if defaults is not None:
         opts.get_default = defaults.get
-    namespace = {"contextmanager": contextmanager, "opts": opts}
+    namespace = {
+        "contextmanager": contextmanager, "opts": opts, "shared": SimpleNamespace(),
+    }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(helper), "exec"), namespace)
     return namespace["pause_total_tqdm"]
 
@@ -9442,7 +11173,7 @@ def test_standalone_run_leaves_no_override_option_behind(tmp_path, saved):
         override = {"CLIP_stop_at_last_layers": 2, "sd_vae": "detail-vae.safetensors"}
         stored = {k: data[k] for k in override if k in data}
         data.update(override)
-        during.append(data["multiple_tqdm"])
+        during.append(data["CLIP_stop_at_last_layers"])
         data.update(stored)
         return True
 
@@ -9453,7 +11184,7 @@ def test_standalone_run_leaves_no_override_option_behind(tmp_path, saved):
     )
 
     assert image is not None
-    assert during == [False]
+    assert during == [2]
     assert data == before
 
 
@@ -9753,7 +11484,7 @@ def test_strip_loras_also_strips_the_loras_of_the_selected_styles(strip, nan_fir
         return SimpleNamespace(images=[image])
 
     runtime = _load_script(
-        methods={"_postprocess_image_inner", "i2i_prompts_replace"},
+        methods={"_postprocess_image_inner", "_holds_styled_main", "_main_prompts", "i2i_prompts_replace"},
         functions={"_strip_lora_tags"},
         assigns={"_LORA_TAG_RE"},
         state=state,
@@ -10239,6 +11970,57 @@ def test_region_after_a_nan_error_gets_its_own_color_correction():
 
 
 @pytest.mark.parametrize("skip_img2img", [True, False])
+@pytest.mark.parametrize("tabs", [1, 2])
+def test_an_xyz_cell_with_a_wrong_value_keeps_no_earlier_cells_parameters(
+    skip_img2img, tabs, capsys
+):
+    # With one tab ("Max tabs" 1), a cell with a value out of range is not
+    # detailed, but its image was saved with the previous cell's parameters:
+    # it looked detailed, with values it never used.
+    from adetailer.args import ADetailerArgs, SkipImg2ImgOrig
+
+    runtime = _load_script(
+        methods={"process", "is_ad_enabled", "set_skip_img2img", "get_args", "extra_params"},
+        functions={"set_value"},
+        opts=SimpleNamespace(data={}), is_img2img_inpaint=lambda _p: False,
+        ADetailerArgs=ADetailerArgs, SkipImg2ImgOrig=SkipImg2ImgOrig,
+        suffix=_ui_suffix(), ordinal=str, __version__="test",
+    )
+    script = runtime.AfterDetailerScript()
+    p = SimpleNamespace(
+        prompt="a photo", negative_prompt="", init_images=[object()], steps=20,
+        sampler_name="DPM++ 2M", width=832, height=1216,
+        extra_generation_params={"Hires upscale": 2},
+    )
+    shared_params = p.extra_generation_params
+    args = [{"ad_model": "face_yolov8n.pt"}, {"ad_model": "None"}][:tabs]
+
+    def cell(value):
+        pc = copy(p)
+        runtime.set_value(pc, value, None, field="ad_denoising_strength")
+        script.process(pc, True, skip_img2img, *args)
+
+    cell(0.5)
+    assert shared_params["ADetailer denoising strength"] == 0.5
+    assert ("Steps" in shared_params) is skip_img2img
+
+    if tabs == 1:
+        with pytest.raises(ValueError, match="No valid arguments"):
+            cell(1.5)
+        # With Skip img2img the picture is made by its pass of one step: the
+        # user's own steps, sampler and size stay.
+        own = {"Steps": 20, "Sampler": "DPM++ 2M", "Size": "832x1216"}
+        assert shared_params == {"Hires upscale": 2, **(own if skip_img2img else {})}
+    else:  # the tab switched off is still a valid one
+        cell(1.5)
+        assert "ADetailer model" not in shared_params
+    assert "ValidationError" in capsys.readouterr().err
+
+    cell(0.3)
+    assert shared_params["ADetailer denoising strength"] == 0.3
+
+
+@pytest.mark.parametrize("skip_img2img", [True, False])
 def test_an_xyz_cell_switched_to_manual_mode_keeps_no_earlier_cells_parameters(
     skip_img2img,
 ):
@@ -10456,7 +12238,7 @@ def _keep_transparency_runtime(
 
     files, passes = [], []
 
-    def save_image(image, path, _basename, extension, p=None, info=None):
+    def save_image(image, path, _basename, extension, p=None, info=None, prompt=None):
         Path(path).mkdir(parents=True, exist_ok=True)
         name = Path(path, f"{len(files):05}.{extension}")
         writer(image, info, str(name), f".{extension}")
@@ -10523,7 +12305,7 @@ def test_keep_transparency_option_puts_the_pictures_alpha_on_the_result(
     cut_out = _cut_out(mode)
 
     result, status = script.run_detailer_on_image(
-        cut_out, SimpleNamespace(), save=True
+        cut_out, _PLAIN_TAB, save=True
     )
 
     assert passes[0].mode == "RGB"
@@ -10549,7 +12331,7 @@ def test_keep_transparency_option_off_gives_the_filled_result_as_before(tmp_path
     script, files, _passes = _keep_transparency_runtime(tmp_path, on=on)
 
     result, status = script.run_detailer_on_image(
-        _cut_out("RGBA"), SimpleNamespace(), save=True
+        _cut_out("RGBA"), _PLAIN_TAB, save=True
     )
 
     assert result.mode == "RGB"
@@ -10575,7 +12357,7 @@ def test_keep_transparency_option_leaves_a_picture_without_transparency_as_befor
                 tmp_path / f"{on}{given.mode}", on=on
             )
             result, status = script.run_detailer_on_image(
-                given, SimpleNamespace(), save=True
+                given, _PLAIN_TAB, save=True
             )
             with Image.open(files[0]) as file:
                 results.append((result.mode, result.tobytes(), status, file.mode))
@@ -10604,7 +12386,7 @@ def test_keep_transparency_option_says_when_the_file_format_has_none(
     )
 
     result, status = script.run_detailer_on_image(
-        _cut_out("RGBA"), SimpleNamespace(), save=True
+        _cut_out("RGBA"), _PLAIN_TAB, save=True
     )
 
     assert result.mode == "RGBA"
@@ -10624,7 +12406,7 @@ def test_keep_transparency_option_says_when_the_file_format_has_none(
         # Within a folder the folder says it once, with the count.
         script._ad_folder_run = True
         _result, status = script.run_detailer_on_image(
-            _cut_out("RGBA"), SimpleNamespace(), save=True
+            _cut_out("RGBA"), _PLAIN_TAB, save=True
         )
         assert status.endswith(note)
         assert "transparency" not in capsys.readouterr().err
@@ -10654,7 +12436,7 @@ def test_keep_transparency_option_gives_an_unchanged_picture_its_transparency(
     script._postprocess_image_inner = lambda *_args, **_kwargs: False
     cut_out = _cut_out("RGBA")
 
-    image, status = script.run_detailer_on_image(cut_out, SimpleNamespace(), save=True)
+    image, status = script.run_detailer_on_image(cut_out, _PLAIN_TAB, save=True)
 
     assert status == "ℹ️ Nothing detected — image unchanged."
     assert image.mode == "RGBA"
@@ -10700,7 +12482,7 @@ def test_keep_transparency_option_keeps_the_colour_of_see_through_pixels(
         script._postprocess_image_inner = lambda *_args, **_kwargs: False
     cut_out = _see_through_cut_out()
 
-    result, status = script.run_detailer_on_image(cut_out, SimpleNamespace(), save=True)
+    result, status = script.run_detailer_on_image(cut_out, _PLAIN_TAB, save=True)
 
     assert result.mode == "RGBA"
     assert result.getpixel((30, 50)) == (200, 30, 30, 100)
@@ -10729,7 +12511,7 @@ def test_keep_transparency_option_saved_without_it_keeps_the_filled_picture(tmp_
     script, files, _passes = _keep_transparency_runtime(tmp_path, on=True, fmt="jpg")
     cut_out = _see_through_cut_out()
 
-    result, status = script.run_detailer_on_image(cut_out, SimpleNamespace(), save=True)
+    result, status = script.run_detailer_on_image(cut_out, _PLAIN_TAB, save=True)
 
     expected = _host_flatten(cut_out, "#ffffff")
     expected.paste((0, 0, 255), (24, 24, 40, 40))
@@ -10792,7 +12574,7 @@ def test_keep_transparency_option_keeps_the_parameters_of_the_prompt_option(
     _cut_out("RGBA").save(buffer, "PNG", pnginfo=info)
     cut_out = Image.open(io.BytesIO(buffer.getvalue()))
 
-    result, status = script.run_detailer_on_image(cut_out, SimpleNamespace(), save=True)
+    result, status = script.run_detailer_on_image(cut_out, _PLAIN_TAB, save=True)
 
     assert status.startswith("✅ ADetailer pass complete.")
     expected = (
@@ -11656,6 +13438,48 @@ def test_the_host_sampler_script_does_not_overwrite_the_detailer_steps_and_sampl
         assert i2i.scheduler == scheduler
 
 
+def test_making_the_pass_does_not_save_the_settings():
+    # Forge Neo's Refiner saves config.json in its setup: made while this
+    # generation's temporary settings are on (an X/Y/Z Clip skip, the Batch
+    # tab's folders), they were still there after a restart.
+    from adetailer.args import ADetailerArgs
+
+    written = []
+
+    class Options:
+        def save(self, name):
+            written.append(name)
+
+    class Refiner:
+        def setup_scrips(self, _p, *, is_ui):
+            opts.save("setup")
+
+    opts = Options()
+    script = _load_script(
+        methods={"get_i2i_p", "get_width_height"},
+        StableDiffusionProcessingImg2Img=_ScriptSetupI2I,
+        schedulers=None,
+        controlnet_type="forge",
+        copy_extra_params=dict,
+        is_skip_img2img=lambda _p: False,
+        opts=opts,
+    ).AfterDetailerScript()
+    script.get_seed = lambda _p: (1, 1)
+    for name in ("get_steps", "get_cfg_scale", "get_initial_noise_multiplier", "get_sampler"):
+        setattr(script, name, lambda *_args: 1)
+    script.get_override_settings = lambda *_args: {}
+    script.script_filter = lambda *_args: (Refiner(), [1])
+
+    i2i = script.get_i2i_p(
+        _txt2img_p(), ADetailerArgs(ad_model="face_yolov8n.pt"), Image.new("RGB", (64, 64))
+    )
+
+    assert i2i.scripts_setup_complete
+    assert written == []
+    opts.save("the user")
+    assert written == ["the user"]
+
+
 def _real_preserve_prompts():
     from contextlib import contextmanager
 
@@ -11746,6 +13570,67 @@ def test_restarting_the_other_scripts_keeps_the_images_template():
     assert seen == [(False, hires_prompt)]
     assert p.all_prompts == ["a photo of a face, blue eyes"]
     assert p.all_negative_prompts == ["lowres"]
+
+
+@pytest.mark.parametrize(
+    ("iteration", "host", "loads"),
+    [
+        (0, {}, ["main"]),
+        (1, {}, []),  # the last picture: nothing comes after it
+        (0, {"interrupted": True}, []),
+        (0, {"forge": True}, []),  # it applies ControlNet at each sampling
+    ],
+)
+def test_a1111_scripts_prepare_the_next_picture_on_the_main_model(iteration, host, loads):
+    # With a tab that has its own checkpoint the main ControlNet went on that
+    # one, and from the 2nd picture of a Batch count on it did nothing.
+    from aaaaaa.p_method import need_call_postprocess, need_call_process
+
+    events = []
+    sd_models = SimpleNamespace(
+        reload_model_weights=lambda: events.append("main"), model_data=SimpleNamespace()
+    )
+    if host.get("forge"):
+        sd_models.model_data.forge_loading_parameters = {}
+        sd_models.model_data.forge_hash = ""
+    script = _load_script(
+        methods={"postprocess_image"},
+        opts=SimpleNamespace(data={}),
+        modules=SimpleNamespace(sd_models=sd_models),
+        state=SimpleNamespace(interrupted=host.get("interrupted", False)),
+        ensure_pil_image=lambda image, _mode: image,
+        copy=copy,
+        _verbose_gen_header=lambda *_args: None,
+        need_call_postprocess=need_call_postprocess,
+        need_call_process=need_call_process,
+        Processed=lambda *_args: "dummy",
+        preserve_prompts=_real_preserve_prompts(),
+        CNHijackRestore=nullcontext,
+        pause_total_tqdm=nullcontext,
+        cn_allow_script_control=nullcontext,
+        _should_skip_for_hires_only=lambda _p, _args: False,
+        is_skip_img2img=lambda _p: False,
+    ).AfterDetailerScript()
+    script.is_ad_enabled = lambda *_args: True
+    script.get_i2i_init_image = lambda _p, pp: pp.image
+    script.get_args = lambda *_args: [SimpleNamespace(need_skip=lambda: False)]
+    script.read_params_txt = lambda: ""
+    script.write_params_txt = lambda _content: None
+    script._will_run_sequential = lambda _args: False
+    script.save_image = lambda *_args, **_kwargs: None
+    script._postprocess_image_inner = lambda *_args, **_kwargs: True
+    runner = SimpleNamespace(
+        postprocess=lambda *_args: None, before_process=lambda *_args: None,
+        process=lambda _p: events.append("process"),
+    )
+    p = SimpleNamespace(
+        batch_index=0, batch_size=1, seed=1, scripts=runner, n_iter=2,
+        iteration=iteration, all_prompts=["a"], all_negative_prompts=[""],
+        extra_generation_params={},
+    )
+
+    script.postprocess_image(p, SimpleNamespace(image=Image.new("RGB", (8, 8))), True)
+    assert events == [*loads, "process"]
 
 
 def test_standalone_run_says_how_many_regions_failed_with_a_nan_error(tmp_path):
@@ -12568,7 +14453,7 @@ def test_a_saved_standalone_result_records_the_passs_parameters(
     script._postprocess_image_inner = inner
 
     _image, status = script.run_detailer_on_image(
-        Image.new("RGB", (64, 64)), SimpleNamespace(), save=True
+        Image.new("RGB", (64, 64)), _PLAIN_TAB, save=True
     )
 
     assert "Saved" in status
@@ -12689,7 +14574,7 @@ def test_a_saved_standalone_result_keeps_the_passs_working_size(tmp_path):
     script._postprocess_image_inner = inner
 
     image, status = script.run_detailer_on_image(
-        Image.new("RGB", (853, 480)), SimpleNamespace(), save=True
+        Image.new("RGB", (853, 480)), _PLAIN_TAB, save=True
     )
 
     assert "Saved" in status
@@ -12965,8 +14850,11 @@ def test_a_summary_points_at_the_changelog_section_of_its_release():
     checked = []
     for line in _public_docs()["README.md"].splitlines():
         if line.startswith("## "):
-            shown = re.match(r"## What is new in (plus\.\d+)\b", line)
-            release = shown.group(1) if shown else None
+            release = None
+        # An update such as plus.11.1 has its own heading in that chapter.
+        shown = re.match(r"#{2,3} (?:What is new|Fixed) in (plus\.\d+(?:\.\d+)?)$", line)
+        if shown:
+            release = shown.group(1)
         if re.match(r"#{1,3} ", line):
             found = re.search(r"\bbeta (\d+)\b", line, re.IGNORECASE)
             heading_beta = found.group(1) if found else None
@@ -12983,7 +14871,7 @@ def test_a_summary_points_at_the_changelog_section_of_its_release():
         if beta is None:
             if stable is None:
                 continue
-            described = stable if release is None else re.sub(r"plus\.\d+$", release, stable)
+            described = stable if release is None else re.sub(r"plus\.[\d.]+$", release, stable)
             assert _changelog_stable_heading(changelog, described, version), (
                 f"{described}: {line}"
             )
@@ -13303,19 +15191,25 @@ def _host_create_binary_mask(image, round=True):  # noqa: A002
     return image
 
 
-def _mask_script(create_binary_mask=_host_create_binary_mask):
+def _mask_script(create_binary_mask=_host_create_binary_mask, **host_globals):
     from PIL import ImageChops
 
+    from aaaaaa.p_method import is_inpaint_only_masked
     from adetailer.common import ensure_pil_image
 
+    host_globals.setdefault(
+        "images",
+        SimpleNamespace(resize_image=lambda _mode, im, w, h: im.resize((w, h))),
+    )
     return _load_script(
         methods={"get_image_mask"},
         Image=Image,
         ImageChops=ImageChops,
         ensure_pil_image=ensure_pil_image,
         create_binary_mask=create_binary_mask,
-        images=SimpleNamespace(resize_image=lambda _mode, im, w, h: im.resize((w, h))),
         is_skip_img2img=lambda _p: False,
+        is_inpaint_only_masked=is_inpaint_only_masked,
+        **host_globals,
     ).AfterDetailerScript
 
 
@@ -13353,6 +15247,44 @@ def test_an_inpaint_mask_in_its_alpha_channel_is_read_as_the_host_reads_it(
     assert result.tobytes() == host.tobytes()
     assert not is_all_black(result)
     assert (result.getbbox() == (24, 24, 40, 40)) is not invert
+
+
+def _host_resize_image(mode, im, width, height):
+    """images.resize_image of the WebUI for a mask: 0 stretches, 1 crops to
+    the centre; Forge Neo refuses 3 (Latent upscale)."""
+    from PIL import ImageOps
+
+    if mode == 3:
+        raise ValueError
+    if mode == 1:
+        return ImageOps.fit(im, (width, height))
+    return im.resize((width, height))
+
+
+@pytest.mark.parametrize("resize_mode", [0, 1, 3])
+def test_only_masked_reads_the_mask_whatever_the_resize_mode(resize_mode):
+    # With "Only masked" the host reads the painted area on the whole mask and
+    # does not use the Resize mode. ADetailer did: "Crop and resize" (Forge
+    # Neo's default) cut a face painted near the edge away ("no mask --
+    # adetailer disabled"), and "Latent upscale" raised an error on Forge Neo.
+    from adetailer.mask import is_all_black
+
+    mask = Image.new("L", (832, 1216), 0)
+    mask.paste(255, (300, 40, 500, 185))
+    script = _mask_script(images=SimpleNamespace(resize_image=_host_resize_image))
+    p = SimpleNamespace(
+        image_mask=mask, inpainting_mask_invert=0, width=1024, height=1024,
+        resize_mode=resize_mode, inpaint_full_res=True,
+    )
+
+    assert not is_all_black(script.get_image_mask(p))
+    p.image_mask = Image.new("L", (832, 1216), 0)
+    assert is_all_black(script.get_image_mask(p))
+    if resize_mode != 3:
+        # "Whole picture": still the mask the host inpaints with.
+        p.image_mask, p.inpaint_full_res = mask, False
+        host = _host_resize_image(resize_mode, mask, 1024, 1024)
+        assert script.get_image_mask(p).tobytes() == host.tobytes()
 
 
 def test_an_inpaint_mask_without_transparency_is_read_as_before():
@@ -13762,7 +15694,7 @@ def test_the_main_prompt_reaches_the_pass_without_its_comments_on_forge_with_sty
 
 def _styled_passes(
     db, strip, typed, *, negative="", styles=("noted",), data=None, nan_first=False,
-    class_prompt=None, **options,
+    class_prompt=None, drawn=None, **options,
 ):
     """What the model gets in each region: the real get_prompt and region
     loop, the main prompts as the host's Comments script leaves them."""
@@ -13843,9 +15775,56 @@ def _styled_passes(
         all_negative_prompts=[main(db.apply_negative_styles_to_prompt(negative, styles))],
         extra_generation_params={},
     )
+    if drawn is not None:
+        # Dynamic Prompts or another extension, after the host styled it.
+        p.all_prompts = [drawn]
     args = ADetailerArgs(ad_model="face_yolov8n.pt", **options)
     assert script._postprocess_image_inner(p, SimpleNamespace(image=image), args) is True
     return sent
+
+
+@pytest.mark.parametrize(
+    ("styles", "typed", "drawn"),
+    [
+        # A style that holds a wildcard, a style that holds the prompt twice,
+        # and a text added after the styled prompt (Magic Prompt).
+        (["drawn"], "a woman", "a woman, candle light"),
+        (["twice"], "a woman, __hair__", "a woman, long hair, close-up of a woman, red hair"),
+        (["cinematic"], "a woman", "cinematic still of a woman, 35mm film, trending, sharp"),
+        (["lit"], "a woman", "a woman, soft light <lora:detail:0.5>, trending"),
+    ],
+)
+def test_styles_that_cannot_be_taken_out_of_the_main_prompt_are_not_applied_again(
+    styles, typed, drawn
+):
+    db = _MoreStyles()
+
+    def regions(**options):
+        sent = _styled_passes(db, None, typed, styles=styles, drawn=drawn, **options)
+        assert sent[0] == sent[1]
+        return sent[0][:2]
+
+    negative = db.apply_negative_styles_to_prompt("", styles)
+    assert regions() == (drawn, negative)
+    assert regions(ad_prompt="[PROMPT], detailed face")[0] == f"{drawn}, detailed face"
+    plain = drawn.replace(" <lora:detail:0.5>", "")
+    assert regions(ad_strip_loras=True)[0] == plain
+    # The tab's own prompt takes the styles once, as before, and so does the
+    # negative one next to a main prompt that already has them.
+    own = regions(ad_prompt="detailed face", ad_negative_prompt="ugly")
+    assert own == (
+        db.apply_styles_to_prompt("detailed face", styles),
+        db.apply_negative_styles_to_prompt("ugly", styles),
+    )
+    assert regions(ad_negative_prompt="ugly") == (drawn, own[1])
+
+
+def test_styles_an_extension_took_out_of_the_main_prompt_are_still_applied():
+    db = _MoreStyles()
+    sent = _styled_passes(
+        db, None, "a woman, __hair__", styles=["cinematic"], drawn="a woman, long hair"
+    )
+    assert sent[0][0] == "cinematic still of a woman, long hair, 35mm film"
 
 
 def _noted_styles(positive, negative=""):
@@ -14814,6 +16793,42 @@ def test_the_detailer_pass_keeps_forge_neos_lora_control(saved_names):
     assert filtered.alwayson_scripts == [neo]
 
 
+@pytest.mark.parametrize("saved_names", [None, "pid,soft_inpainting"])
+@pytest.mark.parametrize("only_selected", [True, False])
+def test_the_detailer_pass_never_runs_forge_neos_pid(only_selected, saved_names):
+    # PiD replaces the finished picture with one four times larger. It refuses
+    # hires fix, but the pass is an img2img without it: PiD drew the crop, and
+    # the saved picture was the face alone.
+    from adetailer.args import BUILTIN_SCRIPT, SCRIPT_DEFAULT
+
+    data = {"ad_only_selected_scripts": only_selected}
+    if saved_names is not None:
+        data["ad_script_names"] = saved_names
+    runtime = _load_script(
+        methods={"script_filter", "script_args_copy"}, copy=copy,
+        opts=SimpleNamespace(data=data),
+        SCRIPT_DEFAULT=SCRIPT_DEFAULT, BUILTIN_SCRIPT=BUILTIN_SCRIPT,
+    )
+    folder = "webui/extensions-builtin"
+    pid = SimpleNamespace(filename=f"{folder}/sd_forge_pid/scripts/pid.py")
+    # Known by its folder: another script may have the same short name.
+    other = SimpleNamespace(filename="webui/extensions/other/scripts/pid.py")
+    soft = SimpleNamespace(filename=f"{folder}/soft-inpainting/scripts/soft_inpainting.py")
+    listed = [pid, other, soft]
+    runner = SimpleNamespace(alwayson_scripts=listed)
+    p = SimpleNamespace(scripts=runner, script_args=[])
+
+    filtered, _args = runtime.AfterDetailerScript().script_filter(
+        p, SimpleNamespace(ad_controlnet_model="None")
+    )
+
+    named = not only_selected or saved_names
+    assert filtered.alwayson_scripts == ([other, soft] if named else [soft])
+    # The main generation still runs it.
+    assert runner.alwayson_scripts is listed
+    assert listed == [pid, other, soft]
+
+
 def _script_filter_of(only_selected=True):
     """script_filter, with "Apply only selected scripts to ADetailer"
     `only_selected` and Soft Inpainting as the only script named."""
@@ -15569,7 +17584,7 @@ def _xyz_runtime(data, with_grid=True):
     runtime = _load_script(
         functions={
             "make_axis_on_xyz_grid", "set_value", "set_enable",
-            "search_and_replace_prompt",
+            "search_and_replace_prompt", "_max_tabs",
         },
         scripts=SimpleNamespace(scripts_data=scripts_data if with_grid else []),
         partial=partial,
@@ -15706,7 +17721,7 @@ def test_xyz_detector_axes_list_the_detectors_found_by_the_refresh(tmp_path):
     runtime = _load_script(
         functions={
             "make_axis_on_xyz_grid", "set_value", "set_enable",
-            "search_and_replace_prompt", "refresh_model_mapping",
+            "search_and_replace_prompt", "refresh_model_mapping", "_max_tabs",
         },
         scripts=SimpleNamespace(
             scripts_data=[SimpleNamespace(script_class=script_class, module=grid)]
@@ -15818,7 +17833,7 @@ def test_a_short_api_request_with_the_enable_axis_does_not_count_the_default_tab
     default = {"ad_model": "face_yolov8n.pt", "ad_tab_enable": True}
     script._ad_api_default_tab = default
     p = SimpleNamespace(
-        prompt="a photo", negative_prompt="", init_images=None,
+        prompt="a photo", negative_prompt="", init_images=None, is_api=True,
         extra_generation_params={},
     )
     # [{"ad_model": "None"}]: the host fills the 2nd place with Skip img2img
@@ -18820,6 +20835,29 @@ def _filter_prompt(ad_prompt, main, *, negative="", ad_negative="", i=0,
         ("[PROMPT=green_eyes]", "green  eyes, green dress", "green  eyes"),
         # A weight around the token is kept (the WebUI multiplies them).
         ("([PROMPT=eyes]:1.2), face", "1girl, green eyes", "(green eyes:1.2), face"),
+        # The weight of a part of an AND stays when the piece it is written
+        # after goes, and goes only with the whole part.
+        (
+            "[PROMPT=-running]", "a cat, sitting :0.7 AND a dog, running :0.5",
+            "a cat, sitting :0.7 AND a dog :0.5",
+        ),
+        (
+            "[PROMPT=cat,dog]", "a cat, sitting :0.7 AND a dog BREAK running:0.5",
+            "a cat :0.7 AND a dog:0.5",
+        ),
+        (
+            "[PROMPT=dog]", "a cat, sitting :0.7 AND a dog, running:-1 <lora:run:1>",
+            "a dog:-1",
+        ),
+        (
+            "[PROMPT=cat,bird]", "a cat:0.7 AND a dog:0.5 AND a bird, (sky:1.2)",
+            "a cat:0.7 AND a bird",
+        ),
+        (
+            "[PROMPT=-running]", "a cat:0.7 AND a dog, running:0.5 <lora:run:1>",
+            "a cat:0.7 AND a dog, <lora:run:1>:0.5",
+        ),
+        ("[PROMPT=-running]", "a dog, running:0.5", "a dog"),
         # Mixed: a part must name a plain word and no "-" one.
         (
             "[PROMPT=eyes,-dress]",
@@ -19324,6 +21362,33 @@ def test_prompt_sr_leaves_the_token_alone(ad_prompt, s, r, main, expected):
 
 
 @pytest.mark.parametrize(
+    ("ad_prompt", "s", "r", "expected"),
+    [
+        ("close-up", "close-up", "[PROMPT], close-up", "1girl, green eyes, smile, close-up"),
+        ("close-up", "close-up", "[PROMPT=eyes], close-up", "green eyes, close-up"),
+        # Next to a token typed in the tab, and in one with words.
+        ("[PROMPT=smile], X", "X", "[PROMPT=eyes]", "smile, green eyes"),
+        # No part has the word: nothing is left of the token.
+        ("close-up, X", "X", "([PROMPT=hat]:1.2)", "close-up"),
+        ("X", "X", "[PROMPT=hat]", ""),
+    ],
+)
+def test_a_prompt_sr_value_can_write_the_token(ad_prompt, s, r, expected):
+    # The model got "[PROMPT]" as text.
+    from adetailer.args import ADetailerArgs
+
+    runtime = _prompt_sr_script()
+    script = runtime.AfterDetailerScript()
+    p = SimpleNamespace(prompt="1girl, green eyes, smile", negative_prompt="", styles=[])
+    runtime.search_and_replace_prompt(p, r, [s, r], replace_in_main_prompt=False)
+    p.all_prompts, p.all_negative_prompts = [p.prompt], [p.negative_prompt]
+    positive, _ = script.get_prompt(
+        p, ADetailerArgs(ad_model="face_yolov8n.pt", ad_prompt=ad_prompt)
+    )
+    assert positive == [expected]
+
+
+@pytest.mark.parametrize(
     ("sr", "ad_prompt", "ad_negative", "saved", "saved_negative"),
     [
         # A part the token leaves empty is saved as typed, or pasting it
@@ -19409,6 +21474,27 @@ def _xyz_record_photo(sr):
         extra_generation_params={},
         _ad_xyz_prompt_sr=[SimpleNamespace(s=sr[0], r=sr[1])],
     )
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    ["X", "X [SEP] eyes", "[CLASS=face] a [/CLASS] X", "[CLASS=face] X [/CLASS]", "close-up, X"],
+)
+def test_a_token_an_xyz_prompt_sr_writes_pastes_back_as_the_same_prompt(prompt):
+    # Saved as an empty part, which pasted back is the whole main prompt.
+    from adetailer.args import ADetailerArgs
+
+    script = _xyz_record_runtime()
+    args = ADetailerArgs(ad_model="face_yolov8n.pt", ad_prompt=prompt)
+    script.get_args = lambda *_args: [args]
+    p = _xyz_record_photo(("a", "b"))
+    p._ad_xyz_prompt_sr = [_prompt_sr_class()("X", "[PROMPT=hat]")]
+    used = script.get_prompt(p, args)[0]
+    script.process(p, True, False, {})
+    saved = p.extra_generation_params["ADetailer prompt"]
+    del p._ad_xyz_prompt_sr
+    pasted = args.copy(update={"ad_prompt": saved})
+    assert script.get_prompt(p, pasted)[0] == used
 
 
 def test_xyz_prompt_sr_saves_as_typed_a_part_left_with_only_a_comment():
@@ -21951,7 +24037,8 @@ def test_pass_whose_checkpoint_does_not_load_warns_once_for_the_tab(left, capsys
 
     script._postprocess_image_inner(SimpleNamespace(extra_generation_params={}), pp, args)
 
-    assert len(calls) == 3
+    # Not for the other two regions: the same files would not load either.
+    assert len(calls) == 1
     err = capsys.readouterr().err
     assert err.count("could not be loaded while the pass kept") == 1
     assert "tab 1's checkpoint 'xl-model.safetensors'" in script._ad_family_note
@@ -25631,9 +27718,14 @@ def test_the_stable_known_issues_have_the_limit_found_after_beta3():
     )
     known = _readme_section("### Known issues\n", "\nMore symptoms, with what to do")
     assert "beta 3 added none" not in known
-    assert "beta 3 has no notes of its own, and the limit found after it is the last item below." in known
-    last = [line for line in known.splitlines() if line.startswith("- **")][-1]
-    assert last == _PLUS10_LIMIT_AFTER_BETA3 + ": see [Run ADetailer on an image](#run-adetailer-on-an-image)."
+    assert "beta 3 has no notes of its own." in known
+    # Fixed in plus.11.1: the limit is with the closed ones.
+    closed = _readme_section("### Known issues of plus.11\n", "\n## ")
+    last = [line for line in closed.splitlines() if line.startswith("- **")][-1]
+    assert "Fixed in plus.11.1" in last
+    assert last.startswith(
+        _PLUS10_LIMIT_AFTER_BETA3 + ": see [Run ADetailer on an image](#run-adetailer-on-an-image)."
+    )
     # The section it points at explains the same cases and the same advice.
     run = _readme_section("### Run ADetailer on an image\n", "\n### ")
     for words in (
@@ -25662,8 +27754,9 @@ def test_the_stable_notes_say_the_rare_case_of_callback_map_is_fixed():
 
 def test_the_readme_known_issues_count_those_that_come_from_plus9():
     # The README said "The first five come from plus.9 or earlier; the other
-    # known issue of plus.9 is fixed". plus.9 had five known issues: four are
-    # still the first four, the third (Styles) is now the three rare cases.
+    # known issue of plus.9 is fixed". plus.9 had five known issues: three are
+    # still the first three; plus.11.1 fixed the rest of the third (Styles) and
+    # the fourth, now with the closed ones.
     def titles(section):
         return [
             line[: line.index("**", 4) + 2]
@@ -25675,14 +27768,16 @@ def test_the_readme_known_issues_count_those_that_come_from_plus9():
     plus10 = titles(known)
     assert len(plus9) == 5
     assert plus9.index("- **Styles can still be applied twice.**") == 2
-    assert plus10[:4] == [title for title in plus9 if "Styles" not in title]
-    assert plus10[4] == "- **Styles can still be applied twice in three rare cases.**"
-    assert not set(plus10[5:]) & set(plus9)
+    closed = titles(_readme_section("### Known issues of plus.11\n", "\n## "))
+    assert len(closed) == 5
+    assert "- **Styles can still be applied twice in three rare cases.**" in closed
+    assert plus10[:3] == [t for t in plus9 if "Styles" not in t and t not in closed]
+    assert not set(plus10[3:]) & set(plus9)
+    assert not set(plus10) & set(closed)
     assert "The first five come from plus.9" not in known
     assert (
-        "The first four come from plus.9 or earlier (see [Known issues of plus.9](#known-issues-of-plus9)); "
-        "the fifth is what is left of the third known issue of plus.9, the Styles applied twice, "
-        "which beta 2 fixed apart from three rare cases."
+        "The first three come from plus.9 or earlier (see [Known issues of plus.9](#known-issues-of-plus9)). "
+        "Five known issues of plus.11 are closed: see [Known issues of plus.11](#known-issues-of-plus11)."
     ) in known
 
 
@@ -25854,7 +27949,8 @@ def _anima_helpers(data, modules=None):
     host = {} if modules is None else {"modules": modules}
     return _load_script(
         functions={
-            "_anima_reference_off", "_anima_reference_restore", "_forge_other_model_pending",
+            "_anima_reference_off", "_option_off", "_forge_other_model_pending",
+            "_replace_settings_save", "_OptionOff",
         },
         opts=SimpleNamespace(data=data),
         **host,
@@ -25883,8 +27979,9 @@ def test_anima_reference_is_off_only_for_a_pass_that_may_run_anima(
 
     assert (saved is not None) is turned_off
     if turned_off:
-        assert data["anima_do_reference"] is False
-    runtime._anima_reference_restore(saved)
+        assert not data["anima_do_reference"]
+    if saved is not None:
+        saved()
     assert data == ({} if value is None else {"anima_do_reference": value})
 
 
@@ -25953,7 +28050,7 @@ def test_anima_reference_comes_back_after_a_pass_that_fails():
         SimpleNamespace(extra_generation_params={}), pp, args
     ) is False
     # Off during both regions, back on after each one.
-    assert seen == [False, False]
+    assert [bool(v) for v in seen] == [False, False]
     assert data == {"anima_do_reference": True}
 
 
@@ -26022,9 +28119,79 @@ def test_anima_reference_is_off_when_the_pass_loads_another_model():
     )
 
     saved = runtime._anima_reference_off(p2)
-    assert data["anima_do_reference"] is False
-    runtime._anima_reference_restore(saved)
+    assert not data["anima_do_reference"]
+    if saved is not None:
+        saved()
     assert data["anima_do_reference"] is True
+
+
+def test_a_setting_changed_during_an_anima_pass_is_kept_and_saved():
+    # Another quicksetting saved every option meanwhile, this one turned off;
+    # and turned off by the user, it came back on after the pass.
+    written = []
+
+    class Options:  # as the WebUI's: an equal value is not set
+        def __init__(self):
+            self.data = {"anima_do_reference": True}
+
+        def set(self, key, value):
+            if self.data.get(key) != value:
+                self.data[key] = value
+
+        def save(self, _name):
+            written.append(dict(self.data))
+
+    opts = Options()
+    runtime = _load_script(
+        functions={
+            "_anima_reference_off", "_option_off", "_replace_settings_save",
+            "_OptionOff", "_forge_other_model_pending",
+        },
+        opts=opts,
+    )
+    p2 = SimpleNamespace(
+        sd_model=_forge_model(8, "backend.diffusion_engine.anima"), override_settings={}
+    )
+
+    saved = runtime._anima_reference_off(p2)
+    opts.save("config.json")
+    assert not opts.data["anima_do_reference"]
+    if saved is not None:
+        saved()
+    assert written == [{"anima_do_reference": True}]
+    assert opts.data == {"anima_do_reference": True}
+    assert "save" not in vars(opts)
+
+    saved = runtime._anima_reference_off(p2)
+    opts.set("anima_do_reference", False)
+    opts.save("config.json")
+    if saved is not None:
+        saved()
+    assert written[1:] == [{"anima_do_reference": False}]
+    assert opts.data == {"anima_do_reference": False}
+
+
+def test_the_pass_does_not_save_its_init_images():
+    # "Save init images when using img2img": a file of the half-done picture
+    # for each region of each picture, also in txt2img.
+    data = {"save_init_img": True}
+    opts = SimpleNamespace(data=data)
+    runtime = _load_script(
+        functions={"_option_off", "_OptionOff", "_replace_settings_save"}, opts=opts
+    )
+
+    undo = runtime._option_off("save_init_img")
+    assert not data["save_init_img"]
+    undo()
+    assert data["save_init_img"] is True
+
+    data["save_init_img"] = False
+    assert runtime._option_off("save_init_img") is None
+    opts.data = {}
+    assert runtime._option_off("save_init_img") is None
+    source = _SCRIPT_PATH.read_text(encoding="utf-8")
+    pass_at = source.index("processed = process_images(p2)")
+    assert source.rindex('_option_off("save_init_img")', 0, pass_at) > 0
 
 
 def _fix_p2_runtime(modules, opts_data=None, shared_data=None, get_i=lambda _p: 0):
@@ -26822,6 +28989,31 @@ def test_an_img2img_inpaint_gets_its_picture_back_at_its_size(
 
 
 @pytest.mark.parametrize(
+    ("params", "result"),
+    [
+        # AUTOMATIC1111 and SD.Next, then Forge Neo.
+        ({"SD upscale overlap": 64, "SD upscale upscaler": "None"}, (512, 512)),
+        ({"SD Upscale - Overlap": 64, "SD Upscale - Upscaler": "None"}, (512, 512)),
+        # Without the script the picture takes the size chosen, as before.
+        ({}, (768, 768)),
+    ],
+)
+@pytest.mark.parametrize("tabs", [1, 2])
+def test_a_tile_of_sd_upscale_comes_back_at_its_size(tmp_path, params, result, tabs):
+    # The script joins its tiles by position, each cut to the size it had: one
+    # that a tab with "Inpaint only masked" off and a separate size returned
+    # larger showed only its corner, enlarged.
+    sizes, before, after, _masks = _whole_picture_job(
+        tmp_path, size=(512, 512), tabs=tabs,
+        p={"init_images": ["tile"], "extra_generation_params": params},
+        ad_use_inpaint_width_height=True, ad_inpaint_width=768, ad_inpaint_height=768,
+    )
+    assert sizes == [(768, 768)] * tabs
+    assert before.size == (512, 512)
+    assert after.size == result
+
+
+@pytest.mark.parametrize(
     ("full_res", "soft", "separate", "result"),
     [
         (False, True, (512, 512), (1024, 1024)),
@@ -27037,9 +29229,11 @@ def test_preload_adds_the_no_huggingface_option(monkeypatch, neo):
 def test_before_ui_adds_the_xyz_axes(capsys):
     calls = []
     _load_script(
-        functions={"on_before_ui"}, make_axis_on_xyz_grid=lambda: calls.append("axes")
+        functions={"on_before_ui"},
+        new_page=lambda: calls.append("page"),
+        make_axis_on_xyz_grid=lambda: calls.append("axes"),
     ).on_before_ui()
-    assert calls == ["axes"]
+    assert calls == ["page", "axes"]
     assert capsys.readouterr().err == ""
 
 
@@ -27050,7 +29244,8 @@ def test_before_ui_goes_on_when_the_xyz_axes_fail(capsys):
         raise RuntimeError("no grid here")
 
     _load_script(
-        functions={"on_before_ui"}, make_axis_on_xyz_grid=broken, traceback=traceback
+        functions={"on_before_ui"}, new_page=lambda: None,
+        make_axis_on_xyz_grid=broken, traceback=traceback,
     ).on_before_ui()
     err = capsys.readouterr().err
     assert "[-] ADetailer: xyz_grid error:" in err
@@ -27110,9 +29305,18 @@ def test_the_panel_gets_the_text_encoders():
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "WebuiInfo"
     ]
     (given,) = [k.value for k in info.keywords if k.arg == "text_encoders_list"]
-    assert f"{ast.unparse(given)} = _get_forge_text_encoders()" in [
-        ast.unparse(node) for node in ui.body
-    ]
+    lines = [ast.unparse(node) for node in ui.body]
+    assert f"{ast.unparse(given)} = choices['text encoder']" in lines
+    assert "choices = _panel_choices()" in lines
+    runtime = _load_script(
+        functions={"_panel_choices"},
+        modules=SimpleNamespace(
+            sd_models=SimpleNamespace(checkpoint_tiles=lambda use_short: ["a"]),
+            shared_items=SimpleNamespace(sd_vae_items=lambda: ["b"]),
+        ),
+        _get_forge_text_encoders=lambda: ["one", "two"], schedulers=[],
+    )
+    assert runtime._panel_choices()["text encoder"] == ["one", "two"]
 
 
 # Debugging round 2 of plus.11, documents.
@@ -27665,6 +29869,28 @@ def test_a_skip_while_the_model_loads_survives_a_failure_before_the_sampling():
     assert pp.image.tobytes() == before.tobytes()
 
 
+def test_a_stop_request_keeps_the_sample_that_another_extension_puts_meanwhile():
+    # ControlNet puts its own while the pass begins: with a click on Interrupt
+    # it was passed over, and the map worked on the negative prompt too.
+    host = _StopHost()
+    host.interrupt()
+    runtime = _load_runtime(state=host.state)
+    p2 = host.i2i(Image.new("RGB", (8, 8)))
+    undo = runtime._finish_despite_stop(p2)
+    calls = []
+
+    def controlnet_sample(*_args, **_kwargs):
+        calls.append(host.state.stopping_generation)
+
+    p2.sample = controlnet_sample  # in process(), before init()
+    p2.init()
+    assert p2.sample is not controlnet_sample
+    p2.sample()
+    undo()
+    assert calls == [True]
+    assert vars(p2)["sample"] is controlnet_sample
+
+
 def test_a_skip_of_an_earlier_pass_does_not_come_back():
     # p2 and its hooks serve every region: only a skip made now counts.
     host = _StopHost()
@@ -27809,6 +30035,38 @@ def test_dynamic_denoise_looks_at_the_box_of_its_own_region(j, side):
     assert p2.denoising_strength == pytest.approx(0.4 * (1 - (side / 1000) ** 2) ** 2)
 
 
+@pytest.mark.parametrize(
+    ("denoise_strength", "bbox", "expected"),
+    [
+        # Nearly the whole picture, and all of it: 0.000003 and 0.
+        (0.4, [0, 0, 1023, 1023], 0.01),
+        (0.4, [0, 0, 1024, 1024], 0.01),
+        # Never above the slider.
+        (0.005, [0, 0, 1024, 1024], 0.005),
+        (0.0, [0, 0, 1024, 1024], 0.0),
+        # Untouched.
+        (0.4, [0, 0, 512, 512], None),
+    ],
+)
+def test_the_pass_strength_never_gets_near_zero(denoise_strength, bbox, expected):
+    # With "do exactly the amount of steps the slider specifies" the WebUI
+    # divides the steps by the strength: millions of them, or no memory left.
+    from adetailer.opts import dynamic_denoise_strength
+
+    script = _load_script(
+        methods={"get_dynamic_denoise_strength"},
+        opts=SimpleNamespace(data={"ad_dynamic_denoise_power": 2}),
+        dynamic_denoise_strength=dynamic_denoise_strength,
+    ).AfterDetailerScript()
+    size = (1024, 1024)
+
+    result = script.get_dynamic_denoise_strength(denoise_strength, bbox, size)
+
+    if expected is None:
+        expected = pytest.approx(0.4 * 0.75**2)
+    assert result == expected
+
+
 # Debugging round 4 of plus.11: what the documents said without its exceptions.
 
 
@@ -27947,3 +30205,528 @@ def test_the_docs_say_which_incomplete_names_file_is_used(
         assert "only the last classes" in text
         assert "without a message" in text[text.index("only the last classes"):]
         assert "not in the CLASSES list" in text
+
+
+@pytest.mark.parametrize("size", [(256, 256), (512, 512), (1024, 1024)])
+def test_only_masked_with_a_mask_of_another_size_keeps_the_painted_face(size):
+    # Forge Neo takes a mask of half the size, and gives p.paste_to on the
+    # picture: cut from the mask as it was, no face was ever in it.
+    scale = size[0] / 512
+    mask = Image.new("L", size, 0)
+    mask.paste(255, tuple(int(v * scale) for v in _FACE_BOXES[0]))
+    script = _class_prompt_script(
+        is_img2img_inpaint=lambda _p: True, is_inpaint_only_masked=lambda _p: True
+    )
+    script.get_image_mask = lambda p: p.image_mask
+    p = SimpleNamespace(
+        image_mask=mask, init_images=[Image.new("RGB", (512, 512))],
+        paste_to=(100, 50, 200, 200),
+    )
+
+    area = script.get_painted_area(p)
+
+    assert area.size == (200, 200)
+    assert area.getbbox() == (0, 0, 10, 60)
+
+
+def test_a_file_that_cannot_be_copied_does_not_stop_the_pass():
+    # Gradio 3's gr.File in another script gives a tempfile wrapper, whose
+    # copy raises KeyError.
+    class Wrapper:
+        def __copy__(self):
+            raise KeyError("file")
+
+    script = _load_script(methods={"script_args_copy"}, copy=copy).AfterDetailerScript()
+    given, values = Wrapper(), [1, 2]
+    copied = script.script_args_copy((given, values, None))
+    assert copied[0] is given
+    assert copied[1:] == (values, None)
+    assert copied[1] is not values
+
+
+def test_the_step_images_of_skip_img2img_have_the_users_steps_and_sampler(tmp_path):
+    named = []
+
+    class FilenameGenerator:
+        def __init__(self, p, *_args, **_kwargs):
+            self.p = p
+
+        def apply(self, _pattern):
+            return f"{self.p.sampler_name}-{self.p.steps}"
+
+    script = _load_script(
+        methods={"save_image"}, get_i=lambda _p: 0, copy=copy,
+        opts=SimpleNamespace(
+            data={"ad_save_previews": True, "ad_save_images_dir": str(tmp_path)},
+            samples_format="png", save_to_dirs=True,
+            directories_filename_pattern="[sampler]-[steps]",
+        ),
+        images=SimpleNamespace(
+            FilenameGenerator=FilenameGenerator,
+            save_image=lambda **kw: named.append((kw["path"], kw["p"].steps, kw["info"])),
+        ),
+        AD_EXTRA_SUBDIR="adetailer-steps",
+    ).AfterDetailerScript()
+    script.get_seed = lambda _p: (1, 2)
+    script.infotext = lambda p: f"Steps: {p.steps}"
+    p = SimpleNamespace(
+        all_prompts=["x"], prompt="x", steps=1, sampler_name="Euler",
+        _ad_orig=SimpleNamespace(steps=25, sampler_name="DPM++ 2M"),
+    )
+    script.save_image(
+        p, Image.new("RGB", (4, 4)), condition="ad_save_previews", suffix="-ad-preview-1"
+    )
+
+    folder = tmp_path / "DPM++ 2M-25" / "adetailer-steps"
+    assert named == [(str(folder), 25, "Steps: 1")]
+    assert (p.steps, p.sampler_name) == (1, "Euler")  # the job's own
+
+
+def test_a_run_on_an_image_lists_the_networks_of_every_region_and_its_own_steps(tmp_path):
+    from adetailer.args import ADetailerArgs
+
+    saved, extra = [], []
+
+    class FilenameGenerator:
+        def __init__(self, _p, seed, *_args, **_kwargs):
+            self.seed = seed
+
+        def apply(self, pattern):
+            return pattern.replace("[seed_first]", str(self.seed))
+
+    script = _standalone_runtime(
+        tmp_path, copy=copy,
+        opts=SimpleNamespace(
+            samples_format="png", save_to_dirs=True, outdir_samples=str(tmp_path),
+            directories_filename_pattern="[seed_first]", data={},
+        ),
+        images=SimpleNamespace(
+            FilenameGenerator=FilenameGenerator,
+            save_image=lambda _image, path, _name, **kw: saved.append((path, kw)),
+        ),
+    ).AfterDetailerScript()
+    script._standalone_infotext_p = lambda p: extra.append(p._ad_pass_values()) or p
+    script.get_steps = lambda _p, args: args.ad_steps
+    script.get_cfg_scale = lambda _p, args: args.ad_cfg_scale
+    script.get_sampler = lambda _p, args: args.ad_sampler
+    script.get_scheduler = lambda _p, _args: {"scheduler": "Karras"}
+
+    def inner(p, pp, _args, n=0):
+        # What the WebUI wrote: the last region's networks only.
+        pp.image = Image.new("RGB", (64, 64))
+        pp.image.info["parameters"] = (
+            'man\nSteps: 12, Seed: 5, Lora hashes: "two: b2", Version: 1.10'
+        )
+        p.extra_generation_params["Lora hashes"] = "one: a1, two: b2"
+        p.extra_generation_params["TI hashes"] = "eyes: c3"
+        return True
+
+    script._postprocess_image_inner = inner
+    args = ADetailerArgs(ad_steps=12, ad_cfg_scale=3.5, ad_sampler="Euler")
+    result, _status = script.run_detailer_on_image(
+        Image.new("RGB", (64, 64)), args, save=True
+    )
+
+    assert result.info["parameters"] == (
+        'man\nSteps: 12, Seed: 5, Lora hashes: "one: a1, two: b2", '
+        'TI hashes: "eyes: c3", Version: 1.10'
+    )
+    ((path, given),) = saved
+    # The folder has the seed, and the WebUI adds no other one.
+    assert Path(path).parent.name == "ADetailer-Inpaint"
+    assert Path(path).name.isdigit()
+    assert given["save_to_dirs"] is False
+    assert "seed" not in given
+    assert extra == [{
+        "steps": 12, "cfg_scale": 3.5, "sampler_name": "Euler",
+        "denoising_strength": 0.4, "scheduler": "Karras",
+    }]
+
+
+def test_the_files_of_a_run_on_an_image_record_the_values_of_the_pass():
+    script = _load_script(methods={"_standalone_infotext_p"}, shared=None).AfterDetailerScript()
+    shell = _standalone_shell()
+    shell.steps = 28
+    shell._ad_pass_values = lambda: {
+        "steps": 12, "sampler_name": "Euler", "denoising_strength": 0.4,
+    }
+    named = script._standalone_infotext_p(shell)
+    assert (named.steps, named.sampler_name) == (12, "Euler")
+    assert named.extra_generation_params["Denoising strength"] == 0.4
+    assert shell.steps == 28
+    assert "Denoising strength" not in shell.extra_generation_params
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_step_images_keep_the_comments_that_forge_neo_saves(on):
+    given = []
+    script = _load_script(
+        methods={"infotext"}, get_i=lambda _p: 1,
+        opts=SimpleNamespace(save_prompt_comments=on),
+        create_infotext=lambda _p, prompts, *_args, **kw: given.append((prompts, kw)) or "x",
+    ).AfterDetailerScript()
+    p = SimpleNamespace(
+        all_prompts=["a cat", "a dog"], all_seeds=[1, 2], all_subseeds=[1, 2],
+        _all_prompts_c=["a cat # note", "a dog"], _all_negative_prompts_c=["bad # x", "bad"],
+    )
+    assert script.infotext(p) == "x"
+    assert given == [
+        (p._all_prompts_c, {"all_negative_prompts": p._all_negative_prompts_c})
+        if on else (p.all_prompts, {})
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tab", "append", "face"),
+    [
+        # The LoRA is for the face alone: nothing went, so nothing is added.
+        ("[CLASS=face] <lora:skin:0.6> [/CLASS] [CLASS=hand] five [/CLASS]",
+         "sharp, detailed", "<lora:skin:0.6> , sharp, detailed"),
+        ("[CLASS=face] smile [/CLASS] [CLASS=hand] five [/CLASS]", "sharp", "smile , sharp"),
+        # The weight that ends a block, with text of the same part after it.
+        ("[CLASS=face][PROMPT][/CLASS][CLASS=hand]five[/CLASS], detailed", "",
+         "a girl:0.7 AND red hair, detailed:0.5"),
+        ("[CLASS=face][PROMPT][/CLASS][CLASS=hand]five[/CLASS]", "sharp",
+         "a girl:0.7 AND red hair, sharp:0.5"),
+        ("[PROMPT], sharp [CLASS=hand], five:0.3[/CLASS], end", "",
+         "a girl:0.7 AND red hair, sharp, end:0.5"),
+        ("[PROMPT] [CLASS=hand], at 8:30[/CLASS], end", "", "a girl:0.7 AND red hair, end:0.5"),
+        # A token that matched nothing, with a LoRA or in a block.
+        ("old AND [PROMPT=nails]:0.6 <lora:x:1>", "", "old <lora:x:1>"),
+        ("old AND <lora:x:1> [PROMPT=nails]:0.6", "", "old <lora:x:1>"),
+        ("[PROMPT=nails]:0.6 <lora:x:1> AND old", "", "<lora:x:1>old"),
+        ("old [CLASS=face] AND [PROMPT=nails]:0.6 [/CLASS]", "", "old"),
+        ("old AND [CLASS=face] [PROMPT=nails]:0.6 [/CLASS]", "", "old"),
+        ("[CLASS=face][PROMPT=nails], smile[/CLASS] detailed", "", "smile detailed"),
+        # A weight typed right after the token takes the place of the main one.
+        ("[PROMPT]:0.8 AND detailed:0.4", "",
+         "a girl:0.7 AND red hair:0.8 AND detailed:0.4"),
+        ("[PROMPT]:0.8 [CLASS=hand]five[/CLASS]", "", "a girl:0.7 AND red hair:0.8"),
+        ("[CLASS=face][PROMPT], sharp[/CLASS]:0.8", "", "a girl:0.7 AND red hair, sharp:0.8"),
+        # Also with a comma after it, also with the block of this region.
+        ("[PROMPT]:0.8, [CLASS=hand]five[/CLASS]", "", "a girl:0.7 AND red hair:0.8"),
+        ("[PROMPT]:0.8, [CLASS=hand]five[/CLASS]", "sharp", "a girl:0.7 AND red hair, sharp:0.8"),
+        ("[PROMPT]:0.8, [CLASS=face]smile[/CLASS]", "", "a girl:0.7 AND red hair, smile:0.8"),
+        ("old AND wall, 16:9, [CLASS=face]smile[/CLASS]", "", "old AND wall, 16:9, smile"),
+        ("[PROMPT]:0.8, [CLASS=hand]five[/CLASS] AND old", "",
+         "a girl:0.7 AND red hair:0.8 AND old"),
+        # A main prompt with a weight in each of two blocks.
+        ("[CLASS=face][PROMPT], smile[/CLASS][CLASS=hand][PROMPT], five[/CLASS]", "",
+         "a girl:0.7 AND red hair, smile:0.5"),
+        ("[CLASS=face][PROMPT=girl], smile[/CLASS][CLASS=hand][PROMPT=hair][/CLASS]", "",
+         "a girl, smile:0.7"),
+        # One part of the main prompt, in a block: its weight stays last too.
+        ("[CLASS=face][PROMPT=girl][/CLASS][CLASS=hand]five[/CLASS]", "sharp",
+         "a girl, sharp:0.7"),
+        ("[CLASS=face][PROMPT=girl][/CLASS][CLASS=hand]five[/CLASS], end", "",
+         "a girl, end:0.7"),
+        # The added text of a BREAK side that went, before another part.
+        ("old BREAK [CLASS=hand]five[/CLASS] AND new:0.6", "sharp",
+         "old AND new, sharp:0.6"),
+        # An added text with parts of its own.
+        ("[CLASS=hand]five[/CLASS] AND smile:0.6", "sharp:0.4 AND soft",
+         "smile, sharp:0.4 AND soft"),
+        # A group in which nothing is left goes, not the one around it.
+        ("(([CLASS=hand]five[/CLASS] BREAK [CLASS=hand]nails[/CLASS]) BREAK smile:1.3), end",
+         "", "(smile:1.3), end"),
+        ("(smile BREAK ([CLASS=hand]five[/CLASS] BREAK [CLASS=hand]nails[/CLASS]))", "",
+         "(smile)"),
+        ("(old BREAK [CLASS=hand]five[/CLASS]:1.2) BREAK new", "", "(old:1.2) BREAK new"),
+    ],
+)
+def test_weights_and_added_text_around_class_blocks(tab, append, face):
+    cell, _pasted = _sr_cell(
+        {"ad_prompt": tab, "ad_prompt_append": append}, ("unused", "word"),
+        main_too=False, main="a girl:0.7 AND red hair:0.5", classes=("face", "hand"),
+    )
+    assert " ".join(cell[0][0].split()) == face
+
+
+def test_an_append_of_an_earlier_generation_is_forgotten():
+    # The same words typed in the prompt box: they are the last part's own.
+    from adetailer.args import ADetailerArgs
+
+    blocks = "[CLASS=face] smile [/CLASS]:0.7 AND [CLASS=hand] five [/CLASS]"
+    script = _load_script(
+        methods=_INLINE_PROMPT_METHODS, functions=_INLINE_PROMPT_FUNCTIONS,
+        assigns=_INLINE_PROMPT_ASSIGNS, opts=SimpleNamespace(data={}),
+        scripts=SimpleNamespace(scripts_data=[]), is_img2img_inpaint=lambda _p: False,
+        get_i=lambda _p: 0,
+    ).AfterDetailerScript()
+    p = SimpleNamespace(
+        iteration=0, batch_size=1, prompt="x", negative_prompt="",
+        all_prompts=["x"], all_negative_prompts=[""], extra_generation_params={},
+    )
+
+    def prompt(**tab):
+        (text,), _negative = script.get_prompt(p, ADetailerArgs(ad_model="f.pt", **tab))
+        return text, script._ad_added_texts[text]
+
+    added = prompt(ad_prompt=f"{blocks}:0.5", ad_prompt_append="sharp")
+    assert added == (f"{blocks}, sharp:0.5", ("sharp", False))
+    assert prompt(ad_prompt=f"{blocks}, sharp:0.5") == (added[0], ("", False))
+
+
+def test_a_tab_skipped_for_a_wrong_value_keeps_the_others_in_their_place(capsys):
+    # The parameters of the 2nd tab were saved as the 1st one's.
+    from adetailer.args import ADetailerArgs, SkipImg2ImgOrig
+
+    runtime = _load_script(
+        methods={"process", "is_ad_enabled", "set_skip_img2img", "get_args", "extra_params"},
+        opts=SimpleNamespace(data={}), is_img2img_inpaint=lambda _p: False,
+        ADetailerArgs=ADetailerArgs, SkipImg2ImgOrig=SkipImg2ImgOrig,
+        suffix=_ui_suffix(), ordinal=str, __version__="test",
+    )
+    p = SimpleNamespace(
+        prompt="a photo", negative_prompt="", init_images=[object()], steps=20,
+        sampler_name="Euler a", width=832, height=1216, extra_generation_params={},
+    )
+    wrong = {"ad_model": "hand_yolov8n.pt", "ad_confidence": 50}
+    runtime.AfterDetailerScript().process(
+        p, True, False, wrong, {"ad_model": "face_yolov8n.pt"}
+    )
+    params = p.extra_generation_params
+    assert "ADetailer model" not in params
+    assert params["ADetailer model 2nd"] == "face_yolov8n.pt"
+    assert "ValidationError" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("exact", "steps", "expected"), [(True, 20, 20 / 990), (False, 20, 0.01), (True, 5, 0.01)]
+)
+def test_dynamic_denoise_stays_within_the_models_own_steps(exact, steps, expected):
+    # "do exactly the amount of steps the slider specifies": over 1000 steps
+    # DDIM and UniPC stopped, and the region was not redrawn.
+    from adetailer.opts import dynamic_denoise_strength
+
+    strength = _load_script(
+        methods={"get_dynamic_denoise_strength"},
+        opts=SimpleNamespace(
+            data={"ad_dynamic_denoise_power": 3.0}, img2img_fix_steps=exact
+        ),
+        dynamic_denoise_strength=dynamic_denoise_strength,
+    ).AfterDetailerScript.get_dynamic_denoise_strength(
+        0.4, [0, 0, 800, 600], (800, 600),
+        SimpleNamespace(ad_dynamic_denoise_power=0.0), steps,
+    )
+    assert strength == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_soft_inpainting_is_read_from_the_pass(on):
+    soft_inpaints = _load_script(functions={"_soft_inpaints"})._soft_inpaints
+    script = SimpleNamespace(filename="scripts/soft_inpainting.py", args_from=2)
+    p = SimpleNamespace(
+        scripts=SimpleNamespace(alwayson_scripts=[script]), script_args=[0, "x", on, 1.0]
+    )
+    assert soft_inpaints(p) is on
+    assert not soft_inpaints(SimpleNamespace())
+
+
+def test_an_append_with_a_weight_and_a_trigger_is_remembered_as_it_was_added():
+    # Joined with a comma, "sharp:0.6, trig" was not the text in the prompt.
+    cell, _pasted = _sr_cell(
+        {"ad_prompt": "[CLASS=hand]five[/CLASS]", "ad_prompt_append": "sharp:0.6"},
+        ("unused", "word"), main_too=False, main="a girl", classes=("face", "hand"),
+    )
+    assert " ".join(cell[0][0].split()) == "a girl, sharp:0.6"
+
+
+@pytest.mark.parametrize("main_too", [False, True])
+@pytest.mark.parametrize(
+    ("tab", "used"),
+    [
+        ({"ad_prompt_append": "detailed"}, "red hair, soft, detailed:0.5"),
+        ({"ad_prompt_append": ""}, "red hair, soft:0.5"),
+    ],
+)
+def test_an_xyz_cell_with_one_part_of_the_main_prompt_and_an_append_pastes_back(
+    main_too, tab, used
+):
+    # Saved as "red hair, soft:0.5": pasted back, the append came after the
+    # weight, which the model then read as text.
+    cell, pasted = _sr_cell(
+        {"ad_prompt": "[PROMPT=red], sharp", **tab}, ("sharp", "soft"),
+        main_too=main_too, main="a girl:0.7 AND red hair:0.5",
+    )
+    assert cell[0] == [used]
+    assert pasted[0] == [used]
+
+
+@pytest.mark.parametrize(
+    ("main", "spec", "brought"),
+    [
+        ("a girl, smile AND beach, sunset:0.4 <lora:x:0.8>", "-beach, -sunset",
+         "a girl, smile <lora:x:0.8>"),
+        ("beach <lora:x:1> AND a girl:0.9", "-beach", "<lora:x:1> a girl:0.9"),
+        ("a AND beach <lora:x:1>:0.3 AND c", "-beach", "a <lora:x:1> AND c"),
+        ("a:0.7 AND b, c:0.5 <lora:x:1>", "-c", "a:0.7 AND b, <lora:x:1>:0.5"),
+        ("<lora:x:1> beach", "-beach", "<lora:x:1>"),
+        # Nor is a side of a BREAK: 75 empty tokens.
+        ("a girl, smile BREAK beach <lora:x:1> BREAK sunset", "-beach",
+         "a girl, smile <lora:x:1> BREAK sunset"),
+        ("beach <lora:x:1> BREAK a girl", "-beach", "<lora:x:1> a girl"),
+        ("a girl BREAK beach <lora:x:1>:0.7 AND b", "-beach", "a girl <lora:x:1> :0.7 AND b"),
+        ("a AND beach <lora:x:1> BREAK beach:0.3", "-beach", "a <lora:x:1>"),
+        ("a girl BREAK beach BREAK sunset", "-beach", "a girl BREAK sunset"),
+        # Two of them, with a comma.
+        ("a girl AND beach, <lora:x:1>, <lora:y:1>", "-beach",
+         "a girl <lora:x:1> <lora:y:1>"),
+        ("a girl BREAK beach, <lora:x:1>, <lora:y:1> BREAK sunset", "-beach",
+         "a girl <lora:x:1> <lora:y:1> BREAK sunset"),
+    ],
+)
+def test_a_part_of_the_main_prompt_left_with_a_lora_only_is_no_prompt(main, spec, brought):
+    runtime = _load_script(
+        functions={"_filter_main_prompt", "_split_prompt_pieces"},
+    )
+    assert runtime._filter_main_prompt(main, spec) == brought
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_the_image_before_adetailer_is_kept_when_a_later_tab_fails(before):
+    script = _manual_mode_script({"ad_manual_mode": False})
+    saved = []
+    script.save_image = lambda _p, image, *, condition, suffix: saved.append(
+        (suffix, image.getpixel((0, 0)))
+    )
+
+    def inpaint(_p, pp, _args, n=0):
+        if before and n == 0:
+            pp.image = Image.new("RGB", pp.image.size, "red")
+            return True
+        raise RuntimeError("CUDA out of memory")
+
+    script._postprocess_image_inner = inpaint
+    script.get_args = lambda *_args: [SimpleNamespace(need_skip=lambda: False)] * 2
+    p = SimpleNamespace(
+        init_images=[Image.new("RGB", (64, 64))], width=64, height=64,
+        steps=30, sampler_name="DPM++ 2M", extra_generation_params={},
+        batch_index=0, batch_size=1, seed=1, scripts=None,
+    )
+    script.process(p, True, False, {}, {})
+    pp = SimpleNamespace(image=Image.new("RGB", (64, 64)))
+    with pytest.raises(RuntimeError):
+        script.postprocess_image(p, pp, True, False, {}, {})
+    # Nothing was changed yet: the WebUI's own file is that image.
+    kept = [("-ad-before", (0, 0, 0))] if before else []
+    assert [entry for entry in saved if entry[0] == "-ad-before"] == kept
+
+
+@pytest.mark.parametrize("is_api", [True, False])
+def test_a_generation_marks_the_tabs_it_reads(is_api):
+    # Started with Shift+Enter or the gallery's button: a field changed while it
+    # ran changed the pictures still to come.
+    script = _manual_mode_script({"ad_manual_mode": False})
+    tab = {"ad_model": "None"}
+    p = SimpleNamespace(
+        init_images=[], width=64, height=64, steps=30, sampler_name="Euler",
+        extra_generation_params={}, scripts=None, is_api=is_api,
+    )
+    script.process(p, True, False, tab)
+    assert ("is_api" in tab) is not is_api
+
+
+def test_a_null_setting_counts_as_its_default(tmp_path):
+    from adetailer.args import BBOX_SORTBY, BBOX_SORTBY_MORE
+    from adetailer.common import PredictOutput
+    from adetailer.mask import sort_bboxes
+
+    opts = SimpleNamespace(data={
+        "ad_max_models": None, "ad_bbox_sortby": None, "ad_dynamic_denoise_power": None,
+    })
+    runtime = _load_script(
+        methods={"sort_bboxes", "get_dynamic_denoise_strength"}, functions={"_max_tabs"},
+        opts=opts, sort_bboxes=sort_bboxes, dynamic_denoise_strength=None,
+        BBOX_SORTBY=BBOX_SORTBY, BBOX_SORTBY_MORE=BBOX_SORTBY_MORE,
+    )
+    assert runtime._max_tabs() == 4
+    opts.data["ad_max_models"] = 30
+    assert runtime._max_tabs() == 15
+    script = runtime.AfterDetailerScript()
+    pred = PredictOutput(bboxes=[[0, 0, 5, 5]], masks=[Image.new("L", (8, 8))])
+    assert script.sort_bboxes(pred).bboxes == [[0, 0, 5, 5]]
+    assert script.get_dynamic_denoise_strength(
+        0.4, [0, 0, 5, 5], (8, 8), SimpleNamespace(ad_dynamic_denoise_power=0.0)
+    ) == 0.4
+
+
+@pytest.mark.parametrize("typed", ['"{}"', " {}", None, "{}"])
+def test_the_folder_of_the_step_images_can_be_in_quotes(tmp_path, typed):
+    folder = tmp_path / "steps here"
+    saved = []
+    script = _load_script(
+        methods={"save_image", "_pattern_folder"},
+        opts=SimpleNamespace(
+            data={"on": True, "ad_save_images_dir": typed and typed.format(folder)},
+            samples_format="png",
+        ),
+        images=SimpleNamespace(save_image=lambda **kw: saved.append(Path(kw["path"]))),
+        get_i=lambda _p: 0, copy=copy, AD_EXTRA_SUBDIR="adetailer-steps",
+        clear_xmp_orientation=lambda image: image,
+    ).AfterDetailerScript()
+    script.infotext = lambda _p: ""
+    script.get_seed = lambda _p: (1, 1)
+    p = SimpleNamespace(
+        all_prompts=["x"], prompt="x", outpath_samples=str(tmp_path / "own"),
+    )
+    script.save_image(p, Image.new("RGB", (8, 8)), condition="on", suffix="-ad-step-1")
+    expected = folder if typed else tmp_path / "own"
+    assert saved == [expected / "adetailer-steps"]
+
+
+def test_the_vae_of_an_xyz_axis_stays_in_the_main_model(monkeypatch):
+    # Forge Neo's 'VAE ("state_dict" only)' puts it there once, at the start of
+    # the job, and takes it out of the model loaded at the end. A tab with its
+    # own checkpoint had the main model loaded again without it, or left its
+    # own there: "Error(s) in loading state_dict", and no result.
+    names = ("modules", "modules.processing", "modules.sd_vae", "backend", "backend.utils")
+    made = {name: ModuleType(name) for name in names}
+    for name, module in made.items():
+        monkeypatch.setitem(sys.modules, name, module)
+        if "." in name:
+            setattr(made[name.split(".")[0]], name.split(".")[1], module)
+    sd_vae, processing = made["modules.sd_vae"], made["modules.processing"]
+    made["backend.utils"].load_torch_file = lambda file: f"weights of {file}"
+    sd_vae.base_vae, processing._overridden_modules = None, None
+    sd_vae._load_vae_dict = lambda model, weights: setattr(model, "vae", weights)
+    data = SimpleNamespace(forge_loading_parameters={"c": "main"}, forge_hash="", sd_model=None)
+
+    def reload():
+        if data.forge_hash != str(data.forge_loading_parameters):
+            name = data.forge_loading_parameters["c"]
+            data.sd_model = SimpleNamespace(name=name, vae=f"own of {name}")
+            runtime._job_vae_again(data.sd_model)  # the WebUI's callback
+            data.forge_hash = str(data.forge_loading_parameters)
+        return data.sd_model
+
+    runtime = _load_script(
+        functions={
+            "_job_vae_file", "_note_job_vae", "_job_vae_again", "_main_model_for_job_vae",
+            "_forge_other_model_pending",
+        },
+        assigns={"_JOB_VAE"},
+        modules=SimpleNamespace(
+            sd_models=SimpleNamespace(model_data=data, forge_model_reload=reload)
+        ),
+    )
+    reload()
+    runtime._note_job_vae()
+    assert not runtime._JOB_VAE  # a job without it: nothing to keep
+
+    sd_vae.base_vae, processing._overridden_modules = {"w": 1}, ["x.vae"]
+    data.sd_model.vae = "weights of x.vae"
+    runtime._note_job_vae()
+    data.forge_loading_parameters = {"c": "tab"}
+    assert reload().vae == "own of tab"
+    data.forge_loading_parameters = {"c": "main"}
+    runtime._note_job_vae()  # run again after the pass
+    runtime._main_model_for_job_vae()
+    assert (data.sd_model.name, data.sd_model.vae) == ("main", "weights of x.vae")
+
+    # The WebUI has taken it out: a later job gets the model as it is.
+    sd_vae.base_vae, processing._overridden_modules = None, None
+    data.forge_hash = ""
+    assert reload().vae == "own of main"
+    runtime._note_job_vae()
+    assert not runtime._JOB_VAE

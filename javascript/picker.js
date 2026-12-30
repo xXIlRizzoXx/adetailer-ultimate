@@ -196,7 +196,6 @@
         const n = data.boxes.length;
         const picked = parseNumbers(field.value, n);
         const key = [
-            output.querySelector("." + LAYER_CLASS) ? 1 : 0,
             JSON.stringify(data.boxes),
             data.w,
             data.h,
@@ -206,7 +205,8 @@
             Math.round(rect.width),
             Math.round(rect.height),
         ].join("|");
-        if (output._adPickKey === key) return;
+        // Not when the boxes are gone, as after a look at another page.
+        if (output._adPickKey === key && output.querySelector("." + LAYER_CLASS)) return;
         output._adPickKey = key;
 
         removeLayer(output);

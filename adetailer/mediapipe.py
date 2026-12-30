@@ -212,7 +212,8 @@ def _ensure_model(name: str, url: str, min_bytes: int = 1024) -> str | None:
     try:
         _MODEL_DIR.mkdir(parents=True, exist_ok=True)
     except Exception:  # noqa: BLE001
-        return None
+        # An extension folder that this user cannot write to.
+        return _not_obtained(name, url)
 
     # Unique temp name (per process) so two concurrent first-use downloads can't
     # interleave into one shared .part and produce a >min_bytes but corrupt file.
@@ -270,6 +271,11 @@ def _ensure_model(name: str, url: str, min_bytes: int = 1024) -> str | None:
         tmp.unlink(missing_ok=True)
     except Exception:  # noqa: BLE001
         pass
+    return _not_obtained(name, url)
+
+
+def _not_obtained(name: str, url: str) -> None:
+    """Say, in the console, that a model file could not be had."""
     if name in _DOWNLOAD_FAILED:
         _say_still_missing(name)
         return None
@@ -856,6 +862,16 @@ def _unclamp_edge_boxes(detector, arr: np.ndarray, bboxes: list[list[float]]) ->
             ]
 
 
+def _clip_boxes(bboxes: list[list[float]], size: tuple[int, int]) -> None:
+    """Keep the boxes inside the image. The part of a face past an edge counted
+    in its area: for "Dynamic denoise by area", the largest faces ("Mask only
+    the top k", the sorting) and "Mask max area ratio"."""
+    width, height = size
+    for box in bboxes:
+        box[0::2] = [min(max(x, 0.0), float(width)) for x in box[0::2]]
+        box[1::2] = [min(max(y, 0.0), float(height)) for y in box[1::2]]
+
+
 def mediapipe_face_detection(
     model_type: int, image: Image.Image, confidence: float = 0.3
 ) -> PredictOutput[float]:
@@ -894,6 +910,7 @@ def mediapipe_face_detection(
         if not bboxes:
             return PredictOutput()
         _unclamp_edge_boxes(detector, arr, bboxes)
+        _clip_boxes(bboxes, image.size)
         masks = create_mask_from_bbox(bboxes, image.size)
         preview = draw_preview(image.convert("RGB").copy(), bboxes, masks)
         return PredictOutput(
@@ -927,6 +944,7 @@ def mediapipe_face_detection(
             score = detection.score
             confidences.append(float(score[0]) if len(score) else 1.0)
             bboxes.append([x1, y1, x2, y2])
+        _clip_boxes(bboxes, image.size)
         masks = create_mask_from_bbox(bboxes, image.size)
         return PredictOutput(
             bboxes=bboxes,

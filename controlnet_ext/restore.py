@@ -36,15 +36,42 @@ class CNHijackRestore:
             img2img.process_batch = self.orig_img2img
 
 
+_ALLOW = "control_net_allow_script_control"
+
+
 @contextmanager
 def cn_allow_script_control():
-    orig = False
-    if "control_net_allow_script_control" in shared.opts.data:
-        try:
-            orig = shared.opts.data["control_net_allow_script_control"]
-            shared.opts.data["control_net_allow_script_control"] = True
-            yield
-        finally:
-            shared.opts.data["control_net_allow_script_control"] = orig
-    else:
+    """ControlNet lets another script set its units during the pass. Settings
+    saved meanwhile (a quicksetting changed in the page) are written with the
+    user's own value of that option."""
+    opts = shared.opts
+    if _ALLOW not in opts.data:
         yield
+        return
+    orig = opts.data[_ALLOW]
+    own = vars(opts).get("save") if hasattr(opts, "save") else None
+    save = getattr(opts, "save", None)
+
+    def save_with_the_users_value(*args, **kwargs):
+        during = opts.data.get(_ALLOW)
+        if during is True:
+            opts.data[_ALLOW] = orig
+        try:
+            return save(*args, **kwargs)
+        finally:
+            opts.data[_ALLOW] = during
+
+    try:
+        if save is not None:
+            opts.save = save_with_the_users_value
+        opts.data[_ALLOW] = True
+        yield
+    finally:
+        # A value set from the page meanwhile stays.
+        if opts.data.get(_ALLOW) is True:
+            opts.data[_ALLOW] = orig
+        if save is not None:
+            if own is None:
+                del opts.save
+            else:
+                opts.save = own

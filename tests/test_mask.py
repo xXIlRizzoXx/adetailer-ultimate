@@ -25,6 +25,7 @@ from adetailer.mask import (
     parse_indices,
     SortBy,
     sort_bboxes,
+    visible_mask_blur,
 )
 
 
@@ -330,6 +331,72 @@ class TestIsAllBlack:
         img = np.full((4, 10, 10), 0.5, dtype=np.float32)
         with pytest.raises(cv2.error):
             is_all_black(img)
+
+
+def _host_blur(mask, blur):
+    """The mask as the WebUI blurs it (AUTOMATIC1111: in two steps)."""
+    arr, size = np.array(mask), 2 * int(2.5 * blur + 0.5) + 1
+    if not blur:
+        return arr
+    arr = cv2.GaussianBlur(arr, (size, 1), blur)
+    return cv2.GaussianBlur(arr, (1, size), blur)
+
+
+@pytest.mark.parametrize(
+    ("box", "blur", "kept"),
+    [
+        # A small face: the widest blurs turned its mask all black.
+        ((312, 312, 328, 328), 256, False),
+        ((400, 300, 406, 306), 64, False),
+        ((400, 300, 401, 301), 16, False),
+        # In a corner, where the host mirrors what is over the border.
+        ((0, 0, 12, 12), 256, False),
+        # Not black, but nowhere above half: the host redrew nothing.
+        ((399, 299, 423, 323), 64, False),
+        ((300, 300, 340, 340), 32, False),
+        # Unchanged: a mask that stays visible keeps the blur of the tab.
+        ((399, 299, 423, 323), 4, True),
+        ((300, 300, 380, 380), 32, True),
+        ((200, 200, 600, 600), 256, True),
+        ((400, 300, 401, 301), 0, True),
+    ],
+)
+def test_a_mask_blur_always_leaves_a_part_to_redraw(box, blur, kept):
+    mask = Image.new("L", (640, 640), 0)
+    mask.paste(255, box)
+    if not kept:
+        assert _host_blur(mask, blur).max() < 128
+
+    used = visible_mask_blur(mask, blur)
+
+    assert (used == blur) is kept
+    assert _host_blur(mask, used).max() >= 128
+
+
+def test_a_wide_blur_never_leaves_only_a_sliver_of_the_region():
+    # Just above half in the middle: one pixel of the face was redrawn.
+    for side in range(40, 110, 3):
+        mask = Image.new("L", (640, 640), 0)
+        mask.paste(255, (200, 200, 200 + side, 200 + side))
+        used = visible_mask_blur(mask, 32)
+        kept = (np.asarray(_host_blur(mask, used)) >= 128).sum()
+        assert kept > side * side / 5, side
+
+
+def test_soft_inpainting_keeps_a_wide_blur():
+    # The host does not round the mask then: the faint parts are redrawn too.
+    mask = Image.new("L", (640, 640), 0)
+    mask.paste(255, (300, 300, 340, 340))
+    assert visible_mask_blur(mask, 32) < 32
+    assert visible_mask_blur(mask, 32, soft=True) == 32
+    small = Image.new("L", (640, 640), 0)
+    small.paste(255, (400, 300, 401, 301))  # all black at 64 also with it
+    assert 0 < visible_mask_blur(small, 64, soft=True) < 64
+
+
+def test_an_empty_mask_has_no_visible_blur():
+    assert visible_mask_blur(Image.new("L", (64, 64), 0), 4) is None
+    assert visible_mask_blur(Image.new("L", (64, 64), 0), 0) is None
 
 
 class TestHasIntersection:

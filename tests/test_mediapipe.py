@@ -597,19 +597,41 @@ def test_face_box_cut_by_the_left_edge_and_touching_the_top_fits_the_face(
     assert stub.calls == 2
 
 
+def test_a_face_box_never_runs_past_the_image(monkeypatch):
+    # The part of a face past the right or bottom edge counted in its area:
+    # such a face was the largest one and got the weakest denoise.
+    from adetailer.common import PredictOutput
+
+    stub = _ClampingFaceDetector([(150, 20, 80, 80, 0.7), (20, 160, 60, 60, 0.6)])
+    result = _run_face_short(monkeypatch, stub)
+    assert isinstance(result, PredictOutput)
+    assert result.bboxes == [[150, 20, 200, 100], [20, 160, 80, 200]]
+
+
 def test_face_boxes_away_from_the_left_and_top_edges_are_unchanged(monkeypatch):
-    # Inside the image, or cut by the right or bottom edge (where the box runs
-    # past the image and the mask is clipped): one detection, boxes as before.
+    # Inside the image, or cut by the right or bottom edge: one detection, and
+    # the box ends at that edge.
     faces = [(40, 50, 60, 60, 0.8), (150, 20, 80, 80, 0.7), (20, 160, 60, 60, 0.6)]
     stub = _ClampingFaceDetector(faces)
     result = _run_face_short(monkeypatch, stub)
     assert result.bboxes == [
         [40, 50, 100, 110],
-        [150, 20, 230, 100],
-        [20, 160, 80, 220],
+        [150, 20, 200, 100],
+        [20, 160, 80, 200],
     ]
     assert result.confidences == [0.8, 0.7, 0.6]
     assert stub.calls == 1
+
+
+def test_a_face_that_fills_the_frame_past_its_far_edges_is_kept(monkeypatch):
+    from adetailer.mask import filter_by_ratio
+
+    stub = _ClampingFaceDetector([(4, 6, 205, 205, 0.9)])
+    result = _run_face_short(monkeypatch, stub)
+    assert result.bboxes == [[4, 6, 200, 200]]
+    assert filter_by_ratio(result, 0.0, 1.0).bboxes == [[4, 6, 200, 200]]
+    # A lower maximum still leaves it out.
+    assert filter_by_ratio(result, 0.0, 0.9).bboxes == []
 
 
 class _GrowingFaceDetector(_ClampingFaceDetector):
@@ -1873,3 +1895,16 @@ def test_the_mediapipe_load_error_is_said_without_its_text_when_it_cannot_be_cle
     err = capsys.readouterr().err
     assert "MediaPipe could not be loaded (OSError), so the" in err
     assert "someone" not in err
+
+
+def test_a_folder_that_cannot_be_written_is_said_like_a_failed_download(
+    tmp_path, monkeypatch, capsys
+):
+    # An extension installed by another user: no region was ever found, and
+    # the console did not say why.
+    (tmp_path / "file").write_text("x")
+    monkeypatch.setattr(detector, "_MODEL_DIR", tmp_path / "file" / "_mediapipe_models")
+    monkeypatch.setattr(detector, "_DOWNLOAD_FAILED", set(), raising=False)
+    _fake_requests(monkeypatch, error=AssertionError("nothing to download to"))
+    assert detector._ensure_model(*_ASSET) is None
+    assert "couldn't obtain MediaPipe model" in capsys.readouterr().err

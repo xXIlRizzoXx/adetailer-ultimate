@@ -14,6 +14,7 @@ try:
     from modules import safe
 except Exception:  # a WebUI without this module
     safe = None
+from modules import shared
 from modules.shared import cmd_opts, opts
 
 if TYPE_CHECKING:
@@ -68,11 +69,18 @@ _AD_OVERRIDE_KEYS = (
 
 @contextmanager
 def pause_total_tqdm():
+    # The console's "Total progress" bar counts the main generation only. Its
+    # option is not switched off for that: settings saved during the pass (a
+    # quicksetting, Forge Neo's Refiner) would write it to config.json.
+    bar = getattr(shared, "total_tqdm", None)
+    paused = {
+        name: vars(bar).get(name)
+        for name in ("update", "updateTotal")
+        if callable(getattr(bar, name, None))
+    }
     # Undo only the pass's own changes: restoring a snapshot of the whole
     # opts.data also undid every setting changed from the UI meanwhile.
     data = opts.data
-    had_key = "multiple_tqdm" in data
-    orig = data.get("multiple_tqdm")
     absent = [key for key in _AD_OVERRIDE_KEYS if key not in data]
     # Give a missing Clip skip / VAE entry its default (what the option reads
     # anyway), so the host puts it back after every inner pass, reloading the
@@ -104,14 +112,16 @@ def pause_total_tqdm():
                 getattr(opts, "data_labels", None) or {}
             ):
                 data[key] = seeded[key] = None
-    data["multiple_tqdm"] = False
+    for name in paused:
+        setattr(bar, name, lambda *_args: None)
     try:
         yield
     finally:
-        if had_key:
-            data["multiple_tqdm"] = orig
-        else:
-            data.pop("multiple_tqdm", None)
+        for name, own in paused.items():
+            if own is None:
+                delattr(bar, name)  # the class's method again
+            else:
+                setattr(bar, name, own)
         for key in absent:
             # A seeded entry that no longer holds its default was changed
             # from the UI meanwhile: keep it.

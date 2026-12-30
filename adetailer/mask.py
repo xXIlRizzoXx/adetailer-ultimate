@@ -103,6 +103,42 @@ def is_all_black(img: Image.Image | np.ndarray) -> bool:
     return cv2.countNonZero(img) == 0
 
 
+def _blurred_share(mask: np.ndarray, blur: int, least: float) -> float:
+    """How much of ``mask`` is still at ``least`` (0 to 255) or above once the
+    host has blurred it."""
+    # A wide blur is slow and its result smooth: worked out on a smaller copy.
+    step = max(1, blur // 8)
+    h, w = mask.shape
+    small = mask.astype(np.float32)
+    if step > 1:
+        size = (max(1, round(w / step)), max(1, round(h / step)))
+        small = cv2.resize(small, size, interpolation=cv2.INTER_AREA)
+    area = float(small.sum()) / 255
+    size = 2 * int(2.5 * blur / step + 0.5) + 1
+    blurred = cv2.GaussianBlur(small, (size, size), blur / step)
+    return float((blurred >= least).sum()) / area
+
+
+def visible_mask_blur(
+    img: Image.Image, blur: int, soft: bool = False
+) -> int | None:
+    """The mask blur the host can use for this mask: ``blur``, or a smaller
+    one when it would leave less than a quarter of a small mask above half.
+    The host redraws only that: the region stayed as it was, and with a mask
+    turned all black ("Inpaint only masked") the host redraws the whole picture
+    instead. ``soft``: with Soft Inpainting it redraws the faint parts too, and
+    only a black mask is a problem. None when the mask is black without any
+    blur."""
+    mask = np.array(ensure_pil_image(img, "L"))
+    if is_all_black(mask):
+        return None
+    # Half is 128: the host rounds to 8 bits, once or twice.
+    least = 1.5 if soft else 130
+    while blur > 0 and _blurred_share(mask, blur, least) < 0.25:
+        blur = blur * 3 // 4
+    return blur
+
+
 def has_intersection(im1: Any, im2: Any) -> bool:
     arr1 = np.array(ensure_pil_image(im1, "L"))
     arr2 = np.array(ensure_pil_image(im2, "L"))
@@ -279,7 +315,9 @@ def bbox_ratio(bbox: list[T], orig_area: int) -> float:
 
 
 def is_in_ratio(bbox: list[T], low: float, high: float, orig_area: int) -> bool:
-    return low <= bbox_ratio(bbox, orig_area) <= high
+    # A box can run past the right or bottom edge (MediaPipe faces): a face
+    # that fills the picture went over 1.0, the highest maximum, and was dropped.
+    return low <= min(bbox_ratio(bbox, orig_area), 1.0) <= high
 
 
 def bbox_ratio_label(bbox: list[T], image_size: tuple[int, int]) -> str:

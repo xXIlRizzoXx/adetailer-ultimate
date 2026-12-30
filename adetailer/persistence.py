@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import time
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -38,6 +40,13 @@ _STATE_FILE = _EXT_ROOT / "user_state.json"
 # Generate dispatches one unqueued callback per tab. Protect the entire
 # read/modify/replace transaction so those callbacks cannot drop each other.
 _STATE_LOCK = RLock()
+# Another program (an antivirus, a backup) can hold the file for a moment at
+# startup: load_state waits this long, this many times.
+_READ_WAIT = 0.2
+_READ_RETRIES = 5
+# The modes whose tabs were built without their saved settings, because the
+# file could not be read then: the next save of one keeps the old file aside.
+_NOT_RESTORED: set[str] = set()
 
 
 def _enabled() -> bool:
@@ -50,16 +59,37 @@ def _enabled() -> bool:
         from modules.shared import opts
     except ImportError:
         return True
-    return bool(opts.data.get("ad_remember_last_settings", True))
+    # A null (an API request can save one) is the default.
+    remember = opts.data.get("ad_remember_last_settings")
+    return True if remember is None else bool(remember)
 
 
 def _read_raw() -> tuple[dict[str, Any] | None, bool]:
     return read_json_object(_STATE_FILE)
 
 
-def _load_raw() -> dict[str, Any]:
-    data, _damaged = _read_raw()
+def _load_raw(mode: str) -> dict[str, Any]:
+    data, damaged = _read_raw()
+    for _ in range(_READ_RETRIES):
+        if data is not None or damaged:
+            break
+        time.sleep(_READ_WAIT)
+        data, damaged = _read_raw()
+    if data is None and not damaged:
+        _NOT_RESTORED.add(mode)
+        print(
+            f"[-] ADetailer: {_STATE_FILE.name} could not be read, so the {mode} "
+            "tabs start with the default settings.",
+            file=sys.stderr,
+        )
     return {} if data is None else data
+
+
+def new_page() -> None:
+    """Before the WebUI builds a page (start, Reload UI). Not when the tabs are
+    read again without one, as AUTOMATIC1111 does for its API: the page on the
+    screen then still shows the defaults (see _NOT_RESTORED)."""
+    _NOT_RESTORED.clear()
 
 
 def _state_key(mode: str, tab_index: int) -> str:
@@ -83,7 +113,7 @@ def load_state(mode: str = "txt2img") -> dict[str, dict[str, Any]]:
     """
     if not _enabled():
         return {}
-    raw = _load_raw()
+    raw = _load_raw(mode)
     out: dict[str, dict[str, Any]] = {}
     prefix = f"{mode}:"
     # First pass: legacy unscoped keys (lower priority).
@@ -130,10 +160,19 @@ def save_tab_state(
                 if not damaged or set_aside(_STATE_FILE) is None:
                     return False
                 current = {}
+                _NOT_RESTORED.clear()
+            elif mode in _NOT_RESTORED:
+                # The tabs show the defaults, not what the file holds: keep it
+                # under a new name before they replace its entries.
+                if current and set_aside(_STATE_FILE) is None:
+                    return False
+                _NOT_RESTORED.clear()
             cleaned = {k: v for k, v in state.items() if k != "is_api"}
             current[_state_key(mode, tab_index)] = cleaned
 
-            tmp = _STATE_FILE.with_suffix(".json.tmp")
+            # The file behind a symbolic link, never the link itself.
+            target = Path(os.path.realpath(_STATE_FILE))
+            tmp = target.with_name(target.name + ".tmp")
             with tmp.open("w", encoding="utf-8") as f:
                 f.write(json.dumps(current, indent=2, default=str))
                 # On disk before the rename: after a power cut the file is
@@ -143,7 +182,7 @@ def save_tab_state(
                     os.fsync(f.fileno())
                 except OSError:
                     pass  # best effort: some file systems cannot sync
-            os.replace(tmp, _STATE_FILE)
+            os.replace(tmp, target)
         except OSError:
             # Disk full / permission denied / network drive flaked / ... — we
             # don't want a save failure to break the user's generation.
